@@ -439,7 +439,7 @@ Zero-allocation energy integral used by the pitch kernel.  All parameters are pr
 (`isbits`), and `pts_buf` is a caller-owned length-`MAX_ENERGY_BREAKS` breakpoint workspace,
 so repeated λ evaluations allocate nothing.
 """
-function _integrate_energy_fast(p::EnergyKernelParams, atol::Float64, rtol::Float64,
+@noinline function _integrate_energy_fast(p::EnergyKernelParams, atol::Float64, rtol::Float64,
     segbuf=nothing, pts_buf=nothing)::ComplexF64
     # CGL has no resonance denominator and no pole — integrate the physical
     # x-space integrand directly over the half line (QuadGK maps [0,∞) itself).
@@ -610,3 +610,9 @@ function evaluate_energy_integrand(x_grid::AbstractVector{Float64};
     p = EnergyParams(wn, wt, we, wd, wb, nuk, leff, n, nutype, f0type, nufac, qt)
     return [energy_integrand_scalar(x, p) for x in x_grid]
 end
+
+# Pre-infer the inner scalar QuadGK energy kernel before outer scalar pitch QuadGK compiles,
+# preventing nested-QuadGK inference-cycle blowup in Julia 1.13's `append_edges!`.
+precompile(_integrate_energy_fast, (
+    EnergyKernelParams, Float64, Float64,
+    Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}, Vector{Float64}))

@@ -63,8 +63,8 @@ struct PitchKernelWT{P}
     p::P
 end
 
-@inline function _pitch_energy_integral(lambda::Float64, wb::Float64, wd::Float64,
-    p::PitchGARParams)
+function _pitch_energy_integral(lambda::Float64, wb::Float64, wd::Float64,
+    p::PitchGARParams)::ComplexF64
     is_circulating = lambda <= p.bobmax
     leff = is_circulating ? Float64(p.ell) + p.n * p.q : Float64(p.ell)
     nueff = is_circulating ? p.nuk : p.nuk / (2 * p.epsr)
@@ -83,7 +83,7 @@ end
     return _integrate_energy_fast(pk, p.energy_atol, p.energy_rtol, p.esegbuf, p.pts_buf)
 end
 
-@inline function _pitch_gar_scalar_value(lambda::Float64, p::PitchGARParams)
+function _pitch_gar_scalar_value(lambda::Float64, p::PitchGARParams)::ComplexF64
     p.fbnce(p.fvals, lambda; hint=p.fbnce_hint)
     wb = real(p.fvals[1])
     wd = real(p.fvals[2])
@@ -92,14 +92,45 @@ end
     return p.fvals[3] * xint_decomposed
 end
 
-@inline (f::PitchKernelScalar)(lambda::Float64)::ComplexF64 =
+@noinline (f::PitchKernelScalar)(lambda::Float64)::ComplexF64 =
     _pitch_gar_scalar_value(lambda, f.p)
 
-@inline (f::PitchKernelVector)(out::Vector{ComplexF64}, lambda::Float64) =
+@noinline (f::PitchKernelVector)(out::Vector{ComplexF64}, lambda::Float64) =
     _pitch_gar_kernel_quadgk!(out, lambda, f.p)
 
-@inline (f::PitchKernelWT)(out::Vector{ComplexF64}, lambda::Float64) =
+@noinline (f::PitchKernelWT)(out::Vector{ComplexF64}, lambda::Float64) =
     _pitch_gar_kernel_quadgk_wt!(out, lambda, f.p)
+
+@noinline function _run_pitch_quadgk_scalar(params::PitchGARParams, lambda_min::Float64,
+    bobmax_clip::Float64, lambda_max::Float64, pitch_atol::Float64, pitch_rtol::Float64)
+    kernel = PitchKernelScalar(params)
+    psegbuf = QuadGK.alloc_segbuf(Float64, ComplexF64, Float64)
+    I, E = if lambda_min < bobmax_clip < lambda_max
+        quadgk(kernel, lambda_min, bobmax_clip, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
+    else
+        quadgk(kernel, lambda_min, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
+    end
+    check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
+    return ComplexF64[I]
+end
+
+@noinline function _run_pitch_quadgk_vector(params::PitchGARParams, nqty::Int, lambda_min::Float64,
+    bobmax_clip::Float64, lambda_max::Float64, pitch_atol::Float64, pitch_rtol::Float64)
+    buf = zeros(ComplexF64, nqty)
+    kernel! = PitchKernelVector(params)
+    psegbuf = QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64)
+    I, E = if lambda_min < bobmax_clip < lambda_max
+        quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
+    else
+        quadgk!(kernel!, buf, lambda_min, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
+    end
+    check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
+    return copy(I)
+end
 
 
 """
@@ -151,31 +182,9 @@ function integrate_pitch_gar_quadgk(
     # the kink in leff = ell + n*q (circulating) → ell (trapped).
     bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
     if nqty == 1
-        kernel = PitchKernelScalar(params)
-        psegbuf = QuadGK.alloc_segbuf(Float64, ComplexF64, Float64)
-        I, E = if lambda_min < bobmax_clip < lambda_max
-            quadgk(kernel, lambda_min, bobmax_clip, lambda_max;
-                atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
-        else
-            quadgk(kernel, lambda_min, lambda_max;
-                atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
-        end
-        check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
-        return ComplexF64[I]
+        return _run_pitch_quadgk_scalar(params, lambda_min, bobmax_clip, lambda_max, pitch_atol, pitch_rtol)
     end
-
-    buf = zeros(ComplexF64, nqty)
-    kernel! = PitchKernelVector(params)
-    psegbuf = QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64)
-    I, E = if lambda_min < bobmax_clip < lambda_max
-        quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max;
-            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
-    else
-        quadgk!(kernel!, buf, lambda_min, lambda_max;
-            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
-    end
-    check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
-    return copy(I)
+    return _run_pitch_quadgk_vector(params, nqty, lambda_min, bobmax_clip, lambda_max, pitch_atol, pitch_rtol)
 end
 
 
