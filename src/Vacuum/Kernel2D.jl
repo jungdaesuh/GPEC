@@ -20,6 +20,10 @@ end
 # Precomputed Gauss-Legendre rule
 const GL8 = gausslegendre_rule(Val(8))
 
+# Direct axisymmetric construction from coordinates (ν = 0).
+PlasmaGeometry(x::Vector{Float64}, z::Vector{Float64}) =
+    PlasmaGeometry(x, z, zeros(Float64, length(x)))
+
 """
     precompute_lagrange_stencils(gaussian_points)
 
@@ -558,6 +562,85 @@ function elliptic_integrals_bulirsch(m1::Float64; error::Float64=1e-8, maxit::In
     return K, E, convergence, kounter
 end
 
+# ── Chebyshev-minimax K/E approximation on m1 ∈ (0, 1] ──────────────────────
+# Certified against 50-digit mpmath over m1 ∈ [1e-15, 1.0]: max relative errors
+# K = 3.04e-16, E = 1.33e-15. The two branches use t = 4m1 - 1 and t = 4(1-m1) - 1,
+# both in [-1, 1]; log(m1) supplies the endpoint singularity of K and E at m1 = 0.
+const _EK_PK_LO = (
+    1.4126425650163983, 0.028876927342018157, 0.002912281267787142, 0.000455710154702866,
+    8.751988228730054e-5, 1.8914877084804682e-5, 4.41351868291305e-6, 1.0866471335949723e-6,
+    2.783758616932732e-7, 7.35255334280095e-8, 1.9895149831527237e-8, 5.4872260559402055e-9,
+    1.5390159477746117e-9, 4.4220623748881844e-10, 1.2728208054265487e-10, 3.279881432666331e-11,
+    9.582282826277144e-12, 4.92567524005793e-12, 1.4728135967145132e-12,
+)
+const _EK_QK_LO = (
+    0.5365910035746821, 0.04310965076855779, 0.007988074892759713, 0.0018384508381255377,
+    0.00046759313866627647, 0.0001259673730575926, 3.5226583063117195e-5, 1.0112683754082124e-5,
+    2.959994283792628e-6, 8.794716690133227e-7, 2.644180838486858e-7, 8.019006946311868e-8,
+    2.4537852260596373e-8, 7.681324952915424e-9, 2.380958786533798e-9, 6.300847567618157e-10,
+    1.965936354622785e-10, 1.1738081186176252e-10, 3.708042241442609e-11,
+)
+const _EK_PE_LO = (
+    1.1147317556030956, 0.11913507630971892, 0.004937794546575264, 0.000625668176451532,
+    0.00010959592320553377, 2.2506890040019087e-5, 5.084569902288187e-6, 1.224299027838302e-6,
+    3.08584327378989e-7, 8.050213193862826e-8, 2.1572028387606563e-8, 5.903306256566378e-9,
+    1.6450422308286347e-9, 4.700106705056821e-10, 1.3466584127834008e-10, 3.4622724268534196e-11,
+    1.0079164741936146e-11, 5.147054480110218e-12, 1.535218956820211e-12,
+)
+const _EK_QE_LO = (
+    0.06948327474083513, 0.07785128813897538, 0.010080078242294564, 0.0021237949788170322,
+    0.0005190594055052412, 0.0001367003001557168, 3.7674168771428635e-5, 1.0705765047871704e-5,
+    3.110158757280491e-6, 9.187794176109633e-7, 2.7497924084949775e-7, 8.308630310947556e-8,
+    2.534632960538127e-8, 7.912665050097198e-9, 2.4473222220201808e-9, 6.471572100848597e-10,
+    2.0156833035473887e-10, 1.1992557900759205e-10, 3.7839942175501645e-11,
+)
+const _EK_K_HI = (
+    1.685750354812596, 0.13543296215332276, 0.02509527739941899, 0.0057756636470411874,
+    0.0014689871693029676, 0.0003957381737897378, 0.00011066757456215963, 3.176993298990125e-5,
+    9.299096296630702e-6, 2.7629417344126086e-6, 8.306939096953212e-7, 2.5192453311618886e-7,
+    7.708793639676127e-8, 2.4131594041915065e-8, 7.480002632274648e-9, 1.979469642981832e-9,
+    6.17617120910804e-10, 3.687626962173188e-10, 1.164915826491673e-10,
+)
+const _EK_E_HI = (
+    1.4674622093394272, -0.1091440727365845, -0.006572222354183925, -0.0008964350561412915,
+    -0.000161686045808984, -3.3718484922981827e-5, -7.68931728026259e-6, -1.8632198355508745e-6,
+    -4.717556067396483e-7, -1.2348893422350222e-7, -3.3178853247159335e-8, -9.098786346474338e-9,
+    -2.539906486970008e-9, -7.267763497870071e-10, -2.0848688139100096e-10,
+    -5.3634693938429853e-11, -1.5628464928004162e-11, -7.994621770434732e-12,
+    -2.3861017016512333e-12,
+)
+
+"""
+    _elliptic_ke_fast(m1) -> (K, E)
+
+Branchless complete elliptic integrals at complementary parameter `m1 = 1 - k²`, using the
+Chebyshev-minimax coefficients above. Domain `(0, 1]`; about an order of magnitude faster than
+the iterative Bulirsch algorithm and accurate to a few ulp. `elliptic_integrals_bulirsch` remains
+available as the reference implementation.
+"""
+@inline function _elliptic_ke_fast(m1::Float64)::Tuple{Float64,Float64}
+    !(0.0 < m1 <= 1.0) && throw(DomainError(m1, "Input m1 must be in range (0, 1]"))
+    m1 == 1.0 && return (Float64(π / 2), Float64(π / 2))
+    if m1 < 1e-15
+        lm = -log(m1)
+        c = lm + log(16.0)
+        return (
+            0.5 * c * (1.0 + 0.25 * m1) - 0.25 * m1,
+            1.0 + 0.25 * m1 * (c - 1.0),
+        )
+    elseif m1 <= 0.5
+        t = 4.0 * m1 - 1.0
+        lm = -log(m1)
+        return (
+            evalpoly(t, _EK_PK_LO) + evalpoly(t, _EK_QK_LO) * lm,
+            evalpoly(t, _EK_PE_LO) + evalpoly(t, _EK_QE_LO) * lm,
+        )
+    else
+        t = 4.0 * (1.0 - m1) - 1.0
+        return (evalpoly(t, _EK_K_HI), evalpoly(t, _EK_E_HI))
+    end
+end
+
 """
     Pn_minus_half_2007(s, n) -> Vector{Float64}
 
@@ -608,8 +691,8 @@ end
     m1sqrt = sqrt(m1)      # m1^(1/4)
     m1sqrti = sqrt(w)      # m1^(-1/4)
 
-    # Compute elliptic integrals using Bulirsch algorithm
-    K, E, conv, iters = elliptic_integrals_bulirsch(m1sq; error=1e-15, maxit=20)
+    # Compute elliptic integrals with the certified branchless minimax approximation
+    K, E = _elliptic_ke_fast(m1sq)
 
     # Base cases: P^0 and P^1
     pn = pii * m1sqrt * K
@@ -624,16 +707,15 @@ end
         gint = 0.0
         gintp = 0.0
 
-        @inbounds for ig in 1:32
+        sh2 = pn_cache.sh2
+        shch = pn_cache.shch
+        shp2 = pn_cache.shp2
+        shchp = pn_cache.shchp
+        @inbounds @simd for ig in 1:32
             # dnom² = s·sinh²(x) + sinh(x)·cosh(x), x = tg0²/(2n)
             # Half the denominator of [Chance JCP 2007 eq. A.18]; factor √2 absorbed in sqtwo prefactor
-            sh = pn_cache.sinh[ig]
-            ch = pn_cache.cosh[ig]
-            dnom = sqrt(muladd(s, sh * sh, sh * ch))
-
-            shp = pn_cache.sinhp[ig]
-            chp = pn_cache.coshp[ig]
-            dnomp = sqrt(muladd(s, shp * shp, shp * chp))
+            dnom = sqrt(muladd(s, sh2[ig], shch[ig]))
+            dnomp = sqrt(muladd(s, shp2[ig], shchp[ig]))
 
             wanumr = _PN_WANUMR[ig]
             gint = muladd(wanumr, inv(dnom), gint)
@@ -808,4 +890,247 @@ geometric quantities. The scene swaps `D ↔ E`, flips `ζ`, and uses the other 
     coupling_0_r = -x_obs * (dz_rev * dG_dX0_R5_r - dx_rev * dG_dZ0_R5_r) / R5
 
     return G_n, coupling_n, coupling_0, coupling_n_r, coupling_0_r
+end
+
+"""
+    _green_cross_pair(...) -> (G_n, cn_pw, c0_pw, cn_wp, c0_wp)
+
+Evaluate the Plasma–Wall and Wall–Plasma directions of one geometric pair from a single set of
+symmetric quantities and a single `_pn_pair_2007` call. `cn_pw`/`c0_pw` are for observer on the
+plasma point and source on the wall point; `cn_wp`/`c0_wp` are the swapped roles (`D ↔ E`, `ζ → -ζ`).
+"""
+@inline function _green_cross_pair(
+    x_plasma::Float64, z_plasma::Float64, x_wall::Float64, z_wall::Float64,
+    dx_plasma::Float64, dz_plasma::Float64, dx_wall::Float64, dz_wall::Float64,
+    n::Int, gamma_prefactor::Float64, pn_cache::PnQuadEntry
+)
+    x_plasma2 = x_plasma^2
+    x_wall2 = x_wall^2
+    x_minus2 = (x_plasma - x_wall)^2
+    x_multiple = x_plasma * x_wall
+    ζ = z_plasma - z_wall
+    ζ2 = ζ^2
+
+    ρ2 = x_minus2 + ζ2
+    R4 = ρ2 * (ρ2 + 4 * x_multiple)
+    R2 = sqrt(R4)
+    R = sqrt(R2)
+    R5 = R4 * R
+
+    S = x_plasma2 + x_wall2 + ζ2
+    a = x_plasma2 - x_wall2
+    D = a + ζ2
+    E = ζ2 - a
+    fourXmult = 4 * x_multiple
+    twoXplasmaD = 2 * x_plasma * D
+    xWallE = x_wall * E
+    twoXwallE = 2 * x_wall * E
+    xPlasmaD = x_plasma * D
+
+    s = S / R2
+    p0, p1, pn, pnp1 = _pn_pair_2007(s, n, pn_cache)
+
+    gg = gamma_prefactor / R
+    G_n = gg * pn
+    grad_gg = gg / (2π * R4)
+
+    # Plasma observer, wall source
+    dG_dX_pw = grad_gg * ((n * S * D - x_wall * xWallE) * pn / x_wall + twoXplasmaD * pnp1)
+    dG_dZ_pw = grad_gg * ((2n + 1) * S * pn + fourXmult * pnp1) * ζ
+    cn_pw = -x_wall * (dz_wall * dG_dX_pw - dx_wall * dG_dZ_pw)
+
+    dG_dX0_R5_pw = twoXplasmaD * p1 - xWallE * p0
+    dG_dZ0_R5_pw = ζ * (S * p0 + fourXmult * p1)
+    c0_pw = -x_wall * (dz_wall * dG_dX0_R5_pw - dx_wall * dG_dZ0_R5_pw) / R5
+
+    # Wall observer, plasma source: D ↔ E and ζ → -ζ
+    dG_dX_wp = grad_gg * ((n * S * E - x_plasma * xPlasmaD) * pn / x_plasma + twoXwallE * pnp1)
+    dG_dZ_wp = grad_gg * ((2n + 1) * S * pn + fourXmult * pnp1) * (-ζ)
+    cn_wp = -x_plasma * (dz_plasma * dG_dX_wp - dx_plasma * dG_dZ_wp)
+
+    dG_dX0_R5_wp = twoXwallE * p1 - xPlasmaD * p0
+    dG_dZ0_R5_wp = (-ζ) * (S * p0 + fourXmult * p1)
+    c0_wp = -x_plasma * (dz_plasma * dG_dX0_R5_wp - dx_plasma * dG_dZ0_R5_wp) / R5
+
+    return G_n, cn_pw, c0_pw, cn_wp, c0_wp
+end
+
+"""
+    _compute_2D_cross_blocks!(grad_greenfunction, greenfunction, plasma, wall, n; threaded=true)
+
+Fill the Plasma–Wall and Wall–Plasma blocks of the 2D kernel from one shared pair evaluator.
+Each `(j_plasma, k_wall)` pair calls `_pn_pair_2007` once and feeds both directions; the singular
+5-point stencil is still evaluated independently on each contour. Matches separate
+`compute_2D_kernel_matrices!` calls for `(plasma, wall)` and `(wall, plasma)`.
+"""
+@with_pool pool function _compute_2D_cross_blocks!(
+    grad_greenfunction::AbstractMatrix{Float64},
+    greenfunction::AbstractMatrix{Float64},
+    plasma::PlasmaGeometry,
+    wall::WallGeometry,
+    n::Int;
+    threaded::Bool=true
+)
+    mtheta = length(plasma.x)
+    dtheta = 2π / mtheta
+    inv_2pi = 1.0 / (2π)
+    theta_grid = range(; start=0, length=mtheta, step=dtheta)
+
+    gamma_prefactor = 2 * sqrt(π) * gamma(0.5 - n)
+    pn_cache = get_pn_quad_cache(n)
+
+    # Source splines for the off-grid singular quadrature (wall for P–W, plasma for W–P)
+    spline_xp = cubic_interp(theta_grid, plasma.x; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+    spline_zp = cubic_interp(theta_grid, plasma.z; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+    d1_spline_xp = deriv1(spline_xp)
+    d1_spline_zp = deriv1(spline_zp)
+
+    spline_xw = cubic_interp(theta_grid, wall.x; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+    spline_zw = cubic_interp(theta_grid, wall.z; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+    d1_spline_xw = deriv1(spline_xw)
+    d1_spline_zw = deriv1(spline_zw)
+
+    stencils_left, stencils_right = GL8_LAGRANGE_STENCILS
+
+    dxp_grid = Vector{Float64}(undef, mtheta)
+    dzp_grid = Vector{Float64}(undef, mtheta)
+    d1_spline_xp(dxp_grid, theta_grid)
+    d1_spline_zp(dzp_grid, theta_grid)
+
+    dxw_grid = Vector{Float64}(undef, mtheta)
+    dzw_grid = Vector{Float64}(undef, mtheta)
+    d1_spline_xw(dxw_grid, theta_grid)
+    d1_spline_zw(dzw_grid, theta_grid)
+
+    x_plasma_all, z_plasma_all = plasma.x, plasma.z
+    x_wall_all, z_wall_all = wall.x, wall.z
+    use_threads = threaded && Threads.nthreads() > 1
+
+    # W–P is the only greenfunction block produced by these two calls (source = plasma).
+    fill!(greenfunction, 0.0)
+
+    # ── Simpson part: every directed pair with cyclic distance 2 … mtheta-2 ──
+    # Row j owns P–W[j, ·] and the P–W diagonal, so each thread subtracts its own diagonal entries
+    # directly in exact unfused (d = 2:dmax) order. The W–P diagonal entry [mtheta+k, k] is shared
+    # by many j, so every unique (dwp, k) contribution is stored once in a pooled scratch matrix
+    # and reduced below in the same increasing-dwp order as the unfused `simpson_nonself_row!`.
+    dmax = mtheta - 2
+    c0_wp_buf = acquire!(pool, Float64, dmax, mtheta)
+
+    @inline function simpson_cross!(j::Int, d::Int)
+        k = mod1(j + d, mtheta)
+        dwp = mtheta - d
+        kpw = d - 1
+        kwp = dwp - 1
+        w_pw = dtheta / 3 * ((kpw == 1 || kpw == mtheta - 3) ? 1 : (iseven(kpw) ? 4 : 2))
+        w_wp = dtheta / 3 * ((kwp == 1 || kwp == mtheta - 3) ? 1 : (iseven(kwp) ? 4 : 2))
+        G_n, cn_pw, c0_pw, cn_wp, c0_wp = _green_cross_pair(
+            x_plasma_all[j], z_plasma_all[j], x_wall_all[k], z_wall_all[k],
+            dxp_grid[j], dzp_grid[j], dxw_grid[k], dzw_grid[k],
+            n, gamma_prefactor, pn_cache
+        )
+        grad_greenfunction[j, mtheta+k] += cn_pw * w_pw
+        grad_greenfunction[j, mtheta+j] -= c0_pw * w_pw
+        grad_greenfunction[mtheta+k, j] += cn_wp * w_wp
+        @inbounds c0_wp_buf[dwp, k] = c0_wp * w_wp
+        greenfunction[k, j] += G_n * (w_wp * inv_2pi)
+        return nothing
+    end
+
+    if use_threads
+        Threads.@threads for j in 1:mtheta
+            for d in 2:dmax
+                simpson_cross!(j, d)
+            end
+        end
+    else
+        for j in 1:mtheta
+            for d in 2:dmax
+                simpson_cross!(j, d)
+            end
+        end
+    end
+
+    @inbounds for k in 1:mtheta
+        for dwp in 2:dmax
+            grad_greenfunction[mtheta+k, k] -= c0_wp_buf[dwp, k]
+        end
+    end
+
+    # ── Singular 8-point Gauss quadrature, one independent row per surface ──
+    @inline function singular_pw_row!(j::Int)
+        x_obs, z_obs, theta_obs = x_plasma_all[j], z_plasma_all[j], theta_grid[j]
+        sing_idx = (
+            mod1(j - 2, mtheta), mod1(j - 1, mtheta), j,
+            mod1(j + 1, mtheta), mod1(j + 2, mtheta)
+        )
+        for leftpanel in (true, false)
+            gauss_mid = theta_obs + (leftpanel ? -dtheta : dtheta)
+            @inbounds for ig in 1:8
+                theta_gauss = gauss_mid + GL8.x[ig] * dtheta
+                theta_gauss0 = mod(theta_gauss, 2π)
+                x_gauss = spline_xw(theta_gauss0)
+                dx_dtheta_gauss = d1_spline_xw(theta_gauss0)
+                z_gauss = spline_zw(theta_gauss0)
+                dz_dtheta_gauss = d1_spline_zw(theta_gauss0)
+                G_n, gradG_n, gradG_0 = green(x_obs, z_obs, x_gauss, z_gauss, dx_dtheta_gauss, dz_dtheta_gauss, n; gamma_prefactor, pn_cache)
+
+                stencil = leftpanel ? stencils_left[ig] : stencils_right[ig]
+                wgauss = GL8.w[ig] * dtheta
+                @inbounds for stencil_idx in 1:5
+                    grad_greenfunction[j, mtheta+sing_idx[stencil_idx]] += gradG_n * stencil[stencil_idx] * wgauss
+                end
+                grad_greenfunction[j, mtheta+j] -= gradG_0 * wgauss
+            end
+        end
+        return nothing
+    end
+
+    @inline function singular_wp_row!(k::Int)
+        x_obs, z_obs, theta_obs = x_wall_all[k], z_wall_all[k], theta_grid[k]
+        sing_idx = (
+            mod1(k - 2, mtheta), mod1(k - 1, mtheta), k,
+            mod1(k + 1, mtheta), mod1(k + 2, mtheta)
+        )
+        for leftpanel in (true, false)
+            gauss_mid = theta_obs + (leftpanel ? -dtheta : dtheta)
+            @inbounds for ig in 1:8
+                theta_gauss = gauss_mid + GL8.x[ig] * dtheta
+                theta_gauss0 = mod(theta_gauss, 2π)
+                x_gauss = spline_xp(theta_gauss0)
+                dx_dtheta_gauss = d1_spline_xp(theta_gauss0)
+                z_gauss = spline_zp(theta_gauss0)
+                dz_dtheta_gauss = d1_spline_zp(theta_gauss0)
+                G_n, gradG_n, gradG_0 = green(x_obs, z_obs, x_gauss, z_gauss, dx_dtheta_gauss, dz_dtheta_gauss, n; gamma_prefactor, pn_cache)
+
+                stencil = leftpanel ? stencils_left[ig] : stencils_right[ig]
+                wgauss = GL8.w[ig] * dtheta
+                @inbounds for stencil_idx in 1:5
+                    grad_greenfunction[mtheta+k, sing_idx[stencil_idx]] += gradG_n * stencil[stencil_idx] * wgauss
+                    greenfunction[k, sing_idx[stencil_idx]] += G_n * stencil[stencil_idx] * (wgauss * inv_2pi)
+                end
+                grad_greenfunction[mtheta+k, k] -= gradG_0 * wgauss
+            end
+        end
+        return nothing
+    end
+
+    if use_threads
+        Threads.@threads for j in 1:mtheta
+            singular_pw_row!(j)
+            singular_wp_row!(j)
+        end
+    else
+        for j in 1:mtheta
+            singular_pw_row!(j)
+            singular_wp_row!(j)
+        end
+    end
+
+    # Wall is the source of the P–W block, so its normals flip; the double-layer residue is -2.
+    @views grad_greenfunction[1:mtheta, (mtheta+1):(2mtheta)] .*= -1.0
+    @inbounds for j in 1:mtheta
+        grad_greenfunction[j, mtheta+j] -= 2.0
+    end
+    return nothing
 end

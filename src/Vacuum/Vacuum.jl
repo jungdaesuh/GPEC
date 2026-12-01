@@ -49,12 +49,88 @@ function _warn_and_symmetrize!(mat::AbstractMatrix, name::String)
 end
 
 """
+    _WallMatrixCache
+
+Per-call cache of the wall–wall kernel block keyed by toroidal mode. Reuse is allowed only for a
+non-conformal wall whose coordinates exactly match the cached contour; conformal walls scale with
+the plasma surface and are never cached.
+"""
+mutable struct _WallMatrixCache
+    lock::Threads.SpinLock
+    valid::Bool
+    x::Vector{Float64}
+    z::Vector{Float64}
+    blocks::Dict{Int,Matrix{Float64}}
+    order::Vector{Int}
+end
+
+_WallMatrixCache() = _WallMatrixCache(
+    Threads.SpinLock(), false, Float64[], Float64[], Dict{Int,Matrix{Float64}}(), Int[]
+)
+
+function _wall_wall_block!(
+    grad_green::AbstractMatrix{Float64},
+    green_temp::AbstractMatrix{Float64},
+    wall::WallGeometry,
+    wall_settings::Union{Nothing,WallSettings},
+    n::Int,
+    mtheta::Int,
+    cache::Union{Nothing,_WallMatrixCache},
+    threaded::Bool
+)
+    rows = (mtheta+1):(2mtheta)
+    if cache === nothing || wall_settings isa ConformalWall
+        compute_2D_kernel_matrices!(grad_green, green_temp, wall, wall, n; threaded)
+        return nothing
+    end
+
+    cached = nothing
+    @lock cache.lock begin
+        if cache.valid && cache.x == wall.x && cache.z == wall.z
+            cached = get(cache.blocks, n, nothing)
+        end
+    end
+    if cached !== nothing
+        @views grad_green[rows, rows] .= cached
+        return nothing
+    end
+
+    compute_2D_kernel_matrices!(grad_green, green_temp, wall, wall, n; threaded)
+    block = copy(@view grad_green[rows, rows])
+    @lock cache.lock begin
+        if !cache.valid || cache.x != wall.x || cache.z != wall.z
+            cache.x = copy(wall.x)
+            cache.z = copy(wall.z)
+            empty!(cache.blocks)
+            empty!(cache.order)
+            cache.valid = true
+        end
+        if !haskey(cache.blocks, n)
+            while length(cache.blocks) >= MAX_CACHE_ENTRIES && !isempty(cache.order)
+                old = popfirst!(cache.order)
+                delete!(cache.blocks, old)
+            end
+            push!(cache.order, n)
+        end
+        cache.blocks[n] = block
+    end
+    return nothing
+end
+
+"""
     _compute_vacuum_response_2d!(vac_data::VacuumResponse, inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv=false)
 
 2D (axisymmetric) vacuum response. Each toroidal mode `n` decouples, so each is one exterior solve for its
 `wv` block, plus an interior solve for `I_v` when `compute_Iv=true`.
 """
-@with_pool pool function _compute_vacuum_response_2d!(vac_data::VacuumResponse, inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false, threaded::Bool=true)
+@with_pool pool function _compute_vacuum_response_2d!(
+    vac_data::VacuumResponse,
+    inputs::VacuumInput,
+    wall_settings::Union{Nothing,WallSettings};
+    compute_Iv::Bool=false,
+    threaded::Bool=true,
+    wall_cache::Union{Nothing,_WallMatrixCache}=nothing
+)
 
     mpert = length(inputs.m_modes)
     mlow = inputs.m_modes[1]
@@ -98,12 +174,10 @@ end
         mul!(view(rhs_real, 1:num_points_surf, :), green_temp, basis_real)
 
         if !wall.nowall
-            # Plasma–Wall block
-            compute_2D_kernel_matrices!(grad_green, green_temp, plasma_surf, wall, n; threaded)
-            # Wall–Wall block
-            compute_2D_kernel_matrices!(grad_green, green_temp, wall, wall, n; threaded)
-            # Wall–Plasma block
-            compute_2D_kernel_matrices!(grad_green, green_temp, wall, plasma_surf, n; threaded)
+            # Plasma–Wall and Wall–Plasma blocks, fused so each geometric pair is evaluated once
+            _compute_2D_cross_blocks!(grad_green, green_temp, plasma_surf, wall, n; threaded)
+            # Wall–Wall block; reuse it when the contour is unchanged and not a conformal wall
+            _wall_wall_block!(grad_green, green_temp, wall, wall_settings, n, num_points_surf, wall_cache, threaded)
             # Project wall observer onto source basis exp(i*(mθ - nζ))
             mul!(view(rhs_real, (num_points_surf+1):num_points_total, :), green_temp, basis_real)
         end
@@ -430,9 +504,15 @@ end
 
 Allocating version of [`compute_vacuum_response!`](@ref).
 """
-function compute_vacuum_response(inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false, threaded::Bool=true)
+function compute_vacuum_response(
+    inputs::VacuumInput,
+    wall_settings::Union{Nothing,WallSettings};
+    compute_Iv::Bool=false,
+    threaded::Bool=true,
+    wall_cache::Union{Nothing,_WallMatrixCache}=nothing
+)
     vac = VacuumResponse(inputs)
-    compute_vacuum_response!(vac, inputs, wall_settings; compute_Iv, threaded)
+    compute_vacuum_response!(vac, inputs, wall_settings; compute_Iv, threaded, wall_cache)
     return vac
 end
 
@@ -442,9 +522,16 @@ end
 Compute the vacuum response into `vac_data`. 2D (`inputs.nzeta == 1`) and 3D otherwise. Pass
 `compute_Iv=true` to also fill the surface-current matrix `I_v`.
 """
-function compute_vacuum_response!(vac_data::VacuumResponse, inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false, threaded::Bool=true)
+function compute_vacuum_response!(
+    vac_data::VacuumResponse,
+    inputs::VacuumInput,
+    wall_settings::Union{Nothing,WallSettings};
+    compute_Iv::Bool=false,
+    threaded::Bool=true,
+    wall_cache::Union{Nothing,_WallMatrixCache}=nothing
+)
     if inputs.nzeta == 1
-        _compute_vacuum_response_2d!(vac_data, inputs, wall_settings; compute_Iv, threaded)
+        _compute_vacuum_response_2d!(vac_data, inputs, wall_settings; compute_Iv, threaded, wall_cache)
     else
         _compute_vacuum_response_3d!(vac_data, inputs, wall_settings; compute_Iv)
     end

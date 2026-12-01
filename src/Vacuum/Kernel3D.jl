@@ -165,6 +165,7 @@ end
 # backward compatibility with callers/tests that inspect it.
 const SINGULAR_QUAD_CACHE = Ref{Union{Nothing,SingularQuadratureData}}(nothing)
 const _SINGULAR_QUAD_DICT = Dict{Tuple{Int,Int,Int},SingularQuadratureData}()
+const _SINGULAR_QUAD_ORDER = Tuple{Int,Int,Int}[]
 const _SINGULAR_QUAD_LOCK = ReentrantLock()
 
 """
@@ -175,9 +176,19 @@ Concurrent solves with different grids therefore do not thrash one another.
 """
 function get_singular_quadrature(PATCH_RAD::Int, RAD_DIM::Int, INTERP_ORDER::Int)
     @lock _SINGULAR_QUAD_LOCK begin
-        data = get!(_SINGULAR_QUAD_DICT, (PATCH_RAD, RAD_DIM, INTERP_ORDER)) do
-            SingularQuadratureData(PATCH_RAD, RAD_DIM, INTERP_ORDER)
+        key = (PATCH_RAD, RAD_DIM, INTERP_ORDER)
+        if haskey(_SINGULAR_QUAD_DICT, key)
+            data = _SINGULAR_QUAD_DICT[key]
+            SINGULAR_QUAD_CACHE[] = data
+            return data
         end
+        if length(_SINGULAR_QUAD_DICT) >= MAX_CACHE_ENTRIES
+            old = popfirst!(_SINGULAR_QUAD_ORDER)
+            delete!(_SINGULAR_QUAD_DICT, old)
+        end
+        data = SingularQuadratureData(PATCH_RAD, RAD_DIM, INTERP_ORDER)
+        _SINGULAR_QUAD_DICT[key] = data
+        push!(_SINGULAR_QUAD_ORDER, key)
         SINGULAR_QUAD_CACHE[] = data
         return data
     end
@@ -297,25 +308,41 @@ end
 
 # Checkout/checkin pool: concurrent callers with the same grid must never share mutable workspaces.
 const _KERNEL_WS_CACHE = Dict{NTuple{4,Int},Vector{Vector{KernelWorkspace}}}()
+const _KERNEL_WS_ORDER = NTuple{4,Int}[]
 const _KERNEL_WS_LOCK = ReentrantLock()
+const MAX_KERNEL_WS_PER_KEY = 8
+const _KERNEL_WS_GEN = Ref{Int}(0)
+
+function _kernel_ws_pool!(PATCH_DIM::Int, RAD_DIM::Int, ANG_DIM::Int, nt::Int)
+    key = (PATCH_DIM, RAD_DIM, ANG_DIM, nt)
+    if haskey(_KERNEL_WS_CACHE, key)
+        return _KERNEL_WS_CACHE[key]
+    end
+    if length(_KERNEL_WS_CACHE) >= MAX_CACHE_ENTRIES
+        old = popfirst!(_KERNEL_WS_ORDER)
+        delete!(_KERNEL_WS_CACHE, old)
+    end
+    pool = Vector{Vector{KernelWorkspace}}()
+    _KERNEL_WS_CACHE[key] = pool
+    push!(_KERNEL_WS_ORDER, key)
+    return pool
+end
 
 function _checkout_workspaces(PATCH_DIM::Int, RAD_DIM::Int, ANG_DIM::Int, nt::Int)
-    key = (PATCH_DIM, RAD_DIM, ANG_DIM, nt)
     return @lock _KERNEL_WS_LOCK begin
-        pool = get!(_KERNEL_WS_CACHE, key) do
-            Vector{Vector{KernelWorkspace}}()
-        end
-        isempty(pool) ? [KernelWorkspace(PATCH_DIM, RAD_DIM, ANG_DIM) for _ in 1:nt] : pop!(pool)
+        pool = _kernel_ws_pool!(PATCH_DIM, RAD_DIM, ANG_DIM, nt)
+        gen = _KERNEL_WS_GEN[]
+        ws = isempty(pool) ? [KernelWorkspace(PATCH_DIM, RAD_DIM, ANG_DIM) for _ in 1:nt] : pop!(pool)
+        (ws, gen)
     end
 end
 
-function _checkin_workspaces!(ws::Vector{KernelWorkspace}, PATCH_DIM::Int, RAD_DIM::Int, ANG_DIM::Int, nt::Int)
-    key = (PATCH_DIM, RAD_DIM, ANG_DIM, nt)
+function _checkin_workspaces!(ws::Vector{KernelWorkspace}, PATCH_DIM::Int, RAD_DIM::Int, ANG_DIM::Int, nt::Int, gen::Int)
     @lock _KERNEL_WS_LOCK begin
-        pool = get!(_KERNEL_WS_CACHE, key) do
-            Vector{Vector{KernelWorkspace}}()
-        end
-        push!(pool, ws)
+        # A reset while this call was in flight cleared every key; do not recreate one on return.
+        gen == _KERNEL_WS_GEN[] || return nothing
+        pool = _kernel_ws_pool!(PATCH_DIM, RAD_DIM, ANG_DIM, nt)
+        length(pool) < MAX_KERNEL_WS_PER_KEY && push!(pool, ws)
     end
     return nothing
 end
@@ -374,7 +401,7 @@ function compute_3D_kernel_matrices!(
 
     # One operator row is accumulated per observer, so the field-period fold and the basis change both happen before anything is stored
     max_threadid = Threads.maxthreadid()
-    workspaces = _checkout_workspaces(PATCH_DIM, RAD_DIM, ANG_DIM, max_threadid)
+    workspaces, ws_gen = _checkout_workspaces(PATCH_DIM, RAD_DIM, ANG_DIM, max_threadid)
     Trow = eltype(phases)
     rows_double = [zeros(Trow, num_points_per_fp) for _ in 1:max_threadid]
     rows_single = [zeros(Trow, num_points_per_fp) for _ in 1:max_threadid]
@@ -486,6 +513,6 @@ function compute_3D_kernel_matrices!(
         end
     end
     finally
-        _checkin_workspaces!(workspaces, PATCH_DIM, RAD_DIM, ANG_DIM, max_threadid)
+        _checkin_workspaces!(workspaces, PATCH_DIM, RAD_DIM, ANG_DIM, max_threadid, ws_gen)
     end
 end

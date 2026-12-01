@@ -20,64 +20,92 @@ end
 """
     PnQuadEntry
 
-Cached sinh/cosh values for the 32-point Gaussian quadrature at toroidal mode number `n`, as 32-element
-vectors indexed by Gauss node `ig`, plus the n-only scale factors of the final Legendre values:
+Cached sinh/cosh values for the 32-point Gaussian quadrature at toroidal mode number `n`, as fixed
+32-tuples indexed by Gauss node `ig` (so the hot kernel loop has no heap indirections), plus the
+n-only scale factors of the final Legendre values:
 `gauss_norm_n = √2 / (n √π Γ(1/2 - n))` for P^n_{-1/2} and `gauss_norm_np1 = √2 / ((n+1) √π Γ(-1/2 - n))` for P^{n+1}_{-1/2}.
+The `sh2`, `shch`, `shp2`, `shchp` fields hold the products used by `_pn_pair_2007`.
 """
 struct PnQuadEntry
-    sinh::Vector{Float64}   # sinh(tg0²/(2n))
-    cosh::Vector{Float64}   # cosh(tg0²/(2n))
-    sinhp::Vector{Float64}  # sinh(tg0²/(2n+2))
-    coshp::Vector{Float64}  # cosh(tg0²/(2n+2))
+    sinh::NTuple{32,Float64}    # sinh(tg0²/(2n))
+    cosh::NTuple{32,Float64}    # cosh(tg0²/(2n))
+    sinhp::NTuple{32,Float64}   # sinh(tg0²/(2n+2))
+    coshp::NTuple{32,Float64}   # cosh(tg0²/(2n+2))
+
+    sh2::NTuple{32,Float64}     # sinh²(tg0²/(2n))
+    shch::NTuple{32,Float64}    # sinh(tg0²/(2n)) · cosh(tg0²/(2n))
+    shp2::NTuple{32,Float64}    # sinh²(tg0²/(2n+2))
+    shchp::NTuple{32,Float64}   # sinh(tg0²/(2n+2)) · cosh(tg0²/(2n+2))
 
     gauss_norm_n::Float64
     gauss_norm_np1::Float64
 end
 
+const MAX_PN_CACHE_ENTRIES = 32
+const MAX_CACHE_ENTRIES = 32
+
 const _PN_CACHE = Dict{Int,PnQuadEntry}()
+const _PN_CACHE_ORDER = Int[]
 const _PN_CACHE_LOCK = Threads.SpinLock()
 
 """
     reset_caches!()
 
-Empty Vacuum's run-filled module-level caches: the per-n Legendre quadrature entries and the
-singular-quadrature data. Called after the precompile workload so no run state is serialized
-into the package image.
+Empty Vacuum's run-filled module-level caches: the per-n Legendre quadrature entries, the
+singular-quadrature data, and the 3D kernel workspace pool. Called after the precompile workload
+so no run state is serialized into the package image.
 """
 function reset_caches!()
-    @lock _PN_CACHE_LOCK empty!(_PN_CACHE)
+    @lock _PN_CACHE_LOCK begin
+        empty!(_PN_CACHE)
+        empty!(_PN_CACHE_ORDER)
+    end
     @lock _SINGULAR_QUAD_LOCK begin
         SINGULAR_QUAD_CACHE[] = nothing
         empty!(_SINGULAR_QUAD_DICT)
+        empty!(_SINGULAR_QUAD_ORDER)
     end
-    @lock _KERNEL_WS_LOCK empty!(_KERNEL_WS_CACHE)
+    @lock _KERNEL_WS_LOCK begin
+        _KERNEL_WS_GEN[] += 1
+        empty!(_KERNEL_WS_CACHE)
+        empty!(_KERNEL_WS_ORDER)
+    end
     return nothing
 end
 
 """
     get_pn_quad_cache(n::Int) -> PnQuadEntry
 
-Return cached sinh/cosh values for toroidal mode `n`, computing on first access.
+Return cached sinh/cosh values for toroidal mode `n`, computing on first access. The cache is a
+capacity-bounded FIFO (`MAX_PN_CACHE_ENTRIES`) so arbitrary mode sweeps stay bounded in memory.
 Takes a lock, so call it once per kernel call and pass the entry down.
 """
-get_pn_quad_cache(n::Int) = @lock _PN_CACHE_LOCK get!(() -> _make_pn_quad_entry(n), _PN_CACHE, n)
+function get_pn_quad_cache(n::Int)
+    @lock _PN_CACHE_LOCK begin
+        haskey(_PN_CACHE, n) && return _PN_CACHE[n]
+        if length(_PN_CACHE) >= MAX_PN_CACHE_ENTRIES
+            old = popfirst!(_PN_CACHE_ORDER)
+            delete!(_PN_CACHE, old)
+        end
+        entry = _make_pn_quad_entry(n)
+        _PN_CACHE[n] = entry
+        push!(_PN_CACHE_ORDER, n)
+        return entry
+    end
+end
 
 function _make_pn_quad_entry(n::Int)
     @assert n >= 1 "PnQuadEntry is only defined for n ≥ 1 (Γ(1/2 - n) diverges at n = 0)"
     inv_2n = 1.0 / (2.0 * n)
     inv_2np2 = 1.0 / (2.0 * n + 2.0)
-    sh = Vector{Float64}(undef, 32)
-    ch = Vector{Float64}(undef, 32)
-    shp = Vector{Float64}(undef, 32)
-    chp = Vector{Float64}(undef, 32)
-    @inbounds for ig in 1:32
-        x = _PN_TG02[ig] * inv_2n
-        xp = _PN_TG02[ig] * inv_2np2
-        sh[ig] = sinh(x)
-        ch[ig] = cosh(x)
-        shp[ig] = sinh(xp)
-        chp[ig] = cosh(xp)
-    end
+    sh = ntuple(ig -> sinh(_PN_TG02[ig] * inv_2n), 32)
+    ch = ntuple(ig -> cosh(_PN_TG02[ig] * inv_2n), 32)
+    shp = ntuple(ig -> sinh(_PN_TG02[ig] * inv_2np2), 32)
+    chp = ntuple(ig -> cosh(_PN_TG02[ig] * inv_2np2), 32)
+    sh2 = ntuple(ig -> sh[ig] * sh[ig], 32)
+    shch = ntuple(ig -> sh[ig] * ch[ig], 32)
+    shp2 = ntuple(ig -> shp[ig] * shp[ig], 32)
+    shchp = ntuple(ig -> shp[ig] * chp[ig], 32)
 
     # Γ(1/2 - n) = √π / ∏_{i=1}^{n} (1/2 - i) for n ≥ 1
     sqpi = sqrt(π)
@@ -88,5 +116,5 @@ function _make_pn_quad_entry(n::Int)
     gauss_norm_n = sqtwo / (n * sqpi * gamn)
     gauss_norm_np1 = sqtwo / ((n + 1.0) * sqpi * gamp)
 
-    return PnQuadEntry(sh, ch, shp, chp, gauss_norm_n, gauss_norm_np1)
+    return PnQuadEntry(sh, ch, shp, chp, sh2, shch, shp2, shchp, gauss_norm_n, gauss_norm_np1)
 end

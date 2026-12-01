@@ -239,10 +239,14 @@ for fast evaluation in `free_compute_total` during the edge dW scan.
         psi_array[i] = find_zero(psi -> profiles.q_spline(psi) - qi, (ctrl.dW_edge_scan_start, intr.psilim), Roots.Brent())
     end
 
+    # Conformal walls follow the plasma surface, so they must be rebuilt at every psi. Other wall
+    # shapes are only reused by the vacuum kernel when their coordinates exactly match.
+    wall_cache = intr.wall_settings isa Vacuum.ConformalWall ? nothing : Vacuum._WallMatrixCache()
+
     # Raw vacuum matrix at each scan psi (singfac NOT applied; free_compute_total applies it analytically)
     function vacuum_matrix!(i)
         vac_inputs = Vacuum.VacuumInput(equil, psi_array[i], ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, intr.mlow:intr.mhigh, intr.nlow:intr.nhigh)
-        @views wv_array[i, :, :] .= Vacuum.compute_vacuum_response(vac_inputs, intr.wall_settings; threaded=false).wv
+        @views wv_array[i, :, :] .= Vacuum.compute_vacuum_response(vac_inputs, intr.wall_settings; threaded=false, wall_cache).wv
     end
     if ctrl.nzeta_vacuum == 1
         # The matrices are independent, so each is its own task; inner kernels stay single-threaded here.
