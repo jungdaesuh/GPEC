@@ -5,7 +5,7 @@
 # Distinct from the matching Δ of Riccati.jl: a reduced Riccati ODE at the electron diamagnetic frequency gives the
 # ratio delta_s/d_beta, which depends only on Q_e, P_perp, P_tor, tau and D_norm.
 
-using OrdinaryDiffEq
+using OrdinaryDiffEqRosenbrock
 
 # ---------------------------------------------------------------------
 # Pre-computed q-independent constants for the del_s Riccati ODE.

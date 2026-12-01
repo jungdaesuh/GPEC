@@ -8,7 +8,7 @@
 # growth rate s = γ − iω (ĝ = s·τ_k) and `layer_response` the dispersion scans' Q = (ω + iγ)·τ_k (ĝ = −i·Q).
 # Only the `tearing` channel of the returned `InnerLayerResponse` is populated; the interchange channel is zero.
 
-using OrdinaryDiffEq
+using OrdinaryDiffEqRosenbrock
 
 # ---------------------------------------------------------------------
 # Coefficients of the two-fluid layer A, B, C terms (Fitzpatrick 2023).

@@ -161,7 +161,7 @@ using TOML
     end
 
     @testset "an equilibrium ODE solve that stops early is an error" begin
-        using OrdinaryDiffEq
+        using OrdinaryDiffEqVerner
         check = GeneralizedPerturbedEquilibrium.Equilibrium.check_equil_solve
         prob = ODEProblem((u, p, t) -> u, 1.0, (0.0, 10.0))
         sol = solve(prob, Vern9())
@@ -171,7 +171,7 @@ using TOML
         terminated = solve(prob, Vern9(); callback=ContinuousCallback((u, t, integrator) -> t - 0.5, terminate!))
         @test check(terminated, "test") === terminated
         # Only Success and Terminated count as finished; other "successful" codes are nonlinear-solver exits.
-        stalled = OrdinaryDiffEq.SciMLBase.solution_new_retcode(sol, ReturnCode.StalledSuccess)
+        stalled = OrdinaryDiffEqVerner.SciMLBase.solution_new_retcode(sol, ReturnCode.StalledSuccess)
         @test_throws r"retcode StalledSuccess" check(stalled, "test")
 
         # A trial shaping solve that stops early must come out of the ν root-find, not become its ν = qa/qc fallback.

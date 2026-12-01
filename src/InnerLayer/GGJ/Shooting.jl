@@ -10,7 +10,7 @@
 
 using LinearAlgebra
 using SpecialFunctions: gamma
-using OrdinaryDiffEq
+using OrdinaryDiffEqTsit5
 
 """
     GGJShootingSystem

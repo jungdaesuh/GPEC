@@ -33,9 +33,15 @@ the same name, so every saved result adds the deck it was computed from.
 """
 function record_inputs!(target::Union{HDF5.File,HDF5.Group}, result)
     path = "Input/gpec_toml_raw"
-    deck = haskey(target, path) ? TOML.parse(read(target[path])) : Dict{String,Any}()
-    merge!(deck, deck_sections(result))
-    haskey(target, path) && HDF5.delete_object(target, path)
+    sections = deck_sections(result)
+    exists = haskey(target, path)
+    # Nothing to add and nothing to create: leave the record untouched.
+    isempty(sections) && exists && return nothing
+    deck = exists ? TOML.parse(read(target[path])) : Dict{String,Any}()
+    # Every section already recorded identically: skip the delete and rewrite.
+    exists && all(p -> haskey(deck, first(p)) && isequal(deck[first(p)], last(p)), sections) && return nothing
+    merge!(deck, sections)
+    exists && HDF5.delete_object(target, path)
     target[path] = sprint(TOML.print, deck)
     return nothing
 end

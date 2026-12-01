@@ -4,7 +4,7 @@ using LinearAlgebra
 using LinearAlgebra.LAPACK
 using TOML
 using FFTW
-using OrdinaryDiffEq
+using OrdinaryDiffEqVerner
 using HDF5
 using JLD2
 using FastInterpolations

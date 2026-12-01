@@ -23,14 +23,14 @@ import Logging
     stability = Dict{String,Any}(
         "Equilibrium" => Dict{String,Any}(
             "jac_type" => "pest", "grid_type" => "core_edge_packed", "psilow" => 1e-4, "psihigh" => 0.9995,
-            "mpsi" => 16, "mtheta" => 256, "newq0" => 0, "flux_surface_rtol" => 1e-7
+            "mpsi" => 16, "mtheta" => 64, "newq0" => 0, "flux_surface_rtol" => 1e-7
         ),
         "Wall" => Dict{String,Any}("shape" => "conformal", "standoff_fraction" => 0.2415, "equal_arc_wall" => true),
         "ForceFreeStates" => Dict{String,Any}(
             "vac_flag" => true, "dW_edge_scan_start" => 0.99, "qlow" => 1.02, "qhigh" => 1e3, "nn" => 1,
             "mtheta_vacuum" => 64, "singfac_min" => 1e-4
         ),
-        "Solovev" => Dict{String,Any}("mr" => 128, "mz" => 128, "ma" => 128, "elongation" => 1.6, "a" => 0.33, "r0" => 1.0, "q0" => 1.9)
+        "Solovev" => Dict{String,Any}("mr" => 64, "mz" => 64, "ma" => 64, "elongation" => 1.6, "a" => 0.33, "r0" => 1.0, "q0" => 1.9)
     )
 
     # examples/TJ_kinetic_NTV_example, coarsened, at a DIII-D-like size so the DIII-D C-coil forcing applies, and on the
