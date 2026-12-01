@@ -193,8 +193,8 @@ perturbation and geometric-matrix interpolants. Equilibrium and kinetic profiles
     numpert_total::Int = 0         # Total modes: mpert × npert
 
     # Perturbation mode interpolants (populated from PerturbedEquilibriumState)
-    dbob_m::Any = nothing          # δB/B perturbation modes (CubicSeriesInterpolant)
-    divx_m::Any = nothing          # ∇·ξ⊥ perturbation modes (CubicSeriesInterpolant)
+    dbob_m::Union{Nothing,GeomInterp} = nothing   # δB/B perturbation modes (CubicSeriesInterpolant)
+    divx_m::Union{Nothing,GeomInterp} = nothing   # ∇·ξ⊥ perturbation modes (CubicSeriesInterpolant)
 
     # Upper ψ bound (FFS psilim); the perturbation interpolants are invalid beyond it,
     # so the outer ψ quadrature clips here.
@@ -216,7 +216,7 @@ perturbation and geometric-matrix interpolants. Equilibrium and kinetic profiles
     zmats::Union{Nothing,GeomInterp} = nothing
 
     # Clebsch displacement vectors for mode-coupled dW contraction
-    xs_m::Any = nothing            # Vector of 3 CubicSeriesInterpolants: [ξ^ψ, ∂ξ^ψ/∂ψ, ξ^α]
+    xs_m::Union{Nothing,Vector{GeomInterp}} = nothing  # [ξ^ψ, ∂ξ^ψ/∂ψ, ξ^α] CubicSeriesInterpolants
 
     # Method tracking — available methods/docs come from `METHOD_REGISTRY`.
     method::String = ""
@@ -281,7 +281,7 @@ function set_perturbation_data!(kf_intr::KineticForcesInternal, pe_state::Pertur
     end
 
     xi_modes = pe_state.xi_modes
-    psi_grid = pe_state.psi_grid
+    psi_grid = convert(Vector{Float64}, pe_state.psi_grid)
     npsi = length(psi_grid)
     kf_intr.psilow = psi_grid[1]
     mpert = ffs.mpert
@@ -294,7 +294,7 @@ function set_perturbation_data!(kf_intr::KineticForcesInternal, pe_state::Pertur
     xs_m_1 = cubic_interp(psi_grid, Series(xi_modes.clebsch_psi); itp_opts...)
     xs_m_2 = cubic_interp(psi_grid, Series(xi_modes.clebsch_psi1); itp_opts...)
     xs_m_3 = cubic_interp(psi_grid, Series(clebsch_alpha_mat); itp_opts...)
-    kf_intr.xs_m = [xs_m_1, xs_m_2, xs_m_3]
+    kf_intr.xs_m = GeomInterp[xs_m_1, xs_m_2, xs_m_3]
 
     # Build geometric matrices (S,T,X,Y,Z) for JBB deweighting
     geom_mats = ForceFreeStates.build_kinetic_metric_matrices(equil, ffs, metric)
@@ -324,38 +324,42 @@ function set_perturbation_data!(kf_intr::KineticForcesInternal, pe_state::Pertur
     hint_y = Ref(1)
     hint_z = Ref(1)
 
-    for ipsi in 1:npsi
-        psi = psi_grid[ipsi]
+    # Small mpert×mpert products: keep BLAS single-threaded so the per-ψ loop does not
+    # oversubscribe when OPENBLAS_NUM_THREADS is unset.
+    Utilities.with_blas_threads(1) do
+        for ipsi in 1:npsi
+            psi = psi_grid[ipsi]
 
-        # Get Clebsch displacement vectors at this ψ
-        xsp = view(xi_modes.clebsch_psi, ipsi, :)       # ξ^ψ [mpert]
-        xmp1 = view(xi_modes.clebsch_psi1, ipsi, :)       # ∂ξ^ψ/∂ψ [mpert]
-        xms = view(clebsch_alpha_mat, ipsi, :)            # ξ^α [mpert]
+            # Get Clebsch displacement vectors at this ψ
+            xsp = view(xi_modes.clebsch_psi, ipsi, :)       # ξ^ψ [mpert]
+            xmp1 = view(xi_modes.clebsch_psi1, ipsi, :)       # ∂ξ^ψ/∂ψ [mpert]
+            xms = view(clebsch_alpha_mat, ipsi, :)            # ξ^α [mpert]
 
-        # Evaluate geometric matrices at ψ → mpert² flat vectors, reshape to mpert×mpert
-        geom_mats.smats(smat_flat, psi; hint=hint_s)
-        geom_mats.tmats(tmat_flat, psi; hint=hint_t)
-        geom_mats.xmats(xmat_flat, psi; hint=hint_x)
-        geom_mats.ymats(ymat_flat, psi; hint=hint_y)
-        geom_mats.zmats(zmat_flat, psi; hint=hint_z)
+            # Evaluate geometric matrices at ψ → mpert² flat vectors, reshape to mpert×mpert
+            geom_mats.smats(smat_flat, psi; hint=hint_s)
+            geom_mats.tmats(tmat_flat, psi; hint=hint_t)
+            geom_mats.xmats(xmat_flat, psi; hint=hint_x)
+            geom_mats.ymats(ymat_flat, psi; hint=hint_y)
+            geom_mats.zmats(zmat_flat, psi; hint=hint_z)
 
-        smat = reshape(smat_flat, mpert, mpert)
-        tmat = reshape(tmat_flat, mpert, mpert)
-        xmat = reshape(xmat_flat, mpert, mpert)
-        ymat = reshape(ymat_flat, mpert, mpert)
-        zmat = reshape(zmat_flat, mpert, mpert)
+            smat = reshape(smat_flat, mpert, mpert)
+            tmat = reshape(tmat_flat, mpert, mpert)
+            xmat = reshape(xmat_flat, mpert, mpert)
+            ymat = reshape(ymat_flat, mpert, mpert)
+            zmat = reshape(zmat_flat, mpert, mpert)
 
-        # jbb_kapx = smat·xsp + tmat·xms;  jbb_divx = xmat·xmp1 + ymat·xsp + zmat·xms
-        mul!(jbb_kapx, smat, xsp)
-        mul!(jbb_kapx, tmat, xms, 1.0 + 0.0im, 1.0 + 0.0im)   # += tmat * xms
-        mul!(jbb_divx, xmat, xmp1)
-        mul!(jbb_divx, ymat, xsp, 1.0 + 0.0im, 1.0 + 0.0im)  # += ymat * xsp
-        mul!(jbb_divx, zmat, xms, 1.0 + 0.0im, 1.0 + 0.0im)  # += zmat * xms
-        @. jbb_dbob = -(jbb_divx + jbb_kapx)
+            # jbb_kapx = smat·xsp + tmat·xms;  jbb_divx = xmat·xmp1 + ymat·xsp + zmat·xms
+            mul!(jbb_kapx, smat, xsp)
+            mul!(jbb_kapx, tmat, xms, 1.0 + 0.0im, 1.0 + 0.0im)   # += tmat * xms
+            mul!(jbb_divx, xmat, xmp1)
+            mul!(jbb_divx, ymat, xsp, 1.0 + 0.0im, 1.0 + 0.0im)  # += ymat * xsp
+            mul!(jbb_divx, zmat, xms, 1.0 + 0.0im, 1.0 + 0.0im)  # += zmat * xms
+            @. jbb_dbob = -(jbb_divx + jbb_kapx)
 
-        # Inverse DFT to θ-space, divide by J·B², forward DFT back
-        _jbb_deweight!(view(dbob_m_data, ipsi, :), jbb_dbob, ft, psi, equil, mthsurf, theta_buf)
-        _jbb_deweight!(view(divx_m_data, ipsi, :), jbb_divx, ft, psi, equil, mthsurf, theta_buf)
+            # Inverse DFT to θ-space, divide by J·B², forward DFT back
+            _jbb_deweight!(view(dbob_m_data, ipsi, :), jbb_dbob, ft, psi, equil, mthsurf, theta_buf)
+            _jbb_deweight!(view(divx_m_data, ipsi, :), jbb_divx, ft, psi, equil, mthsurf, theta_buf)
+        end
     end
 
     # Build CubicSeriesInterpolants over ψ for dbob_m and divx_m

@@ -19,6 +19,10 @@ const HINT_STEP_BUDGET = 8
 # Slack on the root-count tests below. Generous by design: a wrongly admitted repeated
 # root is a near-touch at a stationary point, which the monotone-window filter rejects.
 const ROOT_COUNT_TOL = 64 * eps(Float64)
+# Re-anchor the contiguous-mfac cis recurrence this often. Each multiplication adds ~1 ulp
+# of phase error, so an unanchored sweep over a wide mfac (-64:64) drifts past 1e-13;
+# re-anchoring every 16 modes bounds the drift near 1e-14 while keeping 15/16 of the cis calls.
+const _CIS_REANCHOR_STRIDE = 16
 
 # ============================================================================
 # BounceData struct
@@ -134,36 +138,77 @@ function powspace(xmin::Float64, xmax::Float64, pow::Int, num::Int, endpoints::S
     if xmax <= xmin
         error("powspace: xmax ($xmax) must be greater than xmin ($xmin)")
     end
-
-    # Linear base grid in [-1,1], [0,1], or [-1,0]
-    x = if endpoints == "lower"
-        collect(range(-1.0, 0.0; length=num))
-    elseif endpoints == "upper"
-        collect(range(0.0, 1.0; length=num))
-    elseif endpoints == "both"
-        collect(range(-1.0, 1.0; length=num))
-    else
+    if !(endpoints in ("lower", "upper", "both"))
         error("powspace: invalid endpoints '$endpoints' — use lower, upper, or both")
     end
 
-    # Concentration weight: |(x-1)(x+1)|^pow
-    weights = abs.((x .- 1.0) .* (x .+ 1.0)) .^ pow
-
-    # Antiderivative of |(1-x²)|^pow — analytic for pow ≤ 9
-    points = _powspace_antideriv(x, pow)
-
-    # Stretch to desired range [xmin, xmax]
-    deltay = points[end] - points[1]
-    deltax = xmax - xmin
-    scale = deltax / deltay
-    points .= points .* scale
-    weights .= weights .* scale
-    points .= points .- points[1] .+ xmin
-
-    # Weight includes the base grid span
-    weights .= weights .* (x[end] - x[1])
-
+    # The unit-interval grid depends only on (pow, num, endpoints); map it onto the request.
+    u_pts, u_wts = _powspace_unit(pow, num, endpoints)
+    span = xmax - xmin
+    points = Vector{Float64}(undef, num)
+    weights = Vector{Float64}(undef, num)
+    @inbounds for i in 1:num
+        points[i] = xmin + span * u_pts[i]
+        weights[i] = span * u_wts[i]
+    end
     return points, weights
+end
+
+# Unit-interval [0,1] grids, immutable once built and shared read-only by every caller.
+const _POWSPACE_UNIT_CACHE = Dict{Tuple{Int,Int,String},Tuple{Vector{Float64},Vector{Float64}}}()
+const _POWSPACE_CACHE_LOCK = ReentrantLock()
+
+"""
+    _powspace_unit(pow, num, endpoints) → (u_pts, u_wts)
+
+Cached `powspace(0, 1, pow, num, endpoints)`. The returned arrays must never be mutated.
+"""
+function _powspace_unit(pow::Int, num::Int, endpoints::String)
+    lock(_POWSPACE_CACHE_LOCK) do
+        get!(_POWSPACE_UNIT_CACHE, (pow, num, endpoints)) do
+            # Linear base grid in [-1,1], [0,1], or [-1,0]
+            x = if endpoints == "lower"
+                collect(range(-1.0, 0.0; length=num))
+            elseif endpoints == "upper"
+                collect(range(0.0, 1.0; length=num))
+            elseif endpoints == "both"
+                collect(range(-1.0, 1.0; length=num))
+            else
+                error("powspace: invalid endpoints '$endpoints' — use lower, upper, or both")
+            end
+
+            # Concentration weight: |(x-1)(x+1)|^pow
+            weights = abs.((x .- 1.0) .* (x .+ 1.0)) .^ pow
+
+            # Antiderivative of |(1-x²)|^pow — analytic for pow ≤ 9
+            points = _powspace_antideriv(x, pow)
+
+            # Stretch to the unit range [0, 1].
+            deltay = points[end] - points[1]
+            scale = 1.0 / deltay
+            points .= points .* scale
+            weights .= weights .* scale
+            points .= points .- points[1]
+            weights .= weights .* (x[end] - x[1])
+            (points, weights)
+        end
+    end
+end
+
+"""
+    _fill_powspace!(points, weights, xmin, xmax, pow, endpoints)
+
+Fill pre-allocated grid buffers from the cached unit grid, avoiding per-λ allocation.
+"""
+function _fill_powspace!(points::Vector{Float64}, weights::Vector{Float64},
+    xmin::Float64, xmax::Float64, pow::Int, endpoints::String)
+    u_pts, u_wts = _powspace_unit(pow, length(points), endpoints)
+    span = xmax - xmin
+    @inbounds for i in eachindex(points)
+        points[i] = xmin + span * u_pts[i]
+        weights[i] = span * u_wts[i]
+    end
+    return nothing
 end
 
 """
@@ -292,6 +337,16 @@ function compute_bounce_geometry(
 )
     mpert = length(mfac)
 
+    # Per-surface dispatch/loop invariants: whether the perturbation modes are all zero and
+    # whether mfac is a contiguous run (allowing the cis recurrence instead of a cis per mode).
+    has_perturbation = any(!iszero, dbob_m_f) || any(!iszero, divx_m_f)
+    is_contig_mfac = !isempty(mfac) &&
+                     all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
+
+    # v_par reuses the sampled B_val when tspl column 1 is the B_vpar spline itself,
+    # avoiding a duplicate spline evaluation; custom callbacks evaluate B_vpar separately.
+    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
+
     # Per-surface scratch, reused across all λ.
     scr = BounceScratch(ntheta, mpert)
 
@@ -332,9 +387,12 @@ function compute_bounce_geometry(
         sigma = lmda > (bo / bmax) ? 0 : 1
         sigma_arr[ilmda] = sigma
 
-        # Find bounce points and build θ sub-grid
-        _, _, tdt_pts, tdt_wts = _find_bounce_points_and_grid(
+        # Find bounce points and fill the cached θ sub-grid in place.
+        t1, t2 = _find_bounce_points_and_grid(
             lmda, bo, sigma, B_vpar, theta_bmax, psi, ntheta, bf, bpts_buf, hints)
+        _fill_powspace!(scr.tdt_pts, scr.tdt_wts, t1, t2, sigma == 0 ? 4 : 2, "both")
+        tdt_pts = scr.tdt_pts
+        tdt_wts = scr.tdt_wts
 
         # Bounce integrands sampled along the orbit
         total_wb, total_wd = _bounce_samples!(
@@ -342,8 +400,8 @@ function compute_bounce_geometry(
             do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
             do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
             tdt_pts, tdt_wts, lmda, n, q, bo,
-            tspl, B_vpar, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
-            do_matrices, mpert, scr)
+            tspl, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
+            has_perturbation, is_contig_mfac, mpert, scr, vpar_source)
 
         # Degenerate orbit: every output of this λ stays zero.
         total_wb ≈ 0.0 && continue
@@ -387,6 +445,10 @@ function bounce_harmonic(geometry::BounceGeometry, l::Int, n::Int, q::Float64, r
     dJdJ_arr = zeros(Float64, nlmda)
     wmats_arr = do_matrices ? zeros(ComplexF64, nlmda, nqty_matrix(mpert)) : nothing
 
+    # Harmonic-independent matrix combinations, built once for every λ of this call.
+    symat = do_matrices ? 3 * smat + ymat : nothing
+    tzmat = do_matrices ? 3 * tmat + zmat : nothing
+
     for ilmda in 1:nlmda
         geometry.valid[ilmda] || continue
         sigma = geometry.sigma[ilmda]
@@ -397,7 +459,7 @@ function bounce_harmonic(geometry::BounceGeometry, l::Int, n::Int, q::Float64, r
             do_matrices ? view(geometry.wmu_mt, :, :, ilmda) : nothing,
             do_matrices ? view(geometry.wen_mt, :, :, ilmda) : nothing,
             geometry.total_wb[ilmda], geometry.wbbar[ilmda], lnq, sigma, ro,
-            do_matrices, mpert, smat, tmat, xmat, ymat, zmat, scr)
+            mpert, smat, tmat, xmat, symat, tzmat, scr)
         dJdJ_arr[ilmda] = dJdJ_val
 
         if do_matrices && !isnothing(wmats_lmda)
@@ -435,7 +497,9 @@ partially are `fill!`-reset per λ.
   - `wmu_ba::Vector{ComplexF64}`: length `mpert` — bounce-averaged W_μ
   - `wen_ba::Vector{ComplexF64}`: length `mpert` — bounce-averaged W_E
   - `wmats_lmda::Vector{ComplexF64}`: length `nqty_matrix(mpert)` — packed W outer products
+  - `wx`, `wy`, `wz`, `wtmp::Vector{ComplexF64}`: length `mpert` — in-place matrix-path products
   - `tspl_f::Vector{Float64}`: length 5 — in-place tspl(θ) evaluation
+  - `tdt_pts`, `tdt_wts::Vector{Float64}`: length `ntheta` — per-λ powspace θ grid
   - `int_w::Vector{Float64}`, `cumint_W::Matrix{Float64}`: precomputed exact-cubic
     quadrature weights on the fixed unit θ-grid (`∫ = int_w·y`, `cumulative = cumint_W·y`);
     shared read-only across surfaces, see `_quadrature_weights`
@@ -454,7 +518,13 @@ struct BounceScratch
     wmu_ba::Vector{ComplexF64}
     wen_ba::Vector{ComplexF64}
     wmats_lmda::Vector{ComplexF64}
+    wx::Vector{ComplexF64}
+    wy::Vector{ComplexF64}
+    wz::Vector{ComplexF64}
+    wtmp::Vector{ComplexF64}
     tspl_f::Vector{Float64}
+    tdt_pts::Vector{Float64}
+    tdt_wts::Vector{Float64}
     int_w::Vector{Float64}
     cumint_W::Matrix{Float64}
 end
@@ -475,7 +545,13 @@ function BounceScratch(ntheta::Int, mpert::Int)
         Vector{ComplexF64}(undef, mpert),
         Vector{ComplexF64}(undef, mpert),
         Vector{ComplexF64}(undef, nqty_matrix(mpert)),
+        Vector{ComplexF64}(undef, mpert),
+        Vector{ComplexF64}(undef, mpert),
+        Vector{ComplexF64}(undef, mpert),
+        Vector{ComplexF64}(undef, mpert),
         Vector{Float64}(undef, 5),
+        Vector{Float64}(undef, ntheta),
+        Vector{Float64}(undef, ntheta),
         int_w,
         cumint_W
     )
@@ -488,11 +564,13 @@ const _QUAD_WEIGHTS_LOCK = ReentrantLock()
 """
     reset_caches!()
 
-Empty KineticForces' run-filled module-level caches (the θ-quadrature weights by ntheta). Called
-after the precompile workload so no run state is serialized into the package image.
+Empty KineticForces' run-filled module-level caches (the θ-quadrature weights by ntheta and
+the unit-interval powspace grids). Called after the precompile workload so no run state is
+serialized into the package image.
 """
 function reset_caches!()
     @lock _QUAD_WEIGHTS_LOCK empty!(_QUAD_WEIGHTS)
+    @lock _POWSPACE_CACHE_LOCK empty!(_POWSPACE_UNIT_CACHE)
     return nothing
 end
 
@@ -876,8 +954,8 @@ end
 
 
 """
-Find bounce points for trapped/passing particles and build θ sub-grid.
-Returns (t1, t2, theta_points, theta_weights).
+Find bounce points for trapped/passing particles; returns the orbit interval `(t1, t2)`.
+The θ sub-grid itself is filled in place from the cached unit powspace by the caller.
 """
 function _find_bounce_points_and_grid(
     lmda::Float64, bo::Float64, sigma::Int,
@@ -908,16 +986,12 @@ function _find_bounce_points_and_grid(
             t1, t2 = _find_deepest_well(bpts, B_vpar, lmda, bo)
         end
 
-        # Power-law grid refined near bounce points
-        tdt_pts, tdt_wts = powspace(t1, t2, 4, ntheta, "both")
-
     else  # passing — full transit
         t1 = theta_bmax
         t2 = theta_bmax + 1.0
-        tdt_pts, tdt_wts = powspace(t1, t2, 2, ntheta, "both")
     end
 
-    return t1, t2, tdt_pts, tdt_wts
+    return t1, t2
 end
 
 
@@ -959,13 +1033,41 @@ end
 
 
 """
-    _bounce_samples!(fsi_wb, jvtheta, wmu_mt, wen_mt, tdt_pts, tdt_wts, lmda, n, q, bo, tspl, B_vpar,
-                     chi1, mfac, dbob_m_f, divx_m_f, divxfac, do_matrices, mpert, scr) → (total_wb, total_wd)
+Evaluate a `tspl` callback into `out`. Native `CubicSeriesInterpolant`s take the resumable
+cell `hint`; any other custom callback keeps its `(out, θ) -> ...` signature (no `hint`).
+"""
+@inline _eval_tspl!(out::Vector{Float64}, tspl::FastInterpolations.CubicSeriesInterpolant, θmod::Float64, hint::Ref{Int}) =
+    tspl(out, θmod; hint=hint)
+@inline _eval_tspl!(out::Vector{Float64}, tspl, θmod::Float64, ::Ref{Int}) =
+    tspl(out, θmod)
 
-Sample the bounce integrands of one orbit on its θ sub-grid and integrate them: writes the cumulative
-bounce action into `fsi_wb`, the action integrand into `jvtheta` and, on the matrix path, the W_μ/W_E
-samples into `wmu_mt`/`wen_mt`; returns the total bounce-action and drift integrals. Nothing here depends
-on the bounce harmonic.
+"""
+`B(θ)` used for the parallel-velocity factor: `nothing` reuses the already-sampled `B_val`
+(the native fast path, where `tspl` column 1 is the `B_vpar` spline), otherwise evaluate
+the supplied callback/spline.
+"""
+@inline _vpar_B(::Nothing, B_val::Float64, ::Float64) = B_val
+@inline _vpar_B(B_vpar, ::Float64, θmod::Float64) = B_vpar(θmod)
+
+"""
+Whether `tspl` column 1 is exactly the native `B_vpar` spline, so `v_par` can reuse the
+already-evaluated `B_val` instead of evaluating a duplicate spline.
+"""
+function _tspl_matches_bvpar(tspl, B_vpar)
+    tspl isa FastInterpolations.CubicSeriesInterpolant || return false
+    B_vpar isa FastInterpolations.CubicInterpolant || return false
+    tspl.cache.x == B_vpar.cache.x || return false
+    tspl.bc_for_solve == B_vpar.bc || return false
+    size(tspl.y, 1) == length(B_vpar.y) || return false
+    return @view(tspl.y[:, 1]) == B_vpar.y
+end
+
+
+"""
+    _bounce_samples!(...old signature with B_vpar and do_matrices...)
+
+Backward-compatible entry point used by unit tests: derives the perturbation/contiguity flags
+and keeps the old v_par-from-`B_vpar` convention for custom test splines.
 """
 function _bounce_samples!(
     fsi_wb::AbstractVector{Float64}, jvtheta::AbstractVector{ComplexF64}, wmu_mt, wen_mt,
@@ -974,6 +1076,37 @@ function _bounce_samples!(
     tspl, B_vpar, chi1::Float64,
     mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
     divxfac::Float64, do_matrices::Bool, mpert::Int, scr::BounceScratch
+)
+    has_perturbation = any(!iszero, dbob_m_f) || any(!iszero, divx_m_f)
+    contig_mfac = !isempty(mfac) &&
+                  all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
+    # The numerator B_val stays tspl_f[1]; only v_par may come from B_vpar.
+    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
+    return _bounce_samples!(fsi_wb, jvtheta, wmu_mt, wen_mt,
+        tdt_pts, tdt_wts, lmda, n, q, bo, tspl, chi1,
+        mfac, dbob_m_f, divx_m_f, divxfac, has_perturbation, contig_mfac, mpert, scr,
+        vpar_source)
+end
+
+"""
+    _bounce_samples!(fsi_wb, jvtheta, wmu_mt, wen_mt, tdt_pts, tdt_wts, lmda, n, q, bo, tspl,
+                     chi1, mfac, dbob_m_f, divx_m_f, divxfac, has_perturbation, contig_mfac,
+                     mpert, scr) → (total_wb, total_wd)
+
+Sample the bounce integrands of one orbit on its θ sub-grid and integrate them: writes the cumulative
+bounce action into `fsi_wb`, the action integrand into `jvtheta` and, on the matrix path, the W_μ/W_E
+samples into `wmu_mt`/`wen_mt`; returns the total bounce-action and drift integrals. Nothing here depends
+on the bounce harmonic. Dispatches on `wmu_mt`/`wen_mt` so the scalar path carries no matrix work.
+"""
+function _bounce_samples!(
+    fsi_wb::AbstractVector{Float64}, jvtheta::AbstractVector{ComplexF64},
+    wmu_mt::Nothing, wen_mt::Nothing,
+    tdt_pts::Vector{Float64}, tdt_wts::Vector{Float64},
+    lmda::Float64, n::Int, q::Float64, bo::Float64,
+    tspl, chi1::Float64,
+    mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
+    divxfac::Float64, has_perturbation::Bool, contig_mfac::Bool, mpert::Int, scr::BounceScratch,
+    vpar_source=nothing
 )
     ntheta = length(tdt_pts)
     theta0 = tdt_pts[1]
@@ -988,30 +1121,27 @@ function _bounce_samples!(
     # Action integrand
     fill!(jvtheta, ComplexF64(0.0))
 
-    # W vectors for matrix path
-    if do_matrices
-        fill!(wmu_mt, ComplexF64(0.0))
-        fill!(wen_mt, ComplexF64(0.0))
-    end
-
-    # Scratch for hot-loop tspl evaluation + Fourier-basis buffer (fully written per use).
+    # Scratch for hot-loop tspl evaluation (fully written per use).
     tspl_f = scr.tspl_f
-    expm = scr.expm
+    tspl_hint = Ref(1)
+
+    # λ/bo and the perturbation Fourier sums are the hot-loop invariants.
+    lmda_over_bo = lmda / bo
 
     for i in 2:ntheta-1  # Edge weights are 0 from powspace
         θ = tdt_pts[i]
         dt = tdt_wts[i]
         θmod = mod(θ, 1.0)
 
-        tspl(tspl_f, θmod)
+        _eval_tspl!(tspl_f, tspl, θmod, tspl_hint)
         B_val = tspl_f[1]
         dBdpsi = tspl_f[2]
         jac = tspl_f[4]
         djdpsi = tspl_f[5]
 
-        # v_par from the periodic cubic (consistent with the bounce points);
-        # the periodic tspl B_val remains the numerator field in the integrands.
-        vpar = 1.0 - (lmda / bo) * B_vpar(θmod)
+        # v_par from B_vpar (the bounce-point spline), unless this tspl is that same spline,
+        # in which case the sampled B_val already is B_vpar(θmod). B_val itself is untouched.
+        vpar = 1.0 - lmda_over_bo * _vpar_B(vpar_source, B_val, θmod)
 
         if vpar <= 0
             # Negative v_par near a bounce point: same fill rules as the Fortran bounce loop.
@@ -1030,39 +1160,187 @@ function _bounce_samples!(
             end
         end
 
-        sqrt_vpar = sqrt(vpar)
+        inv_sqrt_vpar = 1.0 / sqrt(vpar)
 
         # Bounce integrands
-        g_wb[i] = dt * jac * B_val / sqrt_vpar
-        g_wd[i] = dt * jac * dBdpsi * (1.0 - 1.5 * lmda * B_val / bo) / sqrt_vpar +
-                  dt * djdpsi * B_val * sqrt_vpar
+        g_wb[i] = dt * jac * B_val * inv_sqrt_vpar
+        g_wd[i] = dt * jac * dBdpsi * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sqrt_vpar +
+                  dt * djdpsi * B_val * sqrt(vpar)
 
-        # Fourier modes at this θ
-        @inbounds for mi in 1:mpert
-            expm[mi] = cis(twopi * mfac[mi] * θ)
+        if has_perturbation
+            # Fourier modes at this θ; a contiguous mfac admits the cis recurrence.
+            dbob = ComplexF64(0.0)
+            divx = ComplexF64(0.0)
+            if contig_mfac
+                m0 = mfac[1]
+                step = cispi(2.0 * θ)
+                e = ComplexF64(1.0)  # dead init: mi == 1 reanchors below
+                @inbounds for mi in 1:mpert
+                    e = ((mi - 1) & 15) == 0 ? cispi(2.0 * (m0 + mi - 1) * θ) : e * step
+                    dbob += dbob_m_f[mi] * e
+                    divx += divx_m_f[mi] * e
+                end
+            else
+                @inbounds for mi in 1:mpert
+                    e = cispi(2.0 * mfac[mi] * θ)
+                    dbob += dbob_m_f[mi] * e
+                    divx += divx_m_f[mi] * e
+                end
+            end
+            divx *= divxfac
+
+            # Action integrand
+            phase = cis(-twopi * n * q * (θ - theta0))
+            jvtheta[i] = dt * jac * B_val *
+                         (divx * sqrt(vpar) + dbob * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sqrt_vpar) *
+                         phase
         end
+
+        # Smooth backfill for points zeroed before a restart. Exact equality with
+        # 0.0 is safe: the restart branch set these entries with fill!(…, 0.0).
+        if i >= 3 && g_wb[i-1] == 0.0
+            fill!(view(g_wb, 3:i-1), g_wb[i])
+            fill!(view(g_wd, 3:i-1), g_wd[i])
+            fill!(view(jvtheta, 2:i-1), jvtheta[i])
+        end
+    end
+
+    # Total bounce integrals by exact-cubic quadrature on the unit x-grid (see `_quadrature_weights`);
+    # with the 1/√v_par endpoint singularities the scheme matters at leading order, so not a trapezoid sum.
+    cum_wb = scr.cum_wb_arr  # per-surface scratch; fully overwritten
+    mul!(cum_wb, scr.cumint_W, g_wb)
+    copyto!(fsi_wb, cum_wb)
+    total_wb = cum_wb[ntheta]
+    total_wd = dot(scr.int_w, g_wd)
+    return total_wb, total_wd
+end
+
+function _bounce_samples!(
+    fsi_wb::AbstractVector{Float64}, jvtheta::AbstractVector{ComplexF64},
+    wmu_mt::AbstractMatrix{ComplexF64}, wen_mt::AbstractMatrix{ComplexF64},
+    tdt_pts::Vector{Float64}, tdt_wts::Vector{Float64},
+    lmda::Float64, n::Int, q::Float64, bo::Float64,
+    tspl, chi1::Float64,
+    mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
+    divxfac::Float64, has_perturbation::Bool, contig_mfac::Bool, mpert::Int, scr::BounceScratch,
+    vpar_source=nothing
+)
+    ntheta = length(tdt_pts)
+    theta0 = tdt_pts[1]
+
+    # θ-sample integrands (zero-reset per λ: the loop populates 2:ntheta-1 with
+    # continue/break paths that rely on unwritten entries staying 0)
+    g_wb = scr.g_wb    # J·B/√v_par · dθ/dx
+    g_wd = scr.g_wd    # drift integrand · dθ/dx
+    fill!(g_wb, 0.0)
+    fill!(g_wd, 0.0)
+
+    # Action integrand
+    fill!(jvtheta, ComplexF64(0.0))
+
+    # W vectors for matrix path
+    fill!(wmu_mt, ComplexF64(0.0))
+    fill!(wen_mt, ComplexF64(0.0))
+
+    # Scratch for hot-loop tspl evaluation + Fourier-basis buffer (fully written per use).
+    tspl_f = scr.tspl_f
+    expm = scr.expm
+    tspl_hint = Ref(1)
+
+    # Hot-loop invariants.
+    lmda_over_bo = lmda / bo
+    inv2chi1 = 0.5 / chi1
+
+    for i in 2:ntheta-1  # Edge weights are 0 from powspace
+        θ = tdt_pts[i]
+        dt = tdt_wts[i]
+        θmod = mod(θ, 1.0)
+
+        _eval_tspl!(tspl_f, tspl, θmod, tspl_hint)
+        B_val = tspl_f[1]
+        dBdpsi = tspl_f[2]
+        jac = tspl_f[4]
+        djdpsi = tspl_f[5]
+
+        # v_par from B_vpar (the bounce-point spline), unless this tspl is that same spline,
+        # in which case the sampled B_val already is B_vpar(θmod). B_val itself is untouched.
+        vpar = 1.0 - lmda_over_bo * _vpar_B(vpar_source, B_val, θmod)
+
+        if vpar <= 0
+            # Negative v_par near a bounce point: same fill rules as the Fortran bounce loop.
+            if i < ntheta ÷ 2
+                # Before midpoint: restart — zero everything up to this sample.
+                fill!(view(g_wb, 1:i), 0.0)
+                fill!(view(g_wd, 1:i), 0.0)
+                fill!(view(jvtheta, 1:i), ComplexF64(0.0))
+                continue
+            else
+                # After midpoint: hold the previous sample to the end of the grid.
+                fill!(view(g_wb, i:ntheta), g_wb[i-1])
+                fill!(view(g_wd, i:ntheta), g_wd[i-1])
+                fill!(view(jvtheta, i:ntheta), jvtheta[i-1])
+                break
+            end
+        end
+
+        inv_sqrt_vpar = 1.0 / sqrt(vpar)
+
+        # Bounce integrands
+        g_wb[i] = dt * jac * B_val * inv_sqrt_vpar
+        g_wd[i] = dt * jac * dBdpsi * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sqrt_vpar +
+                  dt * djdpsi * B_val * sqrt(vpar)
+
+        # Fourier modes at this θ, fused with the perturbation sums when present.
         dbob = ComplexF64(0.0)
         divx = ComplexF64(0.0)
-        @inbounds for mi in 1:mpert
-            dbob += dbob_m_f[mi] * expm[mi]
-            divx += divx_m_f[mi] * expm[mi]
+        if contig_mfac
+            m0 = mfac[1]
+            step = cispi(2.0 * θ)
+            e = ComplexF64(1.0)  # dead init: mi == 1 reanchors below
+            if has_perturbation
+                @inbounds for mi in 1:mpert
+                    e = ((mi - 1) & 15) == 0 ? cispi(2.0 * (m0 + mi - 1) * θ) : e * step
+                    expm[mi] = e
+                    dbob += dbob_m_f[mi] * e
+                    divx += divx_m_f[mi] * e
+                end
+            else
+                @inbounds for mi in 1:mpert
+                    e = ((mi - 1) & 15) == 0 ? cispi(2.0 * (m0 + mi - 1) * θ) : e * step
+                    expm[mi] = e
+                end
+            end
+        else
+            if has_perturbation
+                @inbounds for mi in 1:mpert
+                    e = cispi(2.0 * mfac[mi] * θ)
+                    expm[mi] = e
+                    dbob += dbob_m_f[mi] * e
+                    divx += divx_m_f[mi] * e
+                end
+            else
+                @inbounds for mi in 1:mpert
+                    expm[mi] = cispi(2.0 * mfac[mi] * θ)
+                end
+            end
         end
-        divx *= divxfac
 
-        # Action integrand
         phase = cis(-twopi * n * q * (θ - theta0))
-        jvtheta[i] = dt * jac * B_val *
-                     (divx * sqrt_vpar + dbob * (1.0 - 1.5 * lmda * B_val / bo) / sqrt_vpar) *
-                     phase
+
+        if has_perturbation
+            divx *= divxfac
+            # Action integrand
+            jvtheta[i] = dt * jac * B_val *
+                         (divx * sqrt(vpar) + dbob * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sqrt_vpar) *
+                         phase
+        end
 
         # W vectors for matrix path
-        if do_matrices
-            wmu_pre = dt * (lmda / bo)
-            wen_pre = dt
-            @inbounds for mi in 1:mpert
-                wmu_mt[mi, i] = wmu_pre * expm[mi] / sqrt_vpar * phase / (2 * chi1)
-                wen_mt[mi, i] = wen_pre * expm[mi] / (B_val * sqrt_vpar) * phase / (2 * chi1)
-            end
+        wmu_pre = dt * lmda_over_bo
+        wen_pre = dt
+        @inbounds for mi in 1:mpert
+            wmu_mt[mi, i] = wmu_pre * expm[mi] * inv_sqrt_vpar * phase * inv2chi1
+            wen_mt[mi, i] = wen_pre * expm[mi] / B_val * inv_sqrt_vpar * phase * inv2chi1
         end
 
         # Smooth backfill for points zeroed before a restart. Exact equality with
@@ -1086,108 +1364,135 @@ end
 
 """
     _bounce_harmonic_tail(fsi_wb, jvtheta, wmu_mt, wen_mt, total_wb, wbbar, lnq, sigma, ro,
-                          do_matrices, mpert, smat, tmat, xmat, ymat, zmat, scr) → (dJdJ, wmats_lmda)
+                          mpert, smat, tmat, xmat, symat, tzmat, scr) → (dJdJ, wmats_lmda)
 
 The bounce-harmonic-dependent end of the bounce integral for one λ: the phase factor
 `exp(−2πi·lnq·fsi_wb/((2−σ)·total_wb))`, the action bounce integral |δJ|² and, on the matrix path,
-the bounce-averaged W vectors and their packed outer products.
+the bounce-averaged W vectors and their packed outer products. Dispatches on `wmu_mt`/`wen_mt`.
 """
 function _bounce_harmonic_tail(
-    fsi_wb::AbstractVector{Float64}, jvtheta::AbstractVector{ComplexF64}, wmu_mt, wen_mt,
+    fsi_wb::AbstractVector{Float64}, jvtheta::AbstractVector{ComplexF64},
+    wmu_mt::Nothing, wen_mt::Nothing,
     total_wb::Float64, wbbar::Float64, lnq::Float64, sigma::Int, ro::Float64,
-    do_matrices::Bool, mpert::Int, smat, tmat, xmat, ymat, zmat, scr::BounceScratch
+    mpert::Int, smat, tmat, xmat, symat, tzmat, scr::BounceScratch
 )
     ntheta = length(fsi_wb)
 
-    # Phase factor pl_i = exp(-2πi·lnq·fsi_wb(θ_i)/((2-σ)·total_wb)), using the
-    # cumulative spline integral of the bounce action.
+    # ptot_i = pl_i + (1-σ)/pl_i with |pl_i| = 1, so 1/pl_i = conj(pl_i).
+    # Overwrite pl in place: it is not needed in its raw form again.
     pl_denom = (2 - sigma) * total_wb
-    one_minus_sigma = 1 - sigma
     pl = scr.pl  # per-surface scratch; fully overwritten
     @inbounds for i in 1:ntheta
-        pl[i] = cis(-twopi * lnq * fsi_wb[i] / pl_denom)
+        p = cis(-twopi * lnq * fsi_wb[i] / pl_denom)
+        pl[i] = sigma == 1 ? p :
+                (sigma == 0 ? ComplexF64(2.0 * real(p), 0.0) : p + (1 - sigma) * conj(p))
     end
 
     # Action bounce integral (exact-cubic quadrature, as for the totals above).
     bj_samples = scr.bj_samples
     @inbounds for i in 1:ntheta
-        bj_samples[i] = conj(jvtheta[i]) * (pl[i] + one_minus_sigma / pl[i])
+        bj_samples[i] = conj(jvtheta[i]) * pl[i]
+    end
+    bj_integral = dot(scr.int_w, bj_samples)
+
+    # |δJ|² — division by 2 corrects the quadratic form
+    dJdJ_val = wbbar * abs(bj_integral)^2 / 2.0 / ro^2
+    return dJdJ_val, nothing
+end
+
+function _bounce_harmonic_tail(
+    fsi_wb::AbstractVector{Float64}, jvtheta::AbstractVector{ComplexF64},
+    wmu_mt::AbstractMatrix{ComplexF64}, wen_mt::AbstractMatrix{ComplexF64},
+    total_wb::Float64, wbbar::Float64, lnq::Float64, sigma::Int, ro::Float64,
+    mpert::Int,
+    smat::Matrix{ComplexF64}, tmat::Matrix{ComplexF64}, xmat::Matrix{ComplexF64},
+    symat::Matrix{ComplexF64}, tzmat::Matrix{ComplexF64}, scr::BounceScratch
+)
+    ntheta = length(fsi_wb)
+
+    # ptot_i = pl_i + (1-σ)/pl_i with |pl_i| = 1, so 1/pl_i = conj(pl_i).
+    # Overwrite pl in place: it is not needed in its raw form again.
+    pl_denom = (2 - sigma) * total_wb
+    pl = scr.pl  # per-surface scratch; fully overwritten
+    @inbounds for i in 1:ntheta
+        p = cis(-twopi * lnq * fsi_wb[i] / pl_denom)
+        pl[i] = sigma == 1 ? p :
+                (sigma == 0 ? ComplexF64(2.0 * real(p), 0.0) : p + (1 - sigma) * conj(p))
+    end
+
+    # Action bounce integral (exact-cubic quadrature, as for the totals above).
+    bj_samples = scr.bj_samples
+    @inbounds for i in 1:ntheta
+        bj_samples[i] = conj(jvtheta[i]) * pl[i]
     end
     bj_integral = dot(scr.int_w, bj_samples)
 
     # |δJ|² — division by 2 corrects the quadratic form
     dJdJ_val = wbbar * abs(bj_integral)^2 / 2.0 / ro^2
 
-    # Matrix path: bounce-average W vectors and form outer products
-    wmats_lmda = nothing
-    if do_matrices
-        # Per mode, exact-cubic quadrature of conj(W_m(θ))·(pl + (1-σ)/pl),
-        # matching the action bounce integral above.
-        wmu_ba = scr.wmu_ba
-        wen_ba = scr.wen_ba
-        wsamp = scr.wsamp
-        @inbounds for mi in 1:mpert
-            for i in 1:ntheta
-                wsamp[i] = conj(wmu_mt[mi, i]) * (pl[i] + one_minus_sigma / pl[i])
-            end
-            wmu_ba[mi] = conj(dot(scr.int_w, wsamp))
-            for i in 1:ntheta
-                wsamp[i] = conj(wen_mt[mi, i]) * (pl[i] + one_minus_sigma / pl[i])
-            end
-            wen_ba[mi] = conj(dot(scr.int_w, wsamp))
+    # Per mode, exact-cubic quadrature of conj(W_m(θ))·ptot(θ).
+    wmu_ba = scr.wmu_ba
+    wen_ba = scr.wen_ba
+    wsamp = scr.wsamp
+    @inbounds for mi in 1:mpert
+        for i in 1:ntheta
+            wsamp[i] = conj(wmu_mt[mi, i]) * pl[i]
         end
+        wmu_ba[mi] = conj(dot(scr.int_w, wsamp))
+        for i in 1:ntheta
+            wsamp[i] = conj(wen_mt[mi, i]) * pl[i]
+        end
+        wen_ba[mi] = conj(dot(scr.int_w, wsamp))
+    end
 
-        # Reshape as 1×mpert for matrix multiply
-        wmmt = reshape(wmu_ba, 1, mpert)
-        wemt = reshape(wen_ba, 1, mpert)
+    # W_X = W_μ⋅X; W_Y = W_μ⋅(3S+Y) − 2W_E⋅S; W_Z = W_μ⋅(3T+Z) − 2W_E⋅T.
+    # These are row-vector products, so transpose (NOT adjoint: no conjugation).
+    wx = scr.wx
+    wy = scr.wy
+    wz = scr.wz
+    wtmp = scr.wtmp
+    mul!(wx, transpose(xmat), wmu_ba)
+    mul!(wy, transpose(symat), wmu_ba)
+    mul!(wtmp, transpose(smat), wen_ba)
+    @. wy -= 2.0 * wtmp
+    mul!(wz, transpose(tzmat), wmu_ba)
+    mul!(wtmp, transpose(tmat), wen_ba)
+    @. wz -= 2.0 * wtmp
 
-        # Build W_X, W_Y, W_Z via geometric matrices
-        wxmt = wmmt * xmat
-        wymt = wmmt * (3 * smat + ymat) - 2.0 * wemt * smat
-        wzmt = wmmt * (3 * tmat + zmat) - 2.0 * wemt * tmat
+    # Scale by wbbar/ro²
+    scale = wbbar / ro^2
+    Mu = (mpert * (mpert + 1)) ÷ 2
+    wmats_lmda = scr.wmats_lmda  # fully overwritten below
 
-        # Flatten the 1×mpert row vectors to mpert-vectors for outer-product loops.
-        wx = vec(wxmt)
-        wy = vec(wymt)
-        wz = vec(wzmt)
-
-        # Scale by wbbar/ro²
-        scale = wbbar / ro^2
-        Mu = (mpert * (mpert + 1)) ÷ 2
-        wmats_lmda = scr.wmats_lmda
-        # Fill with NaN to catch uninitialized entries
-        fill!(wmats_lmda, ComplexF64(NaN, NaN))
-
-        # A (Hermitian): upper triangle of W_Z†W_Z, rank-1 → conj(wz[i])·wz[j].
-        off = 0
-        @inbounds for j in 1:mpert, i in 1:j
-            wmats_lmda[off+_tri_idx(i, j)] = conj(wz[i]) * wz[j] * scale
-        end
-        off += Mu
-        # D (Hermitian): upper triangle of W_X†W_X.
-        @inbounds for j in 1:mpert, i in 1:j
-            wmats_lmda[off+_tri_idx(i, j)] = conj(wx[i]) * wx[j] * scale
-        end
-        off += Mu
-        # H (Hermitian): upper triangle of W_Y†W_Y.
-        @inbounds for j in 1:mpert, i in 1:j
-            wmats_lmda[off+_tri_idx(i, j)] = conj(wy[i]) * wy[j] * scale
-        end
-        off += Mu
-        # B (full): W_Z†W_X.
-        @inbounds for j in 1:mpert, i in 1:mpert
-            wmats_lmda[off+_full_idx(i, j, mpert)] = conj(wz[i]) * wx[j] * scale
-        end
-        off += mpert^2
-        # C (full): W_Z†W_Y.
-        @inbounds for j in 1:mpert, i in 1:mpert
-            wmats_lmda[off+_full_idx(i, j, mpert)] = conj(wz[i]) * wy[j] * scale
-        end
-        off += mpert^2
-        # E (full): W_X†W_Y.
-        @inbounds for j in 1:mpert, i in 1:mpert
-            wmats_lmda[off+_full_idx(i, j, mpert)] = conj(wx[i]) * wy[j] * scale
-        end
+    # A (Hermitian): upper triangle of W_Z†W_Z, rank-1 → conj(wz[i])·wz[j].
+    off = 0
+    @inbounds for j in 1:mpert, i in 1:j
+        wmats_lmda[off+_tri_idx(i, j)] = conj(wz[i]) * wz[j] * scale
+    end
+    off += Mu
+    # D (Hermitian): upper triangle of W_X†W_X.
+    @inbounds for j in 1:mpert, i in 1:j
+        wmats_lmda[off+_tri_idx(i, j)] = conj(wx[i]) * wx[j] * scale
+    end
+    off += Mu
+    # H (Hermitian): upper triangle of W_Y†W_Y.
+    @inbounds for j in 1:mpert, i in 1:j
+        wmats_lmda[off+_tri_idx(i, j)] = conj(wy[i]) * wy[j] * scale
+    end
+    off += Mu
+    # B (full): W_Z†W_X.
+    @inbounds for j in 1:mpert, i in 1:mpert
+        wmats_lmda[off+_full_idx(i, j, mpert)] = conj(wz[i]) * wx[j] * scale
+    end
+    off += mpert^2
+    # C (full): W_Z†W_Y.
+    @inbounds for j in 1:mpert, i in 1:mpert
+        wmats_lmda[off+_full_idx(i, j, mpert)] = conj(wz[i]) * wy[j] * scale
+    end
+    off += mpert^2
+    # E (full): W_X†W_Y.
+    @inbounds for j in 1:mpert, i in 1:mpert
+        wmats_lmda[off+_full_idx(i, j, mpert)] = conj(wx[i]) * wy[j] * scale
     end
 
     return dJdJ_val, wmats_lmda

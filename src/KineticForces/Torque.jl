@@ -1,3 +1,67 @@
+# Concrete spline types of `_setup_surface_state`.
+const SurfaceSeriesInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), Series(zeros(Float64, 5, 5)); bc=PeriodicBC()))
+const SurfaceScalarInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), zeros(Float64, 5); bc=PeriodicBC()))
+
+"""
+    SurfaceState
+
+Concrete per-surface setup shared by the torque and calculated-matrix paths. Returned by
+[`_setup_surface_state`](@ref); holds the θ-grid splines, bounce extrema and flux-function values.
+A `NamedTuple` with the same fields is still accepted by downstream callers.
+"""
+struct SurfaceState
+    chrg::Float64
+    mass::Float64
+    tspl::SurfaceSeriesInterp
+    B_vpar::SurfaceScalarInterp
+    bf::SurfaceBField
+    bmax::Float64
+    bmin::Float64
+    theta_bmax::Float64
+    q::Float64
+    n_s::Float64
+    T_s::Float64
+    welec::Float64
+    wdian::Float64
+    wdiat::Float64
+    nuk::Float64
+    epsr::Float64
+end
+
+"""
+    TorqueSurface
+
+Everything `tpsi!` needs at one ψ: the [`SurfaceState`](@ref), the perturbation Fourier modes,
+the geometric matrices (matrix path only) and the harmonic-free bounce geometry. Returned by
+[`_torque_surface`](@ref) and shared across the bounce harmonics of the surface.
+"""
+struct TorqueSurface
+    chrg::Float64
+    mass::Float64
+    tspl::SurfaceSeriesInterp
+    B_vpar::SurfaceScalarInterp
+    bf::SurfaceBField
+    bmax::Float64
+    bmin::Float64
+    theta_bmax::Float64
+    q::Float64
+    n_s::Float64
+    T_s::Float64
+    welec::Float64
+    wdian::Float64
+    wdiat::Float64
+    nuk::Float64
+    epsr::Float64
+    dbob_m_f::Vector{ComplexF64}
+    divx_m_f::Vector{ComplexF64}
+    smat_f::Union{Nothing,Matrix{ComplexF64}}
+    tmat_f::Union{Nothing,Matrix{ComplexF64}}
+    xmat_f::Union{Nothing,Matrix{ComplexF64}}
+    ymat_f::Union{Nothing,Matrix{ComplexF64}}
+    zmat_f::Union{Nothing,Matrix{ComplexF64}}
+    geometry::Union{Nothing,BounceGeometry}
+end
+
 """
     tpsi!(tpsi_var, psi, n, l, zi, mi, wdfac, divxfac, electron, method, equil, intr,
           kinetic_profiles; op_wmats=nothing, surface=nothing, kwargs...) -> nothing
@@ -36,7 +100,7 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
     electron::Bool, method::String, equil::Equilibrium.PlasmaEquilibrium, intr::KineticForcesInternal,
     kinetic_profiles::Equilibrium.KineticProfileSplines;
     op_wmats::Union{Nothing,Array{ComplexF64,3}}=nothing,
-    surface::Union{Nothing,NamedTuple}=nothing,
+    surface::Union{Nothing,TorqueSurface,NamedTuple}=nothing,
     nutype::String="harmonic", f0type::String="maxwellian", nufac::Float64=1.0,
     rex_override::Union{Nothing,Float64}=nothing,
     imx_override::Union{Nothing,Float64}=nothing,
@@ -83,7 +147,7 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
             energy_atol=atol_energy, energy_rtol=rtol_energy,
             pitch_atol=atol_xlmda, pitch_rtol=rtol_xlmda,
             rex_override=rex_override, imx_override=imx_override,
-            bounce_geometry=get(surf, :geometry, nothing))
+            bounce_geometry=surf isa TorqueSurface ? surf.geometry : get(surf, :geometry, nothing))
     end
 
     return nothing
@@ -217,7 +281,7 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
     nqty = 1 + nqty_mat
 
     # Pack all quantities into a matrix for interpolation.
-    fbnce_data = zeros(Float64, bounce.nlmda, 2 + nqty)
+    fbnce_data = Matrix{Float64}(undef, bounce.nlmda, 2 + nqty)
     fbnce_data[:, 1] .= bounce.wb
     fbnce_data[:, 2] .= bounce.wd
     fbnce_data[:, 3] .= bounce.dJdJ
@@ -230,11 +294,15 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
     end
 
     # Normalize flux quantities by 1/median for numerical stability; rescale in place
-    # before building the interpolant.
+    # before building the interpolant. `med_buf` avoids one abs-vector + sort per column.
     fbnce_norm = ones(Float64, nqty)
+    med_buf = Vector{Float64}(undef, bounce.nlmda)
     for i in 1:nqty
         col = view(fbnce_data, :, i + 2)
-        med = median(abs.(col))
+        @inbounds for k in 1:bounce.nlmda
+            med_buf[k] = abs(col[k])
+        end
+        med = median!(med_buf)
         if med > 0
             fbnce_norm[i] = 1.0 / med
             col .*= fbnce_norm[i]
@@ -351,7 +419,7 @@ end
 
 
 """
-    _setup_surface_state(psi, zi, mi, electron, equil, intr, kinetic_profiles) → NamedTuple
+    _setup_surface_state(psi, zi, mi, electron, equil, intr, kinetic_profiles) → SurfaceState
 
 Per-surface setup shared by the torque and calculated-matrix paths: θ-grid sampling of B and
 the Jacobian, the periodic fits (`tspl`, `B_vpar`) and the decomposed field `bf`, bounce
@@ -468,7 +536,7 @@ function _setup_surface_state(
     # Cells and stationary points of B(θ), reused by every λ of every harmonic.
     bf = _surface_b_field(B_vpar)
 
-    return (;
+    return SurfaceState(
         chrg, mass,
         tspl, B_vpar, bf, bmax, bmin, theta_bmax,
         q, n_s, T_s, welec,
@@ -479,7 +547,7 @@ end
 
 """
     _torque_surface(psi, zi, mi, electron, method, equil, intr, kinetic_profiles;
-                    need_matrices=false, n=nothing, wdfac=1.0, divxfac=1.0) → NamedTuple
+                    need_matrices=false, n=nothing, wdfac=1.0, divxfac=1.0) → TorqueSurface
 
 `_setup_surface_state` plus the perturbation modes and, when `need_matrices`, the geometric
 matrices at ψ: everything `tpsi!` needs before its method dispatch. With the toroidal mode `n`
@@ -521,7 +589,11 @@ function _torque_surface(psi::Float64, zi::Int, mi::Int, electron::Bool, method:
         nothing
     end
 
-    return (; state..., dbob_m_f, divx_m_f, smat_f, tmat_f, xmat_f, ymat_f, zmat_f, geometry)
+    return TorqueSurface(
+        state.chrg, state.mass, state.tspl, state.B_vpar, state.bf,
+        state.bmax, state.bmin, state.theta_bmax, state.q, state.n_s, state.T_s,
+        state.welec, state.wdian, state.wdiat, state.nuk, state.epsr,
+        dbob_m_f, divx_m_f, smat_f, tmat_f, xmat_f, ymat_f, zmat_f, geometry)
 end
 
 """
@@ -530,7 +602,7 @@ end
 Harmonic-free bounce geometry of the calculated-matrix path at (ψ, n): the W_μ/W_E samples of the
 full λ range, with no perturbation modes (the matrix path discards the scalar |δJ|²).
 """
-function _matrix_bounce_geometry(state::NamedTuple, psi::Float64, n::Int, wdfac::Float64, intr::KineticForcesInternal;
+function _matrix_bounce_geometry(state::Union{SurfaceState,NamedTuple}, psi::Float64, n::Int, wdfac::Float64, intr::KineticForcesInternal;
     nlmda::Int=128, ntheta::Int=128)
     no_modes = zeros(ComplexF64, intr.mpert)
     return compute_bounce_geometry(psi, n, state.q, intr.bo, state.bmax, state.bmin, state.theta_bmax,
@@ -554,7 +626,7 @@ blocks mirror as Hermitian in `kwmat` (`kwmat[j,i] = conj(kwmat[i,j])`) and anti
 function kinetic_energy_matrices_for_euler_lagrange!(
     kwmat::Array{ComplexF64,3},
     ktmat::Array{ComplexF64,3},
-    state::NamedTuple,
+    state::Union{SurfaceState,NamedTuple},
     psi::Float64, n::Int, l::Int, wdfac::Float64,
     intr::KineticForcesInternal;
     nlmda::Int=128, ntheta::Int=128,
@@ -601,17 +673,22 @@ function kinetic_energy_matrices_for_euler_lagrange!(
 
     # Pack wb, wd and the matrix block (no scalar slot); complex because B/C/E carry genuine phase.
     nqty = nqty_matrix(mpert)
-    fbnce_data = zeros(ComplexF64, bounce.nlmda, 2 + nqty)
+    fbnce_data = Matrix{ComplexF64}(undef, bounce.nlmda, 2 + nqty)
     fbnce_data[:, 1] .= bounce.wb
     fbnce_data[:, 2] .= bounce.wd
     # wmats_vs_lambda is already (nlmda, nqty) in the packed layout.
     fbnce_data[:, 3:end] .= bounce.wmats_vs_lambda
 
-    # Column-wise median normalization for numerical stability.
+    # Column-wise median normalization for numerical stability. `med_buf` avoids one
+    # abs-vector + sort per column.
     fbnce_norm = ones(Float64, nqty)
+    med_buf = Vector{Float64}(undef, bounce.nlmda)
     for i in 1:nqty
         col = view(fbnce_data, :, i + 2)
-        med = median(abs.(col))
+        @inbounds for k in 1:bounce.nlmda
+            med_buf[k] = abs(col[k])
+        end
+        med = median!(med_buf)
         if med > 0
             fbnce_norm[i] = 1.0 / med
             col .*= fbnce_norm[i]
@@ -715,7 +792,7 @@ function compute_kinetic_matrices_at_psi!(
     atol_xlmda::Float64=1e-9, rtol_xlmda::Float64=1e-6,
     atol_x::Float64=NaN, rtol_x::Float64=NaN,
     nested_tolerance_margin::Float64=1e-2,
-    state::Union{Nothing,NamedTuple}=nothing,
+    state::Union{Nothing,SurfaceState,NamedTuple}=nothing,
     geometry::Union{Nothing,BounceGeometry}=nothing)
 
     # Bypass ψ > 1 (no kinetic contribution outside plasma)

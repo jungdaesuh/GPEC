@@ -125,7 +125,7 @@ function integrate_psi_quadgk(
             idx = c0:min(c0 + chunk - 1, length(x))
             nc = length(idx)
 
-            surfaces = Vector{Any}(undef, nc)
+            surfaces = Vector{TorqueSurface}(undef, nc)
             Threads.@threads :static for j in 1:nc
                 surfaces[j] = _torque_surface(Float64(x[idx[j]]), zi, mi, electron, method, equil, intr, kinetic_profiles;
                     need_matrices=is_matrix_method, n, wdfac, divxfac)
@@ -183,8 +183,13 @@ function integrate_psi_quadgk(
     resonance_psis = kinetic_resonance_psi_nodes(kinetic_profiles, equil; n, nl, zi, mi, electron, wdfac)
     pts = psi_panel_points(vcat(intr.sing_psis, resonance_psis, [2 * psi_c]), x0, xout)
 
-    bi = QuadGK.BatchIntegrand(psi_batch!, ComplexF64[], Float64[])
-    total, quad_err = quadgk(bi, pts...; atol=ctrl.atol_psi, rtol=ctrl.rtol_psi, maxevals=ctrl.maxevals_psi)
+    # Keep BLAS single-threaded for the threaded batch and the outer adaptive sweep: the
+    # mpert×mpert products are small, and nested BLAS threading would oversubscribe when
+    # OPENBLAS_NUM_THREADS is unset.
+    total, quad_err = Utilities.with_blas_threads(1) do
+        bi = QuadGK.BatchIntegrand(psi_batch!, ComplexF64[], Float64[])
+        quadgk(bi, pts...; atol=ctrl.atol_psi, rtol=ctrl.rtol_psi, maxevals=ctrl.maxevals_psi)
+    end
 
     check_psi_quadrature_convergence(total, quad_err, ctrl, method)
 
