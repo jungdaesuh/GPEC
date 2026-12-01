@@ -78,10 +78,8 @@ function reconstruct_physical_fields(
     psi_grid = solution.psi_store[1:npsi]
 
     # Pin BLAS to one thread: the ψ loops are already threaded and call only small BLAS kernels,
-    # so a threaded BLAS oversubscribes the cores. Restored in `finally`.
-    _blas_nthreads = BLAS.get_num_threads()
-    BLAS.set_num_threads(1)
-    try
+    # so a threaded BLAS oversubscribes the cores (restored on normal return or exception).
+    return Utilities.with_blas_threads(1) do
         # Sum weighted eigenmode contributions to get ξ_ψ, dξ_ψ/dψ, and ξ_s in mode space
         xi_psi_modes, xi_psi1_modes, xi_s_modes = sum_eigenmode_contributions(
             response_vector,
@@ -170,8 +168,6 @@ function reconstruct_physical_fields(
         )
 
         return xi_modes, b_modes
-    finally
-        BLAS.set_num_threads(_blas_nthreads)
     end
 end
 
@@ -324,9 +320,9 @@ function compute_clebsch_displacements(
 
     # Kinetic runs regularize the stored ξ_s directly
     if mats.kinetic !== nothing
-        hint = Ref(1)
+        kin_hint = Ref(1)
         for ipsi in 1:npsi
-            q = equil.profiles.q_spline(psi_grid[ipsi]; hint=hint)
+            q = equil.profiles.q_spline(psi_grid[ipsi]; hint=kin_hint)
             for ipert in 1:mpert
                 m, nn = _mode_mn(ffs, ipert)
                 singfac = m - nn * q
@@ -355,7 +351,7 @@ function compute_clebsch_displacements(
         cmat_buf = cmat_bufs[tid]
         xmp1_vec = xmp1_vecs[tid]
         xms_vec = xms_vecs[tid]
-        hint = hints[tid]
+        local thint = hints[tid]
 
         psi_norm = psi_grid[ipsi]
         q = equil.profiles.q_spline(psi_norm)
@@ -370,9 +366,9 @@ function compute_clebsch_displacements(
         end
 
         # Compute regularized xms = -A⁻¹(B·xmp1 + C·xsp)
-        mats.ideal.A_spline(view(amat, :), psi_norm; hint=hint)
-        mats.ideal.B_spline(view(bmat, :), psi_norm; hint=hint)
-        mats.ideal.C_spline(view(cmat_buf, :), psi_norm; hint=hint)
+        mats.ideal.A_spline(view(amat, :), psi_norm; hint=thint)
+        mats.ideal.B_spline(view(bmat, :), psi_norm; hint=thint)
+        mats.ideal.C_spline(view(cmat_buf, :), psi_norm; hint=thint)
 
         xsp_vec = view(xi_psi_modes, ipsi, :)
         mul!(xms_vec, bmat, xmp1_vec)                     # xms = B*xmp1
@@ -606,6 +602,7 @@ function compute_cova_components(
     g31_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
     g12_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
     g_hints_bufs = [[Ref(1) for _ in 1:6] for _ in 1:nt]
+    g_tmp_bufs = [Vector{ComplexF64}(undef, mpert) for _ in 1:nt]
 
     # Build cubic spline interpolants for metric tensor Fourier coefficients (quantities 1-6).
     # Matches Fortran cspline_eval(metric%cs, psi, 0) which interpolates smoothly.
@@ -620,19 +617,16 @@ function compute_cova_components(
         g31 = g31_bufs[tid]
         g12 = g12_bufs[tid]
         g_hints = g_hints_bufs[tid]
+        g_tmp = g_tmp_bufs[tid]
 
         psi_norm = psi_grid[ipsi]
 
-        # Interpolate metric tensor Fourier coefficients at this psi
-        g_vals = [g_interps[qty](psi_norm; hint=g_hints[qty]) for qty in 1:6]
-        for m in 0:(mpert-1)
-            idx = mpert - m
-            g11[idx] = g_vals[1][m+1]
-            g22[idx] = g_vals[2][m+1]
-            g33[idx] = g_vals[3][m+1]
-            g23[idx] = g_vals[4][m+1]
-            g31[idx] = g_vals[5][m+1]
-            g12[idx] = g_vals[6][m+1]
+        # Interpolate metric tensor Fourier coefficients at this psi (in-place, one scratch vector)
+        for (qty, gq) in enumerate((g11, g22, g33, g23, g31, g12))
+            g_interps[qty](g_tmp, psi_norm; hint=g_hints[qty])
+            @inbounds for m in 0:(mpert-1)
+                gq[mpert - m] = g_tmp[m+1]
+            end
         end
         for k in 1:(mpert-1)
             g11[k+mpert] = conj(g11[mpert-k])
@@ -737,39 +731,62 @@ function compute_b_n_xi_n_modes(
     # exp(+2πi*m*θ) for IDFT; exp(-2πi*m*θ) for forward DFT
     phase_fwd = [exp(twopi * im * m_vals[ipert] * thetas[k]) for k in 1:mthsurf, ipert in 1:mpert]
     phase_back = [exp(-twopi * im * m_vals[ipert] * thetas[k]) for k in 1:mthsurf, ipert in 1:mpert]
+    phase_back_t = Matrix(transpose(phase_back))   # (mpert × mthsurf), contiguous; NOT adjoint
 
-    Threads.@threads :static for ipsi in 1:npsi
-        psi = solution.psi_store[ipsi]
-        hint2d_psi = (Ref(1), Ref(1))
+    # Per-thread scratch (pinned by :static threading)
+    nt = Threads.maxthreadid()
+    jd_bufs = [Vector{Float64}(undef, mthsurf) for _ in 1:nt]
+    bwp_bufs = [Vector{ComplexF64}(undef, mthsurf) for _ in 1:nt]
+    xwp_bufs = [Vector{ComplexF64}(undef, mthsurf) for _ in 1:nt]
+    bno_bufs = [Vector{ComplexF64}(undef, mthsurf) for _ in 1:nt]
+    xno_bufs = [Vector{ComplexF64}(undef, mthsurf) for _ in 1:nt]
+    mode_out_bufs = [Vector{ComplexF64}(undef, mpert) for _ in 1:nt]
 
-        delpsis = zeros(Float64, mthsurf)
-        jacs = zeros(Float64, mthsurf)
-        for k in 1:mthsurf
-            m = Equilibrium.flux_surface_metric(equil, psi, thetas[k]; hint=hint2d_psi)
-            delpsis[k] = m.delpsi
-            jacs[k] = m.jac
+    return Utilities.with_blas_threads(1) do
+        Threads.@threads :static for ipsi in 1:npsi
+            tid = Threads.threadid()
+            jd = jd_bufs[tid]
+            bwp = bwp_bufs[tid]
+            xwp = xwp_bufs[tid]
+            bno = bno_bufs[tid]
+            xno = xno_bufs[tid]
+            mode_out = mode_out_bufs[tid]
+
+            psi = solution.psi_store[ipsi]
+            hint2d_psi = (Ref(1), Ref(1))
+
+            @inbounds for k in 1:mthsurf
+                m = Equilibrium.flux_surface_metric(equil, psi, thetas[k]; hint=hint2d_psi)
+                jd[k] = m.jac * m.delpsi
+            end
+
+            for in in 1:npert
+                blk = ((in-1)*mpert+1):(in*mpert)
+                # IDFT: mode space → theta space
+                mul!(bwp, phase_fwd, @view b_psi_modes[ipsi, blk])   # [mthsurf] — J·b^ψ
+                mul!(xwp, phase_fwd, @view xwp_modes[ipsi, blk])     # [mthsurf] — J·ξ^ψ (J-weighted from gpeq_contra)
+
+                # Divide by J·|∇ψ| → physical normal components in theta space (matches Fortran gpeq_normal)
+                @inbounds for k in 1:mthsurf
+                    bno[k] = bwp[k] / jd[k]
+                    xno[k] = xwp[k] / jd[k]
+                end
+
+                # Forward DFT: theta space → mode space (1/mthsurf normalization matches Fortran iscdftf).
+                # phase_back_t holds exp(-2πi·m·θ) (transpose, not adjoint).
+                mul!(mode_out, phase_back_t, bno)
+                @inbounds for ipert in 1:mpert
+                    b_n_modes[ipsi, blk[ipert]] = mode_out[ipert] / mthsurf
+                end
+                mul!(mode_out, phase_back_t, xno)
+                @inbounds for ipert in 1:mpert
+                    xi_n_modes[ipsi, blk[ipert]] = mode_out[ipert] / mthsurf
+                end
+            end
         end
 
-        jd = jacs .* delpsis
-
-        for in in 1:npert
-            blk = ((in-1)*mpert+1):(in*mpert)
-            # IDFT: mode space → theta space
-            bwp_fun = phase_fwd * b_psi_modes[ipsi, blk]   # [mthsurf] — J·b^ψ
-            xwp_fun = phase_fwd * xwp_modes[ipsi, blk]     # [mthsurf] — J·ξ^ψ (J-weighted from gpeq_contra)
-
-            # Divide by J·|∇ψ| → physical normal components in theta space (matches Fortran gpeq_normal)
-            bno_fun = bwp_fun ./ jd
-            xno_fun = xwp_fun ./ jd
-
-            # Forward DFT: theta space → mode space (1/mthsurf normalization matches Fortran iscdftf).
-            # Must use transpose (not adjoint) so the phase is exp(-2πi·m·θ), not exp(+2πi·m·θ).
-            b_n_modes[ipsi, blk] = (transpose(phase_back) * bno_fun) ./ mthsurf
-            xi_n_modes[ipsi, blk] = (transpose(phase_back) * xno_fun) ./ mthsurf
-        end
+        return b_n_modes, xi_n_modes
     end
-
-    return b_n_modes, xi_n_modes
 end
 
 """

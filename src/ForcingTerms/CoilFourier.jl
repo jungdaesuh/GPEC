@@ -15,6 +15,7 @@ suitable for the perturbed equilibrium pipeline.
 """
 
 using FastInterpolations: cubic_interp, PeriodicBC, DerivOp
+import ..Utilities
 
 # Default toroidal points per period when nzeta_coil is not specified
 const NZETA_POINTS_PER_PERIOD = 32
@@ -73,8 +74,9 @@ function sample_boundary_grid(equil::Equilibrium.PlasmaEquilibrium, mtheta::Int,
     for (i, θ_sfl) in enumerate(theta_grid)
         r_minor = sqrt(equil.rzphi_rsquared((psi, θ_sfl); hint=hint2d))
         θ_cyl = 2π * (θ_sfl + equil.rzphi_offset((psi, θ_sfl); hint=hint2d))
-        R_arr[i] = equil.ro + r_minor * cos(θ_cyl)
-        Z_arr[i] = equil.zo + r_minor * sin(θ_cyl)
+        s, c = sincos(θ_cyl)
+        R_arr[i] = equil.ro + r_minor * c
+        Z_arr[i] = equil.zo + r_minor * s
     end
 
     # Compute dR/dθ_norm and dZ/dθ_norm via periodic cubic splines on the boundary contour.
@@ -172,20 +174,36 @@ function fourier_decompose_bn(
     mtheta = grid.mtheta
     nzeta = grid.nzeta
 
-    # Build Fourier basis: exp(-i*(m*θ - n*ζ))
-    # Using 3D call with npert=1, nlow=n gives shape (mpert, mtheta*nzeta)
-    basis = compute_fourier_coefficients(mtheta, m_low:m_high, nzeta, [n])
+    return Utilities.with_blas_threads(1) do
+        # Build Fourier basis: exp(-i*(m*θ - n*ζ))
+        # Using 3D call with npert=1, nlow=n gives shape (mpert, mtheta*nzeta)
+        basis = compute_fourier_coefficients(mtheta, m_low:m_high, nzeta, [n])
 
-    bn_flat = vec(bn)  # column-major: bn_flat[i + (j-1)*mtheta] = bn[i,j]
-    scale = 2.0 / (mtheta * nzeta)
+        bn_flat = vec(bn)  # column-major: bn_flat[i + (j-1)*mtheta] = bn[i,j]
+        length(bn_flat) == size(basis, 2) ||
+            throw(DimensionMismatch("fourier_decompose_bn: expected $(size(basis, 2)) entries (mtheta=$mtheta, nzeta=$nzeta), got $(length(bn_flat))"))
+        scale = 2.0 / (mtheta * nzeta)
 
-    bmn = scale .* (basis * bn_flat)
+        # Mixed ComplexF64 basis * Float64 data would fall back to the generic matvec; accumulate
+        # column-major into a complex vector so each basis column streams contiguously.
+        mpert = size(basis, 1)
+        bmn = zeros(ComplexF64, mpert)
+        @inbounds for col in eachindex(bn_flat)
+            b = bn_flat[col]
+            for idx in 1:mpert
+                bmn[idx] += basis[idx, col] * b
+            end
+        end
+        @inbounds for idx in 1:mpert
+            bmn[idx] *= scale
+        end
 
-    modes = ForcingMode[]
-    for (idx, m) in enumerate(m_low:m_high)
-        push!(modes, ForcingMode(; n=n, m=m, amplitude=bmn[idx]))
+        modes = ForcingMode[]
+        for (idx, m) in enumerate(m_low:m_high)
+            push!(modes, ForcingMode(; n=n, m=m, amplitude=bmn[idx]))
+        end
+        return modes
     end
-    return modes
 end
 
 """
