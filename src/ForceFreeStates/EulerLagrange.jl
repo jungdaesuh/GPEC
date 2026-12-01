@@ -1054,6 +1054,44 @@ function sing_der!(du::Array{ComplexF64,3}, u::Array{ComplexF64,3},
 end
 
 """
+    _solve_cholesky_lower!(L, B) -> B
+
+Solve `L·Lᴴ·X = B` in place (overwriting `B`) where `L` holds the lower Cholesky factor of a
+Hermitian matrix and only its lower triangle is read. Strided complex operands take a single
+`LAPACK.potrs!('L', ...)`; anything else falls back to the explicit two-triangle solve.
+"""
+@inline function _solve_cholesky_lower!(L::AbstractMatrix, B::AbstractMatrix)
+    size(B, 2) == 0 && return B
+    if L isa StridedMatrix{ComplexF64} && B isa StridedMatrix{ComplexF64} &&
+       stride(L, 1) == 1 && stride(B, 1) == 1
+        LAPACK.potrs!('L', L, B)
+    else
+        ldiv!(LowerTriangular(L), B)
+        ldiv!(UpperTriangular(L'), B)
+    end
+    return B
+end
+
+"""
+    _is_block_diag_state(u1, u2, blk, npert) -> Bool
+
+`true` iff every entry of both `u1` and `u2` outside the `blk`-sized toroidal diagonal blocks is
+exactly zero, i.e. the state respects the axisymmetric block structure of the ideal matrices.
+"""
+@inline function _is_block_diag_state(u1::AbstractMatrix{ComplexF64}, u2::AbstractMatrix{ComplexF64},
+    blk::Int, npert::Int)
+    @inbounds for jb in 1:npert, ib in 1:npert
+        ib == jb && continue
+        ri = ((ib - 1) * blk + 1):(ib * blk)
+        rj = ((jb - 1) * blk + 1):(jb * blk)
+        for j in rj, i in ri
+            (iszero(u1[i, j]) && iszero(u2[i, j])) || return false
+        end
+    end
+    return true
+end
+
+"""
     el_derivatives!(du, u, kinetic, equil, mats, intr, psieval, spline_hint, mats_hint) -> q
 
 Euler-Lagrange (or, when `kinetic` is true, FKG) derivative kernel: writes du₁/dψ and du₂/dψ at
@@ -1153,16 +1191,68 @@ caller's interval-search accelerators, so concurrent callers just pass their own
         mats.ideal.K_spline(vec(kmat), psieval; hint=mats_hint)
         mats.ideal.G_spline(vec(gmat), psieval; hint=mats_hint)
 
-        # du[1] = - F̄⁻¹ * K̄ * u[1] + F̄⁻¹ * Q⁻¹ * u[2]
-        du1 .= u2 .* singfac_vec
-        mul!(du1, kmat, u1, -1.0, 1.0)
-        ldiv!(LowerTriangular(fmat_lower), du1)
-        ldiv!(UpperTriangular(fmat_lower'), du1)
-        # du[2] = G * u[1] + K̄^† * du[1] = G * u[1] - K̄^† * F̄⁻¹ * K̄ * u[1] + K̄^† * F̄⁻¹ * Q⁻¹ * u[2]
-        mul!(du2, gmat, u1)
-        mul!(du2, adjoint(kmat), du1, 1.0, 1.0)
-        # du[1] = - Q⁻¹ * F̄⁻¹ * K̄ * u[1] + Q⁻¹ * F̄⁻¹ * Q⁻¹ * u[2]
-        du1 .*= singfac_vec
+        M = intr.mpert
+        if intr.npert > 1 && M * intr.npert == Npert
+            # Axisymmetry makes F̄, K̄, Ḡ exactly block diagonal in the toroidal index: block `ib`
+            # occupies rows/columns `r`, so each block can be solved independently.
+            if size(u1, 2) == Npert && size(u2, 2) == Npert &&
+               _is_block_diag_state(u1, u2, M, intr.npert)
+                # Fast path: state is block diagonal too, so only the (r, r) blocks contribute.
+                # Zero first so stale (possibly NaN) off-block values can never leak out.
+                fill!(du1, zero(ComplexF64))
+                fill!(du2, zero(ComplexF64))
+                @inbounds for ib in 1:intr.npert
+                    r = ((ib - 1) * M + 1):(ib * M)
+                    fb = @view fmat_lower[r, r]
+                    kb = @view kmat[r, r]
+                    gb = @view gmat[r, r]
+                    u1b = @view u1[r, r]
+                    u2b = @view u2[r, r]
+                    du1b = @view du1[r, r]
+                    du2b = @view du2[r, r]
+                    sfb = @view singfac_vec[r]
+                    # du[1] = - F̄⁻¹ * K̄ * u[1] + F̄⁻¹ * Q⁻¹ * u[2]
+                    du1b .= u2b .* sfb
+                    mul!(du1b, kb, u1b, -1.0, 1.0)
+                    _solve_cholesky_lower!(fb, du1b)
+                    # du[2] = G * u[1] + K̄^† * du[1]
+                    mul!(du2b, gb, u1b)
+                    mul!(du2b, adjoint(kb), du1b, 1.0, 1.0)
+                    # du[1] = - Q⁻¹ * F̄⁻¹ * K̄ * u[1] + Q⁻¹ * F̄⁻¹ * Q⁻¹ * u[2]
+                    du1b .*= sfb
+                end
+            else
+                # General multi-n path: dense or Riccati-shaped (ncol = 2N) states. Rows of block
+                # `ib` only ever need columns of block `ib`, but every column is processed.
+                @inbounds for ib in 1:intr.npert
+                    r = ((ib - 1) * M + 1):(ib * M)
+                    fb = @view fmat_lower[r, r]
+                    kb = @view kmat[r, r]
+                    gb = @view gmat[r, r]
+                    u1b = @view u1[r, :]
+                    u2b = @view u2[r, :]
+                    du1b = @view du1[r, :]
+                    du2b = @view du2[r, :]
+                    sfb = @view singfac_vec[r]
+                    du1b .= u2b .* sfb
+                    mul!(du1b, kb, u1b, -1.0, 1.0)
+                    _solve_cholesky_lower!(fb, du1b)
+                    mul!(du2b, gb, u1b)
+                    mul!(du2b, adjoint(kb), du1b, 1.0, 1.0)
+                    du1b .*= sfb
+                end
+            end
+        else
+            # du[1] = - F̄⁻¹ * K̄ * u[1] + F̄⁻¹ * Q⁻¹ * u[2]
+            du1 .= u2 .* singfac_vec
+            mul!(du1, kmat, u1, -1.0, 1.0)
+            _solve_cholesky_lower!(fmat_lower, du1)
+            # du[2] = G * u[1] + K̄^† * du[1] = G * u[1] - K̄^† * F̄⁻¹ * K̄ * u[1] + K̄^† * F̄⁻¹ * Q⁻¹ * u[2]
+            mul!(du2, gmat, u1)
+            mul!(du2, adjoint(kmat), du1, 1.0, 1.0)
+            # du[1] = - Q⁻¹ * F̄⁻¹ * K̄ * u[1] + Q⁻¹ * F̄⁻¹ * Q⁻¹ * u[2]
+            du1 .*= singfac_vec
+        end
     end
     return q
 end

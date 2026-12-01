@@ -477,10 +477,13 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
     jmat = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
     jmat1 = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
     jmats_flat = zeros(ComplexF64, mpsi, 2 * intr.mpert - 1)
-    a_inv_dmat_temp = Matrix{ComplexF64}(undef, N, N)
-    a_inv_cmat_temp = Matrix{ComplexF64}(undef, N, N)
-    amat_work = Matrix{ComplexF64}(undef, N, N)
-    prod_tmp = Matrix{ComplexF64}(undef, N, N)
+    # Scratch matrices: toroidal block size `blk` when the exact axisymmetric block structure
+    # applies (multi-n), otherwise the full N×N matrix.
+    blk = (intr.npert > 1 && intr.mpert * intr.npert == N) ? intr.mpert : N
+    a_inv_dmat_temp = Matrix{ComplexF64}(undef, blk, blk)
+    a_inv_cmat_temp = Matrix{ComplexF64}(undef, blk, blk)
+    amat_work = Matrix{ComplexF64}(undef, blk, blk)
+    prod_tmp = Matrix{ComplexF64}(undef, blk, blk)
 
     imat = zeros(ComplexF64, 2 * intr.mpert - 1)
     imat[intr.mpert] = 1 + 0im
@@ -585,24 +588,65 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
         need_primitives && (@views fmats_prim_flat[ipsi, :] .= fmats_lower_flatview)
 
         # Schur complement reduction [Glasser Phys. Plasmas 2016 112506 eq. A5-A7]
-        copyto!(amat_work, amat)
-        amat_fact = cholesky!(Hermitian(amat_work, :L))
-        ldiv!(a_inv_dmat_temp, amat_fact, dmat)         # A⁻¹D
-        ldiv!(a_inv_cmat_temp, amat_fact, cmat)         # A⁻¹C
-        mul!(prod_tmp, adjoint(dmat), a_inv_dmat_temp)
-        fmat .-= prod_tmp                               # F̃ = F - D†A⁻¹D
-        mul!(prod_tmp, adjoint(kmat), a_inv_cmat_temp)
-        kmat .= emat .- prod_tmp                        # K̃ = E - K†A⁻¹C
-        mul!(prod_tmp, adjoint(cmat), a_inv_cmat_temp)
-        gmat .= hmat .- prod_tmp                        # G̃ = H - C†A⁻¹C
+        if blk == N
+            copyto!(amat_work, amat)
+            amat_fact = cholesky!(Hermitian(amat_work, :L))
+            ldiv!(a_inv_dmat_temp, amat_fact, dmat)         # A⁻¹D
+            ldiv!(a_inv_cmat_temp, amat_fact, cmat)         # A⁻¹C
+            mul!(prod_tmp, adjoint(dmat), a_inv_dmat_temp)
+            fmat .-= prod_tmp                               # F̃ = F - D†A⁻¹D
+            mul!(prod_tmp, adjoint(kmat), a_inv_cmat_temp)
+            kmat .= emat .- prod_tmp                        # K̃ = E - K†A⁻¹C
+            mul!(prod_tmp, adjoint(cmat), a_inv_cmat_temp)
+            gmat .= hmat .- prod_tmp                        # G̃ = H - C†A⁻¹C
 
-        # Keep the full reduced F̄ before it is overwritten by its Cholesky factor below
-        need_f_gal && (@views fmats_gal_flat[ipsi, :] .= vec(fmat))
+            # Keep the full reduced F̄ before it is overwritten by its Cholesky factor below
+            need_f_gal && (@views fmats_gal_flat[ipsi, :] .= vec(fmat))
 
-        # Store F̄ as its lower Cholesky factor; zero the strict upper triangle so it equals `.L`
-        cholesky!(Hermitian(fmat, :L))
-        @inbounds for j in 1:N, i in 1:(j-1)
-            fmat[i, j] = 0
+            # Store F̄ as its lower Cholesky factor; zero the strict upper triangle so it equals `.L`
+            cholesky!(Hermitian(fmat, :L))
+            @inbounds for j in 1:N, i in 1:(j-1)
+                fmat[i, j] = 0
+            end
+        else
+            # The primitive matrices are exactly block diagonal in the toroidal index `ib`, with
+            # block `r` of size `blk`; run the reduction block by block (off-blocks stay zero).
+            @inbounds for ib in 1:intr.npert
+                r = ((ib - 1) * blk + 1):(ib * blk)
+                ab = @view amat[r, r]
+                cb = @view cmat[r, r]
+                db = @view dmat[r, r]
+                eb = @view emat[r, r]
+                hb = @view hmat[r, r]
+                fb = @view fmat[r, r]
+                kb = @view kmat[r, r]
+                gb = @view gmat[r, r]
+                copyto!(amat_work, ab)
+                cholesky!(Hermitian(amat_work, :L))
+                copyto!(a_inv_dmat_temp, db)
+                LAPACK.potrs!('L', amat_work, a_inv_dmat_temp)  # A⁻¹D
+                copyto!(a_inv_cmat_temp, cb)
+                LAPACK.potrs!('L', amat_work, a_inv_cmat_temp)  # A⁻¹C
+                mul!(prod_tmp, adjoint(db), a_inv_dmat_temp)
+                fb .-= prod_tmp                                 # F̃ = F - D†A⁻¹D
+                mul!(prod_tmp, adjoint(kb), a_inv_cmat_temp)
+                kb .= eb .- prod_tmp                            # K̃ = E - K†A⁻¹C
+                mul!(prod_tmp, adjoint(cb), a_inv_cmat_temp)
+                gb .= hb .- prod_tmp                            # G̃ = H - C†A⁻¹C
+            end
+
+            # Keep the full reduced F̄ before it is overwritten by its Cholesky factors below
+            need_f_gal && (@views fmats_gal_flat[ipsi, :] .= vec(fmat))
+
+            # Store F̄ as its lower Cholesky factors; zero the strict upper triangle so it equals `.L`
+            @inbounds for ib in 1:intr.npert
+                r = ((ib - 1) * blk + 1):(ib * blk)
+                fb = @view fmat[r, r]
+                cholesky!(Hermitian(fb, :L))
+                for j in 1:blk, i in 1:(j-1)
+                    fb[i, j] = 0
+                end
+            end
         end
     end
 
