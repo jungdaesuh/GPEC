@@ -98,6 +98,16 @@ end
     @test sol == b
     @test_logs (:info, r"solving by LU") (@test FFS.gal_banded_solve!(
         band2(A), copy(b), 1, 1, "auto") == "LU")
+
+    # Exact baseline tolerance boundary: fast path must reproduce `<= 1e-10 * sqrt(abs(a_ii)) * sqrt(abs(a_jj))`
+    # bit-for-bit without squaring rounding drift.
+    d_b = 1.0 + 3.0im
+    t_b = 1e-10 * sqrt(abs(d_b)) * sqrt(abs(d_b))
+    A_b = ComplexF64[d_b (0.25 + t_b * im); 0.25 d_b]
+    b_b = ComplexF64[1.0, 2.0]
+    sol_b = copy(b_b)
+    @test FFS.gal_banded_solve!(band2(A_b), sol_b, 1, 1, "auto") == "cholesky"
+    @test isapprox(real(sol_b[1]), 0.5333; atol=1e-3)
 end
 
 # With nx=4, cutoff=2 the interval-0 EXT2 cell reaches the regular axis boundary, so its
