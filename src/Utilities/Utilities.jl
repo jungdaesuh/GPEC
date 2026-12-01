@@ -19,6 +19,30 @@ mathematical utilities.
 """
 module Utilities
 
+using LinearAlgebra: BLAS
+
+"""
+    with_blas_threads(f, n::Int=1)
+
+Execute `f()` with `LinearAlgebra.BLAS` configured to `n` threads, restoring the
+previous BLAS thread count on normal return or exception. Skips calling
+`BLAS.set_num_threads` when the current thread count already equals `n`.
+"""
+function with_blas_threads(f::F, n::Int=1) where {F}
+    n >= 1 || throw(ArgumentError("BLAS thread count must be >= 1, got $n"))
+    old = BLAS.get_num_threads()
+    if old == n
+        return f()
+    end
+    BLAS.set_num_threads(n)
+    try
+        return f()
+    finally
+        BLAS.set_num_threads(old)
+    end
+end
+export with_blas_threads
+
 include("FourierTransforms.jl")
 include("FourierCoefficients.jl")
 include("PhysicalConstants.jl")

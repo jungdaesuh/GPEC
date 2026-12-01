@@ -72,4 +72,51 @@
         GeneralizedPerturbedEquilibrium.Utilities.get_complex_coeffs!(out, fc, 10, 1)
         @test out[3] == c2  # Mode 2 is at index 3 (0-indexed mode)
     end
+
+    @testset "with_blas_threads scoped BLAS thread control" begin
+        with_blas_threads = GeneralizedPerturbedEquilibrium.Utilities.with_blas_threads
+        orig = BLAS.get_num_threads()
+        try
+            # Normal return when target != current
+            target = orig == 1 ? 2 : 1
+            seen = Ref(0)
+            val = with_blas_threads(target) do
+                seen[] = BLAS.get_num_threads()
+                return 42
+            end
+            @test val == 42
+            @test seen[] == target
+            @test BLAS.get_num_threads() == orig
+
+            # Default argument sets BLAS threads to 1 and restores
+            BLAS.set_num_threads(2)
+            seen_default = Ref(0)
+            val_default = with_blas_threads() do
+                seen_default[] = BLAS.get_num_threads()
+                return :ok
+            end
+            @test val_default === :ok
+            @test seen_default[] == 1
+            @test BLAS.get_num_threads() == 2
+
+            # No-op branch when target == current
+            @test with_blas_threads(() -> BLAS.get_num_threads(), 2) == 2
+            @test BLAS.get_num_threads() == 2
+
+            # Exception restoration
+            seen_err = Ref(0)
+            @test_throws ErrorException with_blas_threads(1) do
+                seen_err[] = BLAS.get_num_threads()
+                error("intentional failure")
+            end
+            @test seen_err[] == 1
+            @test BLAS.get_num_threads() == 2
+
+            # Invalid thread count
+            @test_throws ArgumentError with_blas_threads(() -> 1, 0)
+            @test BLAS.get_num_threads() == 2
+        finally
+            BLAS.set_num_threads(orig)
+        end
+    end
 end
