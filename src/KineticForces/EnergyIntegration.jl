@@ -324,40 +324,17 @@ const NARROW_POLE_XMAX = 25.0
 const MAX_ENERGY_BREAKS = 12
 
 """
-    _quadgk_breaks(f, pts, npts, atol, rtol, segbuf) → (I, E)
+    _alloc_energy_segbuf(cap::Int=128) -> Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}
 
-`quadgk(f, pts...)` for the first `npts` entries of a sorted breakpoint buffer (2 to
-`MAX_ENERGY_BREAKS`), dispatched on the count so each call is a constant-arity splat
-(a Vector splat is type-unstable in the hot loop).
+Allocate a reusable QuadGK segment buffer with capacity for at least `cap` segments.  A smooth
+pitch point starts from a couple of segments while a narrow-pole point breaks the integral into
+up to `MAX_ENERGY_BREAKS − 1` initial segments and then refines further; reserving the capacity up
+front keeps that smooth → narrow transition from growing (and thus allocating) the backing array on
+the hot path.  `QuadGK.alloc_segbuf` returns a length-1 vector, which
+[`_gk15_integrate_u`](@ref) resizes in place.
 """
-function _quadgk_breaks(f, pts::Vector{Float64}, npts::Int, atol::Float64, rtol::Float64, segbuf)
-    @inbounds if npts == 2
-        quadgk(f, pts[1], pts[2]; atol, rtol, segbuf)
-    elseif npts == 3
-        quadgk(f, pts[1], pts[2], pts[3]; atol, rtol, segbuf)
-    elseif npts == 4
-        quadgk(f, pts[1], pts[2], pts[3], pts[4]; atol, rtol, segbuf)
-    elseif npts == 5
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5]; atol, rtol, segbuf)
-    elseif npts == 6
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6]; atol, rtol, segbuf)
-    elseif npts == 7
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7]; atol, rtol, segbuf)
-    elseif npts == 8
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8]; atol, rtol, segbuf)
-    elseif npts == 9
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9]; atol, rtol, segbuf)
-    elseif npts == 10
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9], pts[10]; atol, rtol, segbuf)
-    elseif npts == 11
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9], pts[10], pts[11]; atol, rtol, segbuf)
-    else
-        quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9], pts[10], pts[11], pts[12]; atol, rtol, segbuf)
-    end
-end
-
-_quadgk_breaks(f, pts::Vector{Float64}, atol::Float64, rtol::Float64, segbuf) =
-    _quadgk_breaks(f, pts, length(pts), atol, rtol, segbuf)
+_alloc_energy_segbuf(cap::Int=128) =
+    sizehint!(QuadGK.alloc_segbuf(Float64, ComplexF64, Float64), cap)
 
 """
     _real_pole_regular_part(xr, p, leff, wb, n, wd) → ComplexF64
@@ -422,6 +399,173 @@ end
     return 2.0 * u * val
 end
 
+# Exact 15-point Gauss–Kronrod rule on [-1, 1], computed once at module load.  `_GK15_X` holds
+# the 7 negative nodes plus the midpoint, `_GK15_W` the 8 Kronrod weights on that half, and
+# `_GK15_WG` the 4 embedded Gauss weights (nodes x[2], x[4], x[6], x[8]).
+const _GK15_X, _GK15_W, _GK15_WG = let (x, w, wg) = QuadGK.cachedrule(Float64, 7)
+    (NTuple{8,Float64}(x), NTuple{8,Float64}(w), NTuple{4,Float64}(wg))
+end
+
+# One fixed-order (G7-K15) segment evaluation on (a, b): 15 scalar calls to the caller's `f`, no
+# SIMD or vector `exp`, and no heap use beyond the caller-owned result.  The node order and
+# accumulation order match QuadGK's `evalrule`, so the adaptive path visits identical points and
+# reproduces its roundoff.
+@inline function _gk15_segment(f::ResonantIntegrandU, a::Float64, b::Float64)
+    @inbounds begin
+        s = 0.5 * (b - a)
+        f0 = f(a + s)
+        Ig = f0 * _GK15_WG[4]
+        Ik = f0 * _GK15_W[8] +
+             (f(a + (1 + _GK15_X[7]) * s) + f(a + (1 - _GK15_X[7]) * s)) * _GK15_W[7]
+        for i in 1:3
+            fg = f(a + (1 + _GK15_X[2i]) * s) + f(a + (1 - _GK15_X[2i]) * s)
+            fk = f(a + (1 + _GK15_X[2i-1]) * s) + f(a + (1 - _GK15_X[2i-1]) * s)
+            Ig += fg * _GK15_WG[i]
+            Ik += fg * _GK15_W[2i] + fk * _GK15_W[2i-1]
+        end
+        Ik_s = Ik * s
+        Ig_s = Ig * s
+        E = abs(Ik_s - Ig_s)
+        if isnan(E) || isinf(E)
+            throw(DomainError(a + s, "integrand produced $E in the interval ($a, $b)"))
+        end
+        return QuadGK.Segment(a, b, Ik_s, E)
+    end
+end
+
+@inline function _gk15_endpoint_roundoff(a::Float64, b::Float64)
+    c = 0.5 * (b - a)
+    x1 = _GK15_X[1]
+    return a == a + (1 + x1) * c || b == a + (1 - x1) * c
+end
+
+# Max-heap on `seg.E`, stored directly in the caller's reusable segment vector.  These are exact
+# ports of DataStructures.percolate_down!/percolate_up! with Base.Order.Reverse, which QuadGK
+# uses: ties pick the right child (`isless(segs[r], segs[l])` is false), and both directions move
+# the hole before writing `x` rather than swapping pairwise.  Matching those details makes equal-
+# error ties refine the same segment as QuadGK and keeps panel counts and warnings identical.
+@inline function _gk15_percolate_down!(segs::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}},
+    i::Int, x::QuadGK.Segment{Float64,ComplexF64,Float64}, len::Int)
+    @inbounds while (l = i << 1) <= len
+        r = l + 1
+        j = r > len || isless(segs[r], segs[l]) ? l : r
+        isless(x, segs[j]) || break
+        segs[i] = segs[j]
+        i = j
+    end
+    @inbounds segs[i] = x
+    return nothing
+end
+
+@inline _gk15_percolate_down!(segs::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}},
+    i::Int, len::Int=length(segs)) = _gk15_percolate_down!(segs, i, segs[i], len)
+
+@inline function _gk15_percolate_up!(segs::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}},
+    i::Int, x::QuadGK.Segment{Float64,ComplexF64,Float64})
+    @inbounds while (j = i >>> 1) >= 1
+        isless(segs[j], x) || break
+        segs[i] = segs[j]
+        i = j
+    end
+    @inbounds segs[i] = x
+    return nothing
+end
+
+@inline _gk15_percolate_up!(segs::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}, i::Int) =
+    _gk15_percolate_up!(segs, i, segs[i])
+
+@inline function _gk15_heapify!(segs::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}})
+    @inbounds for i in (length(segs) >>> 1):-1:1
+        _gk15_percolate_down!(segs, i)
+    end
+    return nothing
+end
+
+@inline function _gk15_heappop!(segs::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}})
+    @inbounds begin
+        top = segs[1]
+        last = segs[end]
+        resize!(segs, length(segs) - 1)
+        isempty(segs) || _gk15_percolate_down!(segs, 1, last, length(segs))
+        return top
+    end
+end
+
+@inline function _gk15_heappush!(segs::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}},
+    seg::QuadGK.Segment{Float64,ComplexF64,Float64})
+    push!(segs, seg)
+    _gk15_percolate_up!(segs, length(segs), seg)
+    return nothing
+end
+
+"""
+    _gk15_integrate_u(f, pts, npts, atol, rtol, segbuf) → (I, E)
+
+Zero-allocation adaptive integration of the pole-subtracted energy integrand over the sorted
+breakpoints `pts[1:npts]`, using the fixed-order scalar G7-K15 rule of `_gk15_segment`
+(evaluated exactly as `QuadGK.evalrule` does, with no SIMD or vector `exp`).  Segments live in the
+caller-owned `segbuf`, reusing its capacity across λ evaluations; when `segbuf === nothing` a
+one-shot buffer sized for the initial segments is allocated instead.
+
+The control flow mirrors `QuadGK.do_quadgk` + `QuadGK.adapt` + `QuadGK.resum` exactly: `I, E` are
+summed once from the initial panels, an early return handles the already-converged case, and the
+refinement loop tracks the rolling `I, E` (popped error subtracted, children added) without any
+internal re-sum.  Only after the loop exits (converged, out of evaluations, or an unresolvable
+segment) is the exact panel sum recomputed, so both the panel count and `(I, E)` match QuadGK's.
+"""
+function _gk15_integrate_u(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+    atol::Float64, rtol::Float64, segbuf)
+    segs = segbuf === nothing ?
+        Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}(undef, max(npts - 1, 1)) : segbuf
+    nseg = npts - 1
+    nseg >= 1 || return zero(ComplexF64), 0.0
+    resize!(segs, nseg)
+    @inbounds for i in 1:nseg
+        segs[i] = _gk15_segment(f, pts[i], pts[i+1])
+    end
+    # QuadGK.do_quadgk: resum(f, segs) over the initial panels, in panel order.
+    I = segs[1].I
+    E = segs[1].E
+    @inbounds for i in 2:nseg
+        I += segs[i].I
+        E += segs[i].E
+    end
+
+    maxevals = 10^7
+    numevals = 15 * nseg
+
+    # QuadGK.do_quadgk's fast return before heapifying or subdividing.
+    if numevals >= maxevals || E <= atol || E <= rtol * abs(I)
+        return I, E
+    end
+
+    _gk15_heapify!(segs)
+    # QuadGK.adapt: no re-sum inside the loop; the rolling (I, E) drives termination.
+    while E > atol && E > rtol * abs(I) && numevals < maxevals
+        s = _gk15_heappop!(segs)
+        mid = (s.a + s.b) / 2
+        if _gk15_endpoint_roundoff(s.a, mid) || _gk15_endpoint_roundoff(mid, s.b)
+            _gk15_heappush!(segs, s)
+            break
+        end
+        s1 = _gk15_segment(f, s.a, mid)
+        s2 = _gk15_segment(f, mid, s.b)
+        I = (I - s.I) + s1.I + s2.I
+        E = (E - s.E) + s1.E + s2.E
+        numevals += 30
+        _gk15_heappush!(segs, s1)
+        _gk15_heappush!(segs, s2)
+    end
+    # QuadGK.resum after adapt returns: the exact sum of the final panels, in heap order.
+    I = segs[1].I
+    E = segs[1].E
+    @inbounds for i in 2:length(segs)
+        I += segs[i].I
+        E += segs[i].E
+    end
+    return I, E
+end
+
 """
     CGLIntegrandX
 
@@ -439,8 +583,9 @@ end
     _integrate_energy_fast(p::EnergyKernelParams, atol, rtol, segbuf, pts_buf) → ComplexF64
 
 Zero-allocation energy integral used by the pitch kernel.  All parameters are primitive
-(`isbits`), and `pts_buf` is a caller-owned length-`MAX_ENERGY_BREAKS` breakpoint workspace,
-so repeated λ evaluations allocate nothing.
+(`isbits`), `pts_buf` is a caller-owned length-`MAX_ENERGY_BREAKS` breakpoint workspace, and
+`segbuf` should come from [`_alloc_energy_segbuf`](@ref) so the smooth → narrow-pole transition
+does not grow the segment array; repeated λ evaluations then allocate nothing.
 """
 @noinline function _integrate_energy_fast(p::EnergyKernelParams, atol::Float64, rtol::Float64,
     segbuf=nothing, pts_buf=nothing)::ComplexF64
@@ -496,12 +641,6 @@ so repeated λ evaluations allocate nothing.
     f = ResonantIntegrandU(p, npole, xp1, xp2, r1, r2)
     u_max = sqrt(X_ENERGY_MAX)
 
-    if npole == 0
-        val, err = quadgk(f, 0.0, u_max; atol=atol, rtol=rtol, segbuf=segbuf)
-        check_inner_quadrature(val, err, atol, rtol, "energy")
-        return val
-    end
-
     # Breakpoints: each pole's real part, plus ±2 and ±10 widths around a narrow pole, in u.
     pts = pts_buf === nothing ? Vector{Float64}(undef, MAX_ENERGY_BREAKS) : pts_buf
     npts = 0
@@ -541,7 +680,7 @@ so repeated λ evaluations allocate nothing.
         end
         npts = m
     end
-    smooth_val, err = _quadgk_breaks(f, pts, npts, atol, rtol, segbuf)
+    smooth_val, err = _gk15_integrate_u(f, pts, npts, atol, rtol, segbuf)
     check_inner_quadrature(smooth_val, err, atol, rtol, "energy")
     return smooth_val + pole_contribution
 end
@@ -615,7 +754,10 @@ function evaluate_energy_integrand(x_grid::AbstractVector{Float64};
 end
 
 # Pre-infer the inner scalar QuadGK energy kernel before outer scalar pitch QuadGK compiles,
-# preventing nested-QuadGK inference-cycle blowup in Julia 1.13's `append_edges!`.
+# preventing nested-QuadGK inference-cycle blowup in Julia 1.13's `append_edges!`.  The buffer
+# argument type is the one `_alloc_energy_segbuf()` returns; precompiling the helper too keeps the
+# hot-path scratch construction off the first-call compile.
+precompile(_alloc_energy_segbuf, (Int,))
 precompile(_integrate_energy_fast, (
     EnergyKernelParams, Float64, Float64,
     Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}, Vector{Float64}))

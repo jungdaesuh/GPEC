@@ -1,5 +1,6 @@
 using Test
 using LinearAlgebra
+using TOML
 
 # The Galerkin banded LU solve must survive the ~25-decade diagonal spread of the assembled system:
 # A = D·A0·D with A0 well conditioned, weakly coupled, and D alternating 4e-8 / 1e5 drives
@@ -40,4 +41,160 @@ using LinearAlgebra
         FFS.gal_scaled_lu_solve!(band(Z), sol, kl, kl)
         @test sol ≈ z
     end
+end
+
+# The Hermiticity gate must compare A_ij with conj(A_ji) without forming |A_ii|·|A_jj|: at
+# |A_ii| ~ 1e±200 the product overflows to Inf or underflows to 0, and `Inf <= Inf` / `0 <= 0`
+# would accept a hugely asymmetric upper triangle.  With finite components near 1.6e308 even the
+# difference |A_ij - conj(A_ji)| overflows, so the comparison must rescale before subtracting.
+@testset "Galerkin Cholesky rejects extreme-scale asymmetry" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+
+    # Full-band (gbtrf) storage for a 2×2 with kl = ku = 1.
+    function band2(A)
+        ab = zeros(ComplexF64, 3 * 1 + 1, 2)
+        for j in 1:2, i in max(1, j - 1):min(2, j + 1)
+            ab[2 * 1 + 1 + i - j, j] = A[i, j]
+        end
+        return ab
+    end
+
+    for (d, u) in ((1e200, 1e210), (1e-200, 1e-201),
+        (1.6e308 + 1.6e308im, 1.6e308 + 1.6e308im))
+        A = ComplexF64[d u; 0 d]
+        b = ComplexF64[1.0 + 2im, -3.0 + 4im]
+        sol = copy(b)
+        @test !FFS.gal_cholesky_solve!(band2(A), sol, 1, 1)
+        @test sol == b               # rejected before any RHS elimination or factorization
+    end
+end
+
+# Exact mixed-scale underflow counterexample: the imaginary difference 1e-100 between the lower
+# entry 1e308 and conj(upper) must not be flushed by an exponent shift derived from the 1e308 real
+# part.  The guard must reject it, so Cholesky falls back to LU and full storage keeps the 1e-100im
+# that a compact lower-only representation would drop.
+@testset "Galerkin mixed-scale Hermiticity keeps small imaginary differences" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+
+    d = ComplexF64(1e-102)
+    lo = ComplexF64(1e308)
+    hi = ComplexF64(1e308, 1e-100)
+    @test !FFS._hermitian_pair_ok(lo, hi, d, d)
+    @test FFS._hermitian_pair_ok(conj(hi), hi, d, d)
+    @test conj(lo) != hi        # compact storage would lose the surviving 1e-100im
+
+    function band2(A)
+        ab = zeros(ComplexF64, 3 * 1 + 1, 2)
+        for j in 1:2, i in max(1, j - 1):min(2, j + 1)
+            ab[2 * 1 + 1 + i - j, j] = A[i, j]
+        end
+        return ab
+    end
+
+    A = ComplexF64[d lo; hi d]
+    b = ComplexF64[1.0 + 2im, -3.0 + 4im]
+    sol = copy(b)
+    @test !FFS.gal_cholesky_solve!(band2(A), sol, 1, 1)
+    @test sol == b
+    @test_logs (:info, r"solving by LU") (@test FFS.gal_banded_solve!(
+        band2(A), copy(b), 1, 1, "auto") == "LU")
+end
+
+# With nx=4, cutoff=2 the interval-0 EXT2 cell reaches the regular axis boundary, so its
+# big-solution drive puts a nonzero RHS on an identity (fixed) row even with ncoil == 0.  The
+# streamed compact system must reject that (`ok == false`), and `galerkin_solve` must fall back to
+# the full-band LU, whose Δ′ has to match a direct full-band assembly + LU solve.
+@testset "Galerkin extension-cell boundary overlap falls back to full-band LU" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    GPEC = GeneralizedPerturbedEquilibrium
+    template = joinpath(@__DIR__, "test_data", "regression_tj_ideal_example")
+    deck = TOML.parsefile(joinpath(template, "gpec.toml"))
+    equil = GPEC.Equilibrium.PlasmaEquilibrium(
+        GPEC.equilibrium_config(deck, template), GPEC.analytic_config(deck))
+
+    alg = Galerkin(; nx=4, cutoff=2, rpec_flag=false)
+    prob = ForceBalanceProblem(equil; nn=1, vac_flag=false, qlow=1.02, qhigh=1e3,
+        delta_mlow=4, delta_mhigh=4, singfac_min=1e-6)
+    ctrl, intr, equil, metric, mats, _, _ = FFS._prepare_solve(prob, alg; verbose=false)
+    sings, psilow, psihigh = FFS.gal_resonant_surfaces(intr, equil)
+    msing = length(sings)
+    @test intr.npert == 1             # single toroidal mode
+    @test msing == 1                  # single resonance inside the truncated domain
+
+    # The same two-sided asymptotic data `_galerkin_solve` builds.
+    asymps = FFS.GalSingAsymp[]
+    for s in sings
+        sing_order = ctrl.frobenius_order
+        ar = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order)
+        if ctrl.algorithm.frobenius_order_ceiling
+            order = ctrl.frobenius_order + ceil(Int, 2 * real(ar.alpha[1]))
+            if order > ctrl.frobenius_order
+                sing_order = order
+                ar = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order)
+            end
+        end
+        al = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=-1.0, sing_order=sing_order)
+        push!(asymps, FFS.GalSingAsymp(ar, al))
+    end
+
+    mpert, np, nx = intr.numpert_total, FFS.GAL_NP, ctrl.algorithm.nx
+    kl = mpert * (np + 1)
+    ku = kl
+    nsol = 2 * msing
+    cell_mat = Array{ComplexF64}(undef, mpert, mpert, np + 1, np + 1)
+
+    function workspace(ldab)
+        intvl = [FFS.GalInterval(zeros(Float64, nx + 1), zeros(Float64, nx + 1),
+                     [FFS.GalCell(mpert; alloc_mat=false) for _ in 1:nx]) for _ in 0:msing]
+        ws = FFS.GalWorkspace("auto", nx, ctrl.algorithm.nq, np, 0, kl, ku, kl + 1, nsol, intvl,
+            Matrix{ComplexF64}(undef, 0, 0), Matrix{ComplexF64}(undef, 0, 0),
+            Matrix{ComplexF64}(undef, 0, 0))
+        for ising in 0:msing
+            FFS.gal_make_grid!(ws.intvl[ising+1], ising, msing, sings, intr.nlow, psilow, psihigh, ctrl)
+        end
+        FFS.gal_make_map!(ws, mpert)
+        fixed = falses(ws.ndim)
+        axis_map = ws.intvl[1].cells[1].map
+        for ipert in 1:mpert
+            fixed[axis_map[ipert, 1]] = true
+        end
+        edge_map = ws.intvl[msing+1].cells[ws.nx].map
+        for ipert in 1:mpert
+            fixed[edge_map[ipert, 4]] = true
+        end
+        ws.sol = zeros(ComplexF64, ws.ndim, nsol)
+        ws.rhs = ws.sol
+        ws.mat = zeros(ComplexF64, ldab, ws.ndim)
+        return ws, fixed
+    end
+
+    # Compact streamed system: this is the configuration whose guard must fire.
+    ws_compact, fixed_compact = workspace(kl + 1)
+    ok_compact = FFS.gal_stream_arrays!(ws_compact, ctrl, equil, mats, intr, asymps, sings,
+        intr.nlow, nothing, ws_compact.mat, ws_compact.sol, fixed_compact, cell_mat, false)
+    @test !ok_compact
+
+    # The public compact wrapper must surface that fallback signal instead of returning a
+    # silently incomplete RHS.
+    @test_throws ArgumentError FFS.gal_make_arrays!(ws_compact, ctrl, equil, mats, intr,
+        asymps, sings, intr.nlow, nothing)
+
+    # Full-band streamed assembly (the fallback path) solved directly by LU.
+    ws_full, fixed_full = workspace(3 * kl + 1)
+    @test FFS.gal_stream_arrays!(ws_full, ctrl, equil, mats, intr, asymps, sings,
+        intr.nlow, nothing, ws_full.mat, ws_full.sol, fixed_full, cell_mat, true)
+    FFS.gal_scaled_lu_solve!(ws_full.mat, ws_full.sol, ws_full.kl, ws_full.ku)
+
+    delta = zeros(ComplexF64, nsol, 2 * msing)
+    jsol = 0
+    for ising in 0:msing, cell in ws_full.intvl[ising+1].cells
+        cell.etype == FFS.GCT_RES || continue
+        jsol += 1
+        delta[:, jsol] .= ws_full.sol[cell.emap, :]
+    end
+
+    # The public solve must report the LU fallback and reproduce this direct full-band solution.
+    result, dp, _ = FFS.galerkin_solve(ctrl, equil, mats, intr; wv=nothing)
+    @test result.solver == "LU"
+    @test dp.raw ≈ delta[1:(2 * msing), 1:(2 * msing)] rtol = 1e-12
 end

@@ -12,6 +12,8 @@
 #
 # Hermite DOF index ip (Fortran 0:3) ↔ Julia array index ip+1 throughout.
 
+import QuadGK
+
 # Two-sided asymptotic evaluation (z = ψ - ψ_s). Right (z≥0) uses the sig=+1 series at z; left (z<0)
 # uses the sig=-1 series at the positive distance |z| (real √, no renorm), matching Fortran sing.f.
 # The derivative on the left picks up d|z|/dψ = -1. Only the big (col 1) and small (col 2) resonant
@@ -325,6 +327,41 @@ function gal_extension!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles
 end
 
 """
+    GalResonantScratch
+
+Reusable per-solve scratch for [`gal_resonant!`](@ref): the asymptotic-series buffers, the
+`sing_matvec!` temporaries, the quadrature result and its segment buffer.  Allocated once per
+`gal_stream_arrays!` call and reused across every resonant surface instead of a fresh multi-MB
+working set per cell.
+"""
+struct GalResonantScratch
+    ua_buf::Array{ComplexF64,3}
+    dua_buf::Array{ComplexF64,3}
+    kmat::Matrix{ComplexF64}
+    gmat::Matrix{ComplexF64}
+    d1::Vector{ComplexF64}
+    mvtmp::Vector{ComplexF64}
+    sfvec::Vector{Float64}
+    mv::Matrix{ComplexF64}
+    w::Vector{ComplexF64}
+    pbuf::Vector{ComplexF64}
+    result::Vector{ComplexF64}
+    psegbuf::Vector{QuadGK.Segment{Float64,Vector{ComplexF64},Float64}}
+    qhint::Base.RefValue{Int}
+end
+
+function GalResonantScratch(N::Int, np::Int)
+    L = 2 + 2 * N * (np + 1)
+    return GalResonantScratch(
+        Array{ComplexF64,3}(undef, N, 2, 2), Array{ComplexF64,3}(undef, N, 2, 2),
+        Matrix{ComplexF64}(undef, N, N), Matrix{ComplexF64}(undef, N, N),
+        Vector{ComplexF64}(undef, N), Vector{ComplexF64}(undef, N), Vector{Float64}(undef, N),
+        Matrix{ComplexF64}(undef, N, 2), Vector{ComplexF64}(undef, N), Vector{ComplexF64}(undef, N),
+        Vector{ComplexF64}(undef, L),
+        QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64), Ref(1))
+end
+
+"""
     gal_resonant!(cell, ising, mats, profiles, intr, asymps, sings, nn, gal_tol, gal_gnstep, verbose)
 
 Compute the resonant-cell contributions `cell.erhs`, `cell.ediag`, `cell.rhs`, `cell.emat` by adaptive
@@ -333,12 +370,15 @@ quadrature (QuadGK) of the residual-operator integrand. Port of `gal_lsode_int`/
 """
 function gal_resonant!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles,
     intr::ForceFreeStatesInternal, asymps::Vector{GalSingAsymp}, sings::Vector{SingType},
-    nn::Int, gal_tol::Float64, gal_gnstep::Int, verbose::Bool)
+    nn::Int, gal_tol::Float64, gal_gnstep::Int, verbose::Bool;
+    scratch::Union{Nothing,GalResonantScratch}=nothing)
 
     N = intr.numpert_total
     np = GAL_NP
     x1, x2 = cell.x
-    qhint = Ref(1)
+    scr = scratch === nothing ? GalResonantScratch(N, np) : scratch
+    qhint = scr.qhint
+    qhint[] = 1
 
     jsing = _cell_jsing(cell, ising)
     asymp = asymps[jsing]
@@ -350,18 +390,18 @@ function gal_resonant!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles,
     sgn_u = (cell.extra == GAL_SIDE_RIGHT) ? -1.0 : 1.0
 
     # Preallocated buffers (col 1 = big, col 2 = small) so the integrand allocates nothing
-    ua_buf = Array{ComplexF64,3}(undef, N, 2, 2)
-    dua_buf = Array{ComplexF64,3}(undef, N, 2, 2)
-    kmat = Matrix{ComplexF64}(undef, N, N)
-    gmat = Matrix{ComplexF64}(undef, N, N)
-    d1 = Vector{ComplexF64}(undef, N)
-    mvtmp = Vector{ComplexF64}(undef, N)
-    sfvec = Vector{Float64}(undef, N)
-    mv = Matrix{ComplexF64}(undef, N, 2)
-    w = Vector{ComplexF64}(undef, N)
-    pbuf = Vector{ComplexF64}(undef, N)
+    ua_buf = scr.ua_buf
+    dua_buf = scr.dua_buf
+    kmat = scr.kmat
+    gmat = scr.gmat
+    d1 = scr.d1
+    mvtmp = scr.mvtmp
+    sfvec = scr.sfvec
+    mv = scr.mv
+    w = scr.w
+    pbuf = scr.pbuf
 
-    L = 2 + 2 * N * (np + 1)
+    L = length(scr.result)
     function integrand!(out, x)
         z = x - psi_s
         sing_get_ua_gal!(ua_buf, asymp, z)
@@ -388,9 +428,10 @@ function gal_resonant!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles,
     end
 
     # QuadGK replaces Fortran LSODE over the same integrand (not bit-exact); gal_gnstep caps evals so a
-    # near-singular integrand cannot hang.
-    result = Vector{ComplexF64}(undef, L)
-    raw, qerr = quadgk!(integrand!, result, x0, x1l; rtol=gal_tol, atol=1e-30, maxevals=gal_gnstep)
+    # near-singular integrand cannot hang.  Result and segment buffers are reused across surfaces.
+    result = scr.result
+    raw, qerr = quadgk!(integrand!, result, x0, x1l; rtol=gal_tol, atol=1e-30,
+        maxevals=gal_gnstep, segbuf=scr.psegbuf)
     if verbose
         @info "  resonant jsing=$jsing side=$(cell.extra) qerr=$(qerr) res1=$(raw[1]) res2=$(raw[2])"
     end
@@ -403,6 +444,80 @@ function gal_resonant!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles,
     cell.rhs .= (-sgn_u) .* hbig
     cell.emat .= sgn_u .* hsmall
     return cell
+end
+
+# Split |re + i·im| into (mantissa, exp2) with mantissa ∈ [1, 2), so that no intermediate
+# product overflows (|aii|,|ajj| ~ 1e308) or flushes to zero (|aii|,|ajj| ~ 1e-308).
+@inline function _scaled_abs_parts(re::Float64, im::Float64)
+    s = max(abs(re), abs(im))
+    s == 0.0 && return 0.0, 0
+    isfinite(s) || return Inf, 0
+    k = exponent(s)
+    return hypot(ldexp(re, -k), ldexp(im, -k)), k
+end
+
+# Mixed-scale Hermiticity test: each quantity below (`|a_ij - conj(a_ji)|`, `|a_ii|`, `|a_jj|`)
+# is scaled into its own (mantissa, exp2) form, so a shared power-of-two shift can never flush a
+# small entry (1e-100 next to 1e308) to 0.0 and silently accept a broken pair.  The real and
+# imaginary differences are scaled independently, because the imaginary difference can be many
+# decades below the real scale.  The comparison `md·2^kd ≤ 1e-10·sqrt(m1·m2)·2^((k1+k2)/2)` is
+# evaluated with exponents only (sqrt of an odd exponent sum pulls out one sqrt(2) from the
+# mantissas), so neither side is ever formed in floating point at full scale.
+@inline function _hermitian_pair_ok(a_ij::ComplexF64, a_ji::ComplexF64,
+    a_ii::ComplexF64, a_jj::ComplexF64)::Bool
+    reij, imij = real(a_ij), imag(a_ij)
+    reji, imji = real(a_ji), imag(a_ji)
+    reii, imii = real(a_ii), imag(a_ii)
+    rejj, imjj = real(a_jj), imag(a_jj)
+    (isfinite(reij) && isfinite(imij) && isfinite(reji) && isfinite(imji) &&
+     isfinite(reii) && isfinite(imii) && isfinite(rejj) && isfinite(imjj)) || return false
+    sr = max(abs(reij), abs(reji))
+    if sr == 0.0
+        mr, kr = 0.0, 0
+    else
+        kr0 = exponent(sr)
+        dr = abs(ldexp(reij, -kr0) - ldexp(reji, -kr0))
+        if dr == 0.0
+            mr, kr = 0.0, 0
+        else
+            kr1 = exponent(dr)
+            mr, kr = ldexp(dr, -kr1), kr0 + kr1
+        end
+    end
+    si = max(abs(imij), abs(imji))
+    if si == 0.0
+        mi, ki = 0.0, 0
+    else
+        ki0 = exponent(si)
+        di = abs(ldexp(imij, -ki0) + ldexp(imji, -ki0))
+        if di == 0.0
+            mi, ki = 0.0, 0
+        else
+            ki1 = exponent(di)
+            mi, ki = ldexp(di, -ki1), ki0 + ki1
+        end
+    end
+    if mr == 0.0 && mi == 0.0
+        return true
+    elseif mi == 0.0
+        md, kd = mr, kr
+    elseif mr == 0.0
+        md, kd = mi, ki
+    else
+        kd = max(kr, ki)
+        md = hypot(ldexp(mr, kr - kd), ldexp(mi, ki - kd))
+    end
+    m1, k1 = _scaled_abs_parts(reii, imii)
+    m2, k2 = _scaled_abs_parts(rejj, imjj)
+    (isfinite(m1) && isfinite(m2)) || return false
+    (m1 == 0.0 || m2 == 0.0) && return false
+    ksum = k1 + k2
+    khalf = fld(ksum, 2)
+    extra = isodd(ksum) ? 1.4142135623730951 : 1.0 # sqrt(2)
+    de = kd - khalf
+    de > 50 && return false
+    de < -100 && return true
+    return ldexp(md, de) <= (1e-10 * sqrt(m1 * m2)) * extra
 end
 
 """
@@ -432,12 +547,23 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
     fill!(sol, 0)
 
     fixed_cols = findall(fixed)
+    # Only prescribed fixed values that can be nonzero need a coupling matrix.  Axis fixed rows
+    # (and every fixed row without rpec) have zero RHS; with rpec the unit coil sources make only
+    # the edge value DOFs nonzero.  Store their couplings as a band around each fixed column
+    # instead of a dense (ndim × nfixed) block (~55 MiB for the example).
+    nonzero_fixed = if ncoil > 0
+        edge_map = ws.intvl[msing+1].cells[ws.nx].map
+        [edge_map[ipert, 4] for ipert in 1:mpert]
+    else
+        Int[]
+    end
     fidx = zeros(Int, ws.ndim)
-    for (k, c) in enumerate(fixed_cols)
+    for (k, c) in enumerate(nonzero_fixed)
         fidx[c] = k
     end
-    # Free-row couplings to fixed (Dirichlet) columns, for the nonzero rpec edge values.
-    bcoup = zeros(ComplexF64, ws.ndim, length(fixed_cols))
+    bw = ws.kl + mpert
+    bcoup = isempty(nonzero_fixed) ? Matrix{ComplexF64}(undef, 0, 0) :
+        zeros(ComplexF64, 2 * bw + 1, length(nonzero_fixed))
     ok = Ref(true)
 
     Fbuf = Matrix{ComplexF64}(undef, mpert, mpert)
@@ -445,6 +571,7 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
     Gbuf = Matrix{ComplexF64}(undef, mpert, mpert)
     sf_buf = Vector{Float64}(undef, mpert)
     cache = GalFGKCache(mpert)
+    rscratch = GalResonantScratch(mpert, np)
     isol = 0
 
     for ising in 0:msing
@@ -458,7 +585,7 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
                 qhint=qhint, hint=mhint, cache=cache)
             if cell.etype == GCT_RES
                 gal_resonant!(cell, ising, mats, profiles, intr, asymps, sings, nn,
-                    ctrl.algorithm.tol, ctrl.algorithm.gnstep, intr.verbose)
+                    ctrl.algorithm.tol, ctrl.algorithm.gnstep, intr.verbose; scratch=rscratch)
             elseif cell.etype == GCT_EXT || cell.etype == GCT_EXT1 || cell.etype == GCT_EXT2
                 gal_extension!(cell, ising, mats, profiles, intr, asymps, sings, nn, nodes, weights;
                     mat=cell_mat, Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf, sf_buf=sf_buf,
@@ -503,11 +630,10 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
                     ii = cell.map[ipert, ip+1]
                     jj = cell.map[jpert, jp+1]
                     (ii > jj && !fixed[ii] && !fixed[jj]) || continue
-                    dif = abs(cell_mat[ipert, jpert, ip+1, jp+1] -
-                              conj(cell_mat[jpert, ipert, jp+1, ip+1]))
-                    tol = 1e-10 * sqrt(abs(cell_mat[ipert, ipert, ip+1, ip+1])) *
-                          sqrt(abs(cell_mat[jpert, jpert, jp+1, jp+1]))
-                    dif <= tol || (ok[] = false)
+                    _hermitian_pair_ok(cell_mat[ipert, jpert, ip+1, jp+1],
+                        cell_mat[jpert, ipert, jp+1, ip+1],
+                        cell_mat[ipert, ipert, ip+1, ip+1],
+                        cell_mat[jpert, jpert, jp+1, jp+1]) || (ok[] = false)
                 end
             end
 
@@ -534,7 +660,13 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
                     if fixed[ii]
                         continue
                     elseif fixed[jj]
-                        bcoup[ii, fidx[jj]] += v
+                        k = fidx[jj]
+                        if k != 0
+                            off = ii - jj + bw + 1
+                            (1 <= off <= 2 * bw + 1) ||
+                                error("gal_stream_arrays!: fixed-column coupling out of band")
+                            bcoup[off, k] += v
+                        end
                     elseif ii >= jj
                         ii - jj <= ws.kl ||
                             error("gal_stream_arrays!: compact band overflow i-j=$(ii-jj) > kl=$(ws.kl)")
@@ -560,10 +692,22 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
                                     M[1, i] += e + conj(e)
                                 end
                             else
-                                bcoup[i, fidx[j]] += e
+                                k = fidx[j]
+                                if k != 0
+                                    off = i - j + bw + 1
+                                    (1 <= off <= 2 * bw + 1) ||
+                                        error("gal_stream_arrays!: fixed-column coupling out of band")
+                                    bcoup[off, k] += e
+                                end
                             end
                         elseif !fixed[j]
-                            bcoup[j, fidx[i]] += conj(e)
+                            k = fidx[i]
+                            if k != 0
+                                off = j - i + bw + 1
+                                (1 <= off <= 2 * bw + 1) ||
+                                    error("gal_stream_arrays!: fixed-column coupling out of band")
+                                bcoup[off, k] += conj(e)
+                            end
                         end
                     end
                     fixed[cell.emap] || (M[1, cell.emap] += cell.ediag)
@@ -595,14 +739,43 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
     end
 
     if !full
-        # Dirichlet-column elimination for nonzero prescribed values (rpec edge), matching
-        # gal_cholesky_solve!: sol[free] -= A[free, fixed] · sol[fixed].
-        for (k, c) in enumerate(fixed_cols)
-            @inbounds for r in 1:ws.ndim
-                a = bcoup[r, k]
-                iszero(a) && continue
+        # Any fixed row outside `nonzero_fixed` must have a zero RHS; otherwise the compact
+        # prescribed-column elimination below cannot represent it, and the full-band LU fallback
+        # must take over (it solves with identity fixed rows directly).
+        #
+        # This is not a pathology limited to rpec: with `ncoil == 0` the RHS scatter above still
+        # adds every cell's `rhs`/`erhs` to its DOFs, and an extension cell can share a fixed
+        # boundary row.  For example `nx=4, cutoff=2` puts a `GCT_EXT2` cell next to the regular
+        # axis boundary in interval 0; its big-solution drive (`cell.rhs`) need not vanish at the
+        # fixed axis DOF, so that row receives a nonzero RHS even though the boundary row of the
+        # matrix is the identity.  `_galerkin_solve` then sees `ok == false`, discards this compact
+        # system, and reassembles the full band for `gal_scaled_lu_solve!`.
+        if length(nonzero_fixed) < length(fixed_cols)
+            @inbounds for c in fixed_cols
+                fidx[c] != 0 && continue
                 for col in 1:size(sol, 2)
-                    sol[r, col] -= a * sol[c, col]
+                    if !iszero(sol[c, col])
+                        ok[] = false
+                        break
+                    end
+                end
+                ok[] || break
+            end
+        end
+
+        # Dirichlet-column elimination for nonzero prescribed values (rpec edge), matching
+        # gal_cholesky_solve!: sol[free] -= A[free, fixed] · sol[fixed].  Only the band around
+        # each prescribed edge column can couple to it.
+        if !isempty(nonzero_fixed)
+            @inbounds for (k, c) in enumerate(nonzero_fixed)
+                for off in 1:(2 * bw + 1)
+                    r = c + off - bw - 1
+                    (1 <= r <= ws.ndim) || continue
+                    a = bcoup[off, k]
+                    iszero(a) && continue
+                    for col in 1:size(sol, 2)
+                        sol[r, col] -= a * sol[c, col]
+                    end
                 end
             end
         end

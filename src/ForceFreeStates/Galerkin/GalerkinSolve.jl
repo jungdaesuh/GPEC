@@ -11,6 +11,11 @@
 Assemble the global banded matrix and RHS through the streamed cell-by-cell assembly
 (`gal_stream_arrays!`), into `ws.mat`/`ws.rhs`. Kept as the public entry point; `galerkin_solve` uses
 the compact lower-band path directly. Port of `gal_make_arrays`.
+
+Throws `ArgumentError` when `ws.mat` is the compact lower band (`kl+1` rows) but the system cannot
+be represented there: a non-Hermitian off-diagonal block or a nonzero RHS on a fixed (Dirichlet)
+row. Pass full-band storage (`3*kl+1` rows) to use `gal_scaled_lu_solve!`, or call
+`gal_stream_arrays!` directly and handle its `ok` return value.
 """
 function gal_make_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
     intr::ForceFreeStatesInternal, asymps::Vector{GalSingAsymp}, sings::Vector{SingType},
@@ -32,8 +37,14 @@ function gal_make_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equil,
         end
     end
     cell_mat = Array{ComplexF64}(undef, mpert, mpert, ws.np + 1, ws.np + 1)
-    gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+    ok = gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
         ws.mat, ws.rhs, fixed, cell_mat, full)
+    if !full && !ok
+        throw(ArgumentError(
+            "gal_make_arrays!: compact lower-band ws.mat cannot represent this system " *
+            "(non-Hermitian or nonzero fixed-row RHS); pass full-band ws.mat (3*kl+1 rows) " *
+            "or call gal_stream_arrays! directly"))
+    end
     return ws
 end
 
@@ -389,7 +400,7 @@ function gal_cholesky_solve!(mat::Matrix{ComplexF64}, sol::AbstractVecOrMat{Comp
         for i in (j+1):min(n, j + kl)
             isfinite(a(i, j)) && isfinite(a(j, i)) || return false
             fixed[i] || fixed[j] ||
-                abs(a(i, j) - conj(a(j, i))) <= 1e-10 * sqrt(abs(a(i, i))) * sqrt(abs(a(j, j))) || return false
+                _hermitian_pair_ok(a(i, j), a(j, i), a(i, i), a(j, j)) || return false
         end
     end
     ab = zeros(ComplexF64, kl + 1, n)

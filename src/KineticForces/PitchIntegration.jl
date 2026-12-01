@@ -172,7 +172,7 @@ function integrate_pitch_gar_quadgk(
         energy_atol, energy_rtol,
         rex, imx, nqty, fbnce, Ref(1),
         Vector{ComplexF64}(undef, 2 + nqty),
-        QuadGK.alloc_segbuf(Float64, ComplexF64, Float64),
+        _alloc_energy_segbuf(),
         Vector{Float64}(undef, MAX_ENERGY_BREAKS))
 
     lambda_min = first(fbnce.cache.x)
@@ -235,7 +235,7 @@ function integrate_pitch_gar_quadgk_wt(
         energy_atol, energy_rtol,
         1.0, 1.0, nqty, fbnce, Ref(1),
         Vector{ComplexF64}(undef, 2 + nqty),
-        QuadGK.alloc_segbuf(Float64, ComplexF64, Float64),
+        _alloc_energy_segbuf(),
         Vector{Float64}(undef, MAX_ENERGY_BREAKS))
 
     lambda_min = first(fbnce.cache.x)

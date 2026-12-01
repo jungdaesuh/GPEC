@@ -1,5 +1,23 @@
 using TOML
 
+function _d3_check_energy_segbuf_alloc(pk_s, pk_n)
+    kf = GeneralizedPerturbedEquilibrium.KineticForces
+    _integ = kf._integrate_energy_fast
+    function _run(integ, pk_s_, pk_n_)
+        eseg = GeneralizedPerturbedEquilibrium.KineticForces._alloc_energy_segbuf()
+        pts = Vector{Float64}(undef, GeneralizedPerturbedEquilibrium.KineticForces.MAX_ENERGY_BREAKS)
+        integ(pk_s_, 1e-10, 1e-8, eseg, pts)
+        a_smooth = @allocated integ(pk_s_, 1e-10, 1e-8, eseg, pts)
+        a_narrow_first = @allocated integ(pk_n_, 1e-10, 1e-8, eseg, pts)
+        nsegs = length(eseg)
+        val_narrow = integ(pk_n_, 1e-10, 1e-8, eseg, pts)
+        a_narrow_repeat = @allocated integ(pk_n_, 1e-10, 1e-8, eseg, pts)
+        return a_smooth, a_narrow_first, a_narrow_repeat, nsegs, val_narrow
+    end
+    _run(_integ, pk_s, pk_n)
+    return _run(_integ, pk_s, pk_n)
+end
+
 @testset "KineticForces Unit Tests" begin
 
     KF = GeneralizedPerturbedEquilibrium.KineticForces
@@ -967,5 +985,60 @@ using TOML
             end
             @test FFS.evaluate_fbar_condition(psi, kin12, equil, intr12) == maximum(conds12)
         end
+    end
+
+    @testset "_alloc_energy_segbuf smooth-to-narrow-pole zero allocation" begin
+        pk_smooth = KF.EnergyKernelParams(
+            KF.EnergyParams(1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1, "harmonic", "maxwellian", 1.0, false))
+        pk_narrow = KF.EnergyKernelParams(
+            KF.EnergyParams(1e3, 2e3, -5e4, 1e4, 2e5, 0.01, 1.0, 1, "harmonic", "maxwellian", 1.0, false))
+        a_smooth, a_narrow_first, a_narrow_repeat, nsegs, val_narrow =
+            _d3_check_energy_segbuf_alloc(pk_smooth, pk_narrow)
+        @test isfinite(val_narrow)
+        @test 16 <= nsegs <= 128
+        @test a_smooth == 0
+        @test a_narrow_first == 0
+        @test a_narrow_repeat == 0
+    end
+
+    @testset "_gk15 matches QuadGK cached rule and exact final panel sum" begin
+        p_smooth = KF.EnergyParams(1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1,
+            "harmonic", "maxwellian", 1.0, false)
+        pk = KF.EnergyKernelParams(p_smooth)
+        f = KF.ResonantIntegrandU(pk, 0, zero(ComplexF64), zero(ComplexF64),
+            zero(ComplexF64), zero(ComplexF64))
+        pts = [0.0, sqrt(KF.X_ENERGY_MAX)]
+
+        # Cached QuadGK nodes/weights must reproduce its panel count and segments bit for bit.
+        atol = 2.75912435e-9
+        segs = KF._alloc_energy_segbuf()
+        qsegs = KF._alloc_energy_segbuf()
+        I, E = KF._gk15_integrate_u(f, pts, length(pts), atol, 0.0, segs)
+        qI, qE = KF.quadgk(f, pts...; atol=atol, rtol=0.0, segbuf=qsegs)
+        @test I == qI
+        @test E == qE
+        @test length(segs) == length(qsegs)
+        @test sort(segs, by=s -> (s.a, s.b)) == sort(qsegs, by=s -> (s.a, s.b))
+
+        # Equal-error ties must follow DataStructures' Reverse heap exactly: percolate_down! picks
+        # the right child on a tie, so refinement matches QuadGK's 34 panels with no warning.
+        # The old swap-based heap picked the left child, stopped at 32 panels, and warned.
+        atol_tie = 5.3626347932218024e-17
+        segs_tie = KF._alloc_energy_segbuf()
+        qsegs_tie = KF._alloc_energy_segbuf()
+        I_tie, E_tie = KF._gk15_integrate_u(f, pts, length(pts), atol_tie, 0.0, segs_tie)
+        qI_tie, qE_tie = KF.quadgk(f, pts...; atol=atol_tie, rtol=0.0, segbuf=qsegs_tie)
+        @test I_tie == qI_tie
+        @test E_tie == qE_tie
+        @test length(segs_tie) == length(qsegs_tie) == 34
+        @test segs_tie == qsegs_tie
+        @test E_tie <= atol_tie
+
+        # The returned error is the exact sum of the final panels, not a drifted rolling estimate
+        # that could hide an unconverged result from check_inner_quadrature.
+        atol_sum = 2.759124443192e-9
+        segs_sum = KF._alloc_energy_segbuf()
+        _, E_sum = KF._gk15_integrate_u(f, pts, length(pts), atol_sum, 0.0, segs_sum)
+        @test E_sum == sum(seg.E for seg in segs_sum)
     end
 end
