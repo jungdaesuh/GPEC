@@ -1316,70 +1316,191 @@ Integrates the ballooning ODE inward from `∓theta_max` to `∓MATCHING_POINT` 
 `tol` is the relative and absolute ODE tolerance.
 """
 function integrate_ballooning_ode(ode_coefficient_spline; theta_k::Float64=0.0, tol::Float64=1e-8)
-    MINIMUM_STEP = 1e-10
     theta_max = max(ode_coefficient_spline.theta_max, 10.0 * MATCHING_POINT)
 
-    theta_start_left = -theta_max
-    theta_end_left = -MATCHING_POINT
-    theta_start_right = theta_max
-    theta_end_right = MATCHING_POINT
-
-    initial_condition_left = SVector(0.0, 1.0)
-    initial_condition_right = SVector(0.0, -1.0)
-
-    # Periodic-wrap constants plus a scratch buffer and search hint for allocation-free in-place spline evaluation.
+    # Periodic-wrap constants plus a scratch buffer and search hint for allocation-free
+    # in-place spline evaluation; both directions reuse the same two objects.
     itp = ode_coefficient_spline.itp
     theta_min = first(ode_coefficient_spline.xs)
     theta_period = last(ode_coefficient_spline.xs) - theta_min
-    ode_params = (itp=itp, coeffs=Vector{Float64}(undef, 7), theta_min=theta_min, theta_period=theta_period, hint=Ref(1))
+    coeffs = Vector{Float64}(undef, 7)
+    hint = Ref(1)
 
-    # Only the endpoint log-derivative is used, so don't store the full trajectory or build dense output.
-    problem_left = ODEProblem(
-        compute_ballooning_ode,
-        initial_condition_left,
-        (theta_start_left, theta_end_left),
-        ode_params
+    # Only the endpoint log-derivative is used, so the trajectory is never stored.
+    ok_left, y_left = _dp5_integrate_ballooning(
+        itp, theta_min, theta_period, SVector(0.0, 1.0),
+        -theta_max, -MATCHING_POINT, tol, coeffs, hint
     )
-    sol_left = solve(
-        problem_left,
-        DP5();
-        reltol=tol,
-        abstol=tol,
-        dtmin=MINIMUM_STEP,
-        adaptive=true,
-        save_everystep=false,
-        dense=false,
-        verbose=false
+    if !ok_left
+        return (value=NaN,)
+    end
+    ok_right, y_right = _dp5_integrate_ballooning(
+        itp, theta_min, theta_period, SVector(0.0, -1.0),
+        theta_max, MATCHING_POINT, tol, coeffs, hint
     )
-    if sol_left.retcode != ReturnCode.Success
+    if !ok_right
         return (value=NaN,)
     end
 
-    problem_right = ODEProblem(
-        compute_ballooning_ode,
-        initial_condition_right,
-        (theta_start_right, theta_end_right),
-        ode_params
-    )
-    sol_right = solve(
-        problem_right,
-        DP5();
-        reltol=tol,
-        abstol=tol,
-        dtmin=MINIMUM_STEP,
-        adaptive=true,
-        save_everystep=false,
-        dense=false,
-        verbose=false
-    )
-    if sol_right.retcode != ReturnCode.Success
-        return (value=NaN,)
-    end
-
-    log_deriv_left = sol_left.u[end][2] / sol_left.u[end][1]
-    log_deriv_right = sol_right.u[end][2] / sol_right.u[end][1]
+    log_deriv_left = y_left[2] / y_left[1]
+    log_deriv_right = y_right[2] / y_right[1]
 
     return (value=log_deriv_right - log_deriv_left,)
+end
+
+# ---- Self-contained Dormand-Prince 5(4) FSAL adaptive stepper --------------------
+# Same tableau as `OrdinaryDiffEq.DP5()`, but with no trajectory storage and no
+# per-step allocations. All state is local to the call; the only shared objects are
+# the caller-provided `coeffs` scratch vector and search `hint`, so the loop is safe
+# to run from `Threads.@threads`.
+
+# Out-of-place RHS `dy/dθ` of the ideal ballooning equation, mirroring
+# `compute_ballooning_ode`. Interpolation pieces are passed separately so the hot
+# stage loop never builds a parameter NamedTuple.
+@inline function _ballooning_rhs(
+    y::SVector{2,Float64},
+    itp,
+    coeffs,
+    theta_min::Float64,
+    theta_period::Float64,
+    hint::Base.RefValue{Int},
+    poloidal_angle::Float64
+)
+    theta_wrapped = mod(poloidal_angle - theta_min, theta_period) + theta_min
+    itp(coeffs, theta_wrapped; hint=hint)
+
+    periodic = coeffs[1]
+    peculiar_1st = coeffs[2]
+    peculiar_2nd = coeffs[3]
+    kappaw_periodic = coeffs[4]
+    kappaw_secular = coeffs[5]
+    jac_chiprime = coeffs[6]
+    pprime_chiprime = coeffs[7]
+
+    f = (periodic + poloidal_angle * peculiar_1st + poloidal_angle^2 * peculiar_2nd) / jac_chiprime
+    kappaw = kappaw_periodic - poloidal_angle * kappaw_secular
+    g = -2.0 * jac_chiprime * pprime_chiprime * kappaw
+
+    return SVector(y[2] / f, g * y[1])
+end
+
+"""
+    _dp5_integrate_ballooning(itp, theta_min, theta_period, y0, t_start, t_end, tol, coeffs, hint)
+
+Integrate the ballooning ODE from `t_start` to `t_end` (either direction) with a
+self-contained Dormand-Prince 5(4) FSAL adaptive stepper. Returns `(ok, y_end)`; on
+failure `ok == false` and `y_end == (NaN, NaN)`.
+"""
+function _dp5_integrate_ballooning(
+    itp,
+    theta_min::Float64,
+    theta_period::Float64,
+    y0::SVector{2,Float64},
+    t_start::Float64,
+    t_end::Float64,
+    tol::Float64,
+    coeffs,
+    hint::Base.RefValue{Int}
+)
+    dtmin = 1e-10
+    maxiters = 100_000
+
+    t_span = abs(t_end - t_start)
+    t_span == 0.0 && return (true, y0)
+    dir = t_end >= t_start ? 1.0 : -1.0
+    dtmin_eff = nextfloat(max(dtmin, eps(max(abs(t_start), abs(t_end)))))
+
+    k1 = _ballooning_rhs(y0, itp, coeffs, theta_min, theta_period, hint, t_start)
+    if !isfinite(k1[1]) || !isfinite(k1[2])
+        return (false, SVector(NaN, NaN))
+    end
+
+    # Starting step size: OrdinaryDiffEq's `ode_determine_initdt` for order 5 (component-wise sk),
+    # kept numerically identical so the adaptive step sequence matches `DP5()`.
+    sk1 = tol + abs(y0[1]) * tol
+    sk2 = tol + abs(y0[2]) * tol
+    d0 = sqrt(0.5 * ((y0[1] / sk1)^2 + (y0[2] / sk2)^2))
+    d1 = sqrt(0.5 * ((k1[1] / sk1)^2 + (k1[2] / sk2)^2))
+    h0 = (d0 < 1e-5 || d1 < 1e-5) ? 1e-6 : (d0 / d1) / 100.0
+    h0 = min(h0, t_span)
+
+    y_trial = y0 + (dir * h0) * k1
+    k_trial = _ballooning_rhs(y_trial, itp, coeffs, theta_min, theta_period, hint, t_start + dir * h0)
+    if !isfinite(k_trial[1]) || !isfinite(k_trial[2])
+        # Robustness beyond OrdinaryDiffEq: a non-finite trial stage only shrinks the start.
+        dt = dir * clamp(min(h0, 1e-4), dtmin_eff, t_span)
+    elseif k_trial == k1
+        dt = dir * max(dtmin_eff, min(100.0 * h0, t_span))
+    else
+        d2 = sqrt(0.5 * (((k_trial[1] - k1[1]) / sk1)^2 + ((k_trial[2] - k1[2]) / sk2)^2)) / h0
+        dmax = max(d1, d2)
+        h1 = dmax <= 1e-15 ? max(1e-6, h0 * 1e-3) : 10.0^(-(2.0 + log10(dmax)) / 5.0)
+        dt = dir * max(dtmin_eff, min(100.0 * h0, h1, t_span))
+    end
+
+    t = t_start
+    y = y0
+    qold = 1e-4
+    success_iter = 0
+    iters = 0
+
+    while iters < maxiters
+        iters += 1
+
+        # OrdinaryDiffEq tstop handling: land exactly on `t_end` without overshooting.
+        tstop_tol = 100.0 * eps(max(abs(t), abs(t_end)))
+        last_step = abs(dt) + tstop_tol >= abs(t_end - t)
+        h = last_step ? (t_end - t) : dt
+
+        # Dormand-Prince 1980 stages (c2..c7, a_ij); k7 is the FSAL stage.
+        k2 = _ballooning_rhs(y + h * (1 / 5 * k1), itp, coeffs, theta_min, theta_period, hint, t + 1 / 5 * h)
+        k3 = _ballooning_rhs(y + h * (3 / 40 * k1 + 9 / 40 * k2), itp, coeffs, theta_min, theta_period, hint, t + 3 / 10 * h)
+        k4 = _ballooning_rhs(
+            y + h * (44 / 45 * k1 - 56 / 15 * k2 + 32 / 9 * k3),
+            itp, coeffs, theta_min, theta_period, hint, t + 4 / 5 * h
+        )
+        k5 = _ballooning_rhs(
+            y + h * (19372 / 6561 * k1 - 25360 / 2187 * k2 + 64448 / 6561 * k3 - 212 / 729 * k4),
+            itp, coeffs, theta_min, theta_period, hint, t + 8 / 9 * h
+        )
+        k6 = _ballooning_rhs(
+            y + h * (9017 / 3168 * k1 - 355 / 33 * k2 + 46732 / 5247 * k3 + 49 / 176 * k4 - 5103 / 18656 * k5),
+            itp, coeffs, theta_min, theta_period, hint, t + h
+        )
+        y_new = y + h * (35 / 384 * k1 + 500 / 1113 * k3 + 125 / 192 * k4 - 2187 / 6784 * k5 + 11 / 84 * k6)
+        k7 = _ballooning_rhs(y_new, itp, coeffs, theta_min, theta_period, hint, t + h)
+
+        sc1 = tol + tol * max(abs(y[1]), abs(y_new[1]))
+        sc2 = tol + tol * max(abs(y[2]), abs(y_new[2]))
+        er = h * (71 / 57600 * k1 - 71 / 16695 * k3 + 71 / 1920 * k4 - 17253 / 339200 * k5 + 22 / 525 * k6 - 1 / 40 * k7)
+        err = sqrt(0.5 * ((er[1] / sc1)^2 + (er[2] / sc2)^2))
+
+        if !isfinite(err) || !isfinite(y_new[1]) || !isfinite(y_new[2])
+            dt = h * 0.25
+            abs(dt) < dtmin_eff && return (false, SVector(NaN, NaN))
+        elseif err <= 1.0
+            if last_step
+                return (true, y_new)
+            end
+            t += h
+            y = y_new
+            k1 = k7
+            # OrdinaryDiffEq PI controller: dt_new = dt / q with
+            # q = EEst^beta1 / qold^beta2, beta1 = 0.17, beta2 = 0.04, gamma = 0.9.
+            inv_qmax = success_iter == 0 ? 1e-4 : 0.1
+            q = iszero(err) ? inv_qmax : max(inv_qmax, min(5.0, (err^0.17 / qold^0.04) / 0.9))
+            qold = max(err, 1e-4)
+            success_iter += 1
+            dt = h / q
+            abs(dt) < dtmin_eff && return (false, SVector(NaN, NaN))
+        else
+            # Reject and retry with a smaller step (`step_reject_controller!`).
+            dt = h / min(5.0, err^0.17 / 0.9)
+            abs(dt) < dtmin_eff && return (false, SVector(NaN, NaN))
+        end
+    end
+
+    return (false, SVector(NaN, NaN))
 end
 
 
