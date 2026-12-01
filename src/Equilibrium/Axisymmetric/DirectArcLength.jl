@@ -21,9 +21,10 @@ Near x-points where Bp → 0, the position integration (dy[1:2]) remains well-be
 because `grad_norm` never appears in the denominator alone. dy[3:5] use abstol=1e20
 so the solver never restricts step size for them.
 """
-@with_pool pool function arclength_fieldline_der!(dy, y, params::FieldLineDerivParams, _s)
+function arclength_fieldline_der!(dy, y, params::FieldLineDerivParams, _s)
     R, Z = y[1], y[2]
-    direct_get_bfield!(params.bfield, R, Z, params.psi_in, params.sq_in, params.sq_in_deriv, params.psio; derivs=1)
+    direct_get_bfield!(params.bfield, R, Z, params.psi_in, params.sq_in, params.sq_in_deriv, params.psio;
+        derivs=1, hint=params.psi_hint, sq_hint=params.sq_hint, need_profile_derivs=false)
 
     psir = params.bfield.psir  # ∂ψ/∂R
     psiz = params.bfield.psiz  # ∂ψ/∂Z
@@ -70,7 +71,7 @@ Arc-length-parameterized flux surface integration. Drop-in replacement for
 The ODE is terminated by a `ContinuousCallback` that detects the return to the
 outboard midplane (Z = zo, R > ro) after a minimum arc-length guard.
 """
-@with_pool pool function arclength_fieldline_int(
+function arclength_fieldline_int(
     psifac::Float64, raw_profile::DirectRunInput, ro::Float64, zo::Float64, rs2::Float64, theta_nodes
 )::Tuple{Matrix{Float64},DirectBField}
 
@@ -82,7 +83,7 @@ outboard midplane (Z = zo, R > ro) after a minimum arc-length guard.
 
     # Refine starting point — same Newton solve as direct_fieldline_int
     r = find_zero(
-        (r_in -> (direct_get_bfield!(bfield, r_in, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=1); bfield.psi - psi0_guess),
+        (r_in -> (direct_get_bfield!(bfield, r_in, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=1, need_profiles=false); bfield.psi - psi0_guess),
             _ -> bfield.psir),
         r, Roots.Newton()
     )
@@ -95,7 +96,8 @@ outboard midplane (Z = zo, R > ro) after a minimum arc-length guard.
     equil_config = raw_profile.config
     bfield_ode = DirectBField()
     params = FieldLineDerivParams(ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio,
-        equil_config.power_bp, equil_config.power_b, equil_config.power_r, equil_config.power_rc, bfield_ode)
+        equil_config.power_bp, equil_config.power_b, equil_config.power_r, equil_config.power_rc, bfield_ode,
+        (Ref(1), Ref(1)), Ref(1))
 
     t_min = π * (r - ro)  # minimum arc before termination (half-circumference lower bound)
     condition(u, _t, integrator) = u[2] - zo
@@ -125,13 +127,15 @@ outboard midplane (Z = zo, R > ro) after a minimum arc-length guard.
     # Compute geometric angles and unwrap to monotone [0, 2π]
     η_atan = [atan(sol.u[i][2] - zo, sol.u[i][1] - ro) for i in 1:n]
     η_raw = copy(η_atan)
+    offset = 0.0
     for i in 2:n
-        Δ = η_raw[i] - η_raw[i-1]
+        Δ = η_raw[i] + offset - η_raw[i-1]
         if Δ > π
-            η_raw[i:end] .-= 2π
+            offset -= 2π
         elseif Δ < -π
-            η_raw[i:end] .+= 2π
+            offset += 2π
         end
+        η_raw[i] += offset
     end
     η_unwrapped = η_raw .- η_raw[1]  # shift so first point is 0
     η_unwrapped[end] = 2π            # enforce exact 2π at the closed endpoint

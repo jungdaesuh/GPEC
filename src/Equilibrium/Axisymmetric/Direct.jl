@@ -21,6 +21,8 @@ It is used as a temporary workspace to avoid allocations in tight loops.
     brz::Float64 = 0.0    # d(Br)/dz
     bzr::Float64 = 0.0    # d(Bz)/dr
     bzz::Float64 = 0.0    # d(Bz)/dz
+    f_sq::Vector{Float64} = Float64[]   # reusable scratch for sq_in values
+    f1_sq::Vector{Float64} = Float64[]  # reusable scratch for sq_in derivative values
 end
 
 """
@@ -40,6 +42,8 @@ struct FieldLineDerivParams{I2D<:FastInterpolations.CubicInterpolantND,S<:FastIn
     power_r::Int
     power_rc::Int  # minor radius rfac = √((R-R₀)²+(Z-Z₀)²) power exponent
     bfield::DirectBField
+    psi_hint::Tuple{Base.RefValue{Int},Base.RefValue{Int}}  # reusable 2D interpolation hint
+    sq_hint::Base.RefValue{Int}                             # reusable profile interpolation hint
 end
 
 """
@@ -55,7 +59,7 @@ Port of Fortran `direct_get_bfield`.
   - `psio`: ψ at the magnetic axis; ψ_norm = 1 - ψ/psio
   - `derivs`: number of ψ derivatives to evaluate (0, 1, or 2)
 """
-@with_pool pool function direct_get_bfield!(
+function direct_get_bfield!(
     bf_out::DirectBField,
     r::Float64,
     z::Float64,
@@ -63,36 +67,49 @@ Port of Fortran `direct_get_bfield`.
     sq_in::FastInterpolations.CubicSeriesInterpolant,
     sq_in_deriv,
     psio::Float64;
-    derivs::Int=0
+    derivs::Int=0,
+    hint::Union{Nothing,Tuple{Base.RefValue{Int},Base.RefValue{Int}}}=nothing,
+    sq_hint::Union{Nothing,Base.RefValue{Int}}=nothing,
+    need_profiles::Bool=true,
+    need_profile_derivs::Bool=need_profiles
 )
     # Evaluate 2D interpolant for psi(r,z) and its derivatives
     if derivs == 0
-        bf_out.psi = psi_in((r, z))
+        bf_out.psi = psi_in((r, z); hint=hint)
     elseif derivs == 1
-        bf_out.psi = psi_in((r, z))
-        bf_out.psir = psi_in((r, z); deriv=DerivOp(1, 0))
-        bf_out.psiz = psi_in((r, z); deriv=DerivOp(0, 1))
+        bf_out.psi = psi_in((r, z); hint=hint)
+        bf_out.psir = psi_in((r, z); deriv=DerivOp(1, 0), hint=hint)
+        bf_out.psiz = psi_in((r, z); deriv=DerivOp(0, 1), hint=hint)
     else # derivs >= 2
-        bf_out.psi = psi_in((r, z))
-        bf_out.psir = psi_in((r, z); deriv=DerivOp(1, 0))
-        bf_out.psiz = psi_in((r, z); deriv=DerivOp(0, 1))
-        bf_out.psirr = psi_in((r, z); deriv=DerivOp(2, 0))
-        bf_out.psirz = psi_in((r, z); deriv=DerivOp(1, 1))
-        bf_out.psizz = psi_in((r, z); deriv=DerivOp(0, 2))
+        bf_out.psi = psi_in((r, z); hint=hint)
+        bf_out.psir = psi_in((r, z); deriv=DerivOp(1, 0), hint=hint)
+        bf_out.psiz = psi_in((r, z); deriv=DerivOp(0, 1), hint=hint)
+        bf_out.psirr = psi_in((r, z); deriv=DerivOp(2, 0), hint=hint)
+        bf_out.psirz = psi_in((r, z); deriv=DerivOp(1, 1), hint=hint)
+        bf_out.psizz = psi_in((r, z); deriv=DerivOp(0, 2), hint=hint)
     end
 
     # Evaluate magnetic fields from equilibrium profiles
-    psi_norm = (psio > 1e-12) ? (1.0 - bf_out.psi / psio) : 0.0
-    psi_norm = clamp(psi_norm, 0.0, 1.0)
+    if need_profiles
+        psi_norm = (psio > 1e-12) ? (1.0 - bf_out.psi / psio) : 0.0
+        psi_norm = clamp(psi_norm, 0.0, 1.0)
 
-    f_sq = acquire!(pool, eltype(sq_in.y), n_series(sq_in))
-    f1_sq = acquire!(pool, eltype(sq_in_deriv.parent.y), n_series(sq_in_deriv.parent))
-    sq_in(f_sq, psi_norm)
-    sq_in_deriv(f1_sq, psi_norm)
-    bf_out.f = f_sq[1]  # F = R*Bt
-    bf_out.f1 = f1_sq[1] # dF/dψ
-    bf_out.p = f_sq[2]  # μ0*Pressure
-    bf_out.p1 = f1_sq[2] # dP/dψ
+        nser = n_series(sq_in)
+        f_sq = bf_out.f_sq
+        length(f_sq) == nser || (bf_out.f_sq = f_sq = Vector{Float64}(undef, nser))
+        sq_in(f_sq, psi_norm; hint=sq_hint)
+        bf_out.f = f_sq[1]  # F = R*Bt
+        bf_out.p = f_sq[2]  # μ0*Pressure
+
+        if need_profile_derivs
+            nser_deriv = n_series(sq_in_deriv.parent)
+            f1_sq = bf_out.f1_sq
+            length(f1_sq) == nser_deriv || (bf_out.f1_sq = f1_sq = Vector{Float64}(undef, nser_deriv))
+            sq_in_deriv(f1_sq, psi_norm; hint=sq_hint)
+            bf_out.f1 = f1_sq[1] # dF/dψ
+            bf_out.p1 = f1_sq[2] # dP/dψ
+        end
+    end
 
     (derivs == 0) && return
 
@@ -136,7 +153,7 @@ function _midplane_axis_guess(rp::DirectRunInput, bfield::DirectBField, sq_in_de
     z = (rp.zmax + rp.zmin) / 2.0
     step = (rp.rmax - rp.rmin) / 20.0
     for _ in 1:AXIS_MARCH_STEPS
-        direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1)
+        direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1, need_profiles=false)
         bfield.bz >= 0.0 && return r, z, step
         r += step
     end
@@ -152,7 +169,7 @@ by the determinant unguarded.
 """
 function _axis_newton(rp::DirectRunInput, bfield::DirectBField, sq_in_deriv, r::Float64, z::Float64, cap::Float64)
     for _ in 1:AXIS_NEWTON_ITERATIONS
-        direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=2)
+        direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=2, need_profiles=false)
         det = _axis_jacobian_det(bfield)
         abs(det) < AXIS_SINGULAR_DET && return r, z, "stopped on a singular Jacobian, |det ∂(B_R,B_Z)/∂(R,Z)| < $AXIS_SINGULAR_DET"
         # Δx = -J⁻¹ F
@@ -177,8 +194,8 @@ axis for contractions up to 0.9. `failure` names a missing sign change or a swee
 """
 function _axis_bisection_seed(rp::DirectRunInput, bfield::DirectBField, sq_in_deriv, r::Float64, z::Float64, halfwidth::Float64;
     passes::Int=AXIS_SEED_PASSES)
-    _bz(rr, zz) = (direct_get_bfield!(bfield, rr, zz, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1); bfield.bz)
-    _br(rr, zz) = (direct_get_bfield!(bfield, rr, zz, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1); bfield.br)
+    _bz(rr, zz) = (direct_get_bfield!(bfield, rr, zz, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1, need_profiles=false); bfield.bz)
+    _br(rr, zz) = (direct_get_bfield!(bfield, rr, zz, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1, need_profiles=false); bfield.br)
     hr = (rp.rmax - rp.rmin) / (length(rp.psi_in_xs) - 1)
     hz = (rp.zmax - rp.zmin) / (length(rp.psi_in_ys) - 1)
     # Nearest sign change of f around x, bisected to a hundredth of a cell h; `nothing` if the whole grid line has none.
@@ -214,7 +231,7 @@ elsewhere in the grid. With `bound_residual`, `|B_p| ≤ AXIS_RESIDUAL_RTOL × B
 function _axis_failure(rp::DirectRunInput, bfield::DirectBField, sq_in_deriv, r::Float64, z::Float64; bound_residual::Bool)
     (rp.rmin <= r <= rp.rmax && rp.zmin <= z <= rp.zmax) ||
         return "converged at (R, Z) = ($r, $z), outside the ψ grid R ∈ [$(rp.rmin), $(rp.rmax)], Z ∈ [$(rp.zmin), $(rp.zmax)]"
-    direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=2)
+    direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=2, need_profiles=false)
     det = _axis_jacobian_det(bfield)
     residual = hypot(bfield.br, bfield.bz)
     det > 0 || return "converged at (R, Z) = ($r, $z), which is not an O-point (det ∂(B_R,B_Z)/∂(R,Z) = $det ≤ 0, |B_p| = $residual T)"
@@ -232,7 +249,7 @@ end
 
 # Field diagnostics at an accepted axis, for the restart warning.
 function _axis_diagnostics(rp::DirectRunInput, bfield::DirectBField, sq_in_deriv, r::Float64, z::Float64)
-    direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=2)
+    direct_get_bfield!(bfield, r, z, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=2, need_profiles=false)
     residual = hypot(bfield.br, bfield.bz)
     return "at (R, Z) = ($r, $z) with |B_p| = $residual T ($(residual / _axis_field_scale(rp, r)) × B_scale) and " *
            "det ∂(B_R,B_Z)/∂(R,Z) = $(_axis_jacobian_det(bfield)) T²/m²"
@@ -284,7 +301,7 @@ function _separatrix_crossing(rp::DirectRunInput, bfield::DirectBField, sq_in_de
     for restart in 0:5
         r = ((3 - 0.5 * restart) * r_edge + ro) / (4 - 0.5 * restart)
         for _ in 1:SEPARATRIX_STEPS
-            direct_get_bfield!(bfield, r, zo, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1)
+            direct_get_bfield!(bfield, r, zo, rp.psi_in, rp.sq_in, sq_in_deriv, rp.psio; derivs=1, need_profiles=false)
             dr = -bfield.psi / bfield.psir
             r += dr
             if abs(dr) <= AXIS_STEP_RTOL * abs(r)
@@ -317,7 +334,7 @@ function direct_position!(raw_profile::DirectRunInput)
     @info "Magnetic axis found at R = $(@sprintf("%.3f", ro)), Z = $(@sprintf("%.3f", zo))"
 
     # Renormalize psi based on the value at the magnetic axis
-    direct_get_bfield!(bfield, ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=0)
+    direct_get_bfield!(bfield, ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=0, need_profiles=false)
     x_coords = raw_profile.psi_in_xs
     y_coords = raw_profile.psi_in_ys
     # partials[1, :, :] holds the nodal ψ values
@@ -338,7 +355,8 @@ Solver time `t` at which the normalised straight-fieldline angle reaches `x` ∈
 times `ts`; it is monotone, so it brackets the root to one step, and Brent finishes on component
 `sfl_index` of the dense solution.
 """
-function sfl_sample_time(sol, ts::Vector{Float64}, sfl::AbstractVector{Float64}, sfl_index::Int, x::Float64)
+function sfl_sample_time(sol, ts::Vector{Float64}, sfl::AbstractVector{Float64}, sfl_index::Int, x::Float64,
+    u_tmp::Union{Nothing,Vector{Float64}}=nothing)
     n = length(ts)
     x <= 0 && return ts[1], 1
     x >= 1 && return ts[n], n - 1
@@ -349,7 +367,11 @@ function sfl_sample_time(sol, ts::Vector{Float64}, sfl::AbstractVector{Float64},
     flo == 0 && return ts[lo], lo
     fhi == 0 && return ts[hi], lo
     flo < 0 < fhi || error("sfl_sample_time: SFL integral is not monotone across a solver step (x = $x)")
-    return find_zero(t -> sol(t)[sfl_index] - target, (ts[lo], ts[hi]), Roots.Brent()), lo
+    if u_tmp === nothing
+        return find_zero(t -> sol(t)[sfl_index] - target, (ts[lo], ts[hi]), Roots.Brent()), lo
+    else
+        return find_zero(t -> (sol(u_tmp, t); u_tmp[sfl_index] - target), (ts[lo], ts[hi]), Roots.Brent()), lo
+    end
 end
 
 """
@@ -366,9 +388,12 @@ function sample_trace_at_sfl_angles(sol, y_out::Matrix{Float64}, sfl_index::Int,
     ts = sol.t::Vector{Float64}
     sfl = view(y_out, :, 5)
     samples = Matrix{Float64}(undef, length(theta_nodes), 5)
+    u_tmp = Vector{Float64}(undef, length(sol.u[1]))
     for i in 1:(length(theta_nodes)-1)
-        t, lo = sfl_sample_time(sol, ts, sfl, sfl_index, Float64(theta_nodes[i]))
-        samples[i, :] .= state_row(sol(t), t, lo)
+        t, lo = sfl_sample_time(sol, ts, sfl, sfl_index, Float64(theta_nodes[i]), u_tmp)
+        sol(u_tmp, t)
+        samples[i, 1], samples[i, 2], samples[i, 3], samples[i, 4], samples[i, 5] =
+            state_row(u_tmp, t, lo)
     end
     samples[end, :] .= @view y_out[end, :]
     return samples
@@ -405,7 +430,7 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
     # Refine starting R: find r where ψ(r, zo) = ψ₀. The df closure reads bfield.psir
     # which is populated by the preceding f call — Newton guarantees f is evaluated first.
     r = find_zero(
-        (r -> (direct_get_bfield!(bfield, r, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=1); bfield.psi - psi0_guess),
+        (r -> (direct_get_bfield!(bfield, r, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=1, need_profiles=false); bfield.psi - psi0_guess),
             _ -> bfield.psir),
         r, Roots.Newton()
     )
@@ -421,7 +446,8 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
     bfield_ode = DirectBField()
     equil_config = raw_profile.config
     params = FieldLineDerivParams(ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio,
-        equil_config.power_bp, equil_config.power_b, equil_config.power_r, equil_config.power_rc, bfield_ode)
+        equil_config.power_bp, equil_config.power_b, equil_config.power_r, equil_config.power_rc, bfield_ode,
+        (Ref(1), Ref(1)), Ref(1))
 
     # Use a callback to refine the solution at each step to stay on the flux surface
     function refine_affect!(integrator)
@@ -454,8 +480,16 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
         )
     end
 
-    sol_matrix = reduce(hcat, sol.u::Vector{Vector{Float64}})'
-    y_out = hcat(sol.t::Vector{Float64}, sol_matrix)
+    n = length(sol.t)
+    y_out = Matrix{Float64}(undef, n, 5)
+    @inbounds for k in 1:n
+        y_out[k, 1] = sol.t[k]
+        u = sol.u[k]
+        y_out[k, 2] = u[1]
+        y_out[k, 3] = u[2]
+        y_out[k, 4] = u[3]
+        y_out[k, 5] = u[4]
+    end
     # State is [∫dl/Bp, rfac, ∫dl/(R²Bp), ∫jac·dl/Bp] and the integration variable is η itself.
     return sample_trace_at_sfl_angles(sol, y_out, 4, theta_nodes, (u, eta, _) -> (eta, u[1], u[2], u[3], u[4])), bfield
 end
@@ -468,10 +502,11 @@ independent variable the geometric angle `eta`. Port of Fortran `direct_fl_der`,
 """
 function direct_fieldline_der!(dy, y, params::FieldLineDerivParams, eta)
 
-    cos_eta, sin_eta = cos(eta), sin(eta)
+    sin_eta, cos_eta = sincos(eta)
     r = params.ro + y[2] * cos_eta
     z = params.zo + y[2] * sin_eta
-    direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in, params.sq_in_deriv, params.psio; derivs=1)
+    direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in, params.sq_in_deriv, params.psio;
+        derivs=1, hint=params.psi_hint, sq_hint=params.sq_hint, need_profile_derivs=false)
 
     bp = sqrt(params.bfield.br^2 + params.bfield.bz^2)
     bt = params.bfield.f / r
@@ -503,13 +538,14 @@ end
 Newton-refines the distance `rfac` from the axis at geometric angle `eta` so the point lies on the surface ψ = `psi0`.
 """
 function direct_refine(rfac::Float64, eta::Float64, psi0::Float64, params::FieldLineDerivParams)::Float64
-    cos_eta, sin_eta = cos(eta), sin(eta)
+    sin_eta, cos_eta = sincos(eta)
 
     function f(rfac_inner)
         r = params.ro + rfac_inner * cos_eta
         z = params.zo + rfac_inner * sin_eta
         direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in,
-            params.sq_in_deriv, params.psio; derivs=0)
+            params.sq_in_deriv, params.psio; derivs=0, hint=params.psi_hint,
+            sq_hint=params.sq_hint, need_profiles=false)
         return params.bfield.psi - psi0
     end
 
@@ -517,7 +553,8 @@ function direct_refine(rfac::Float64, eta::Float64, psi0::Float64, params::Field
         r = params.ro + rfac_inner * cos_eta
         z = params.zo + rfac_inner * sin_eta
         direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in,
-            params.sq_in_deriv, params.psio; derivs=1)
+            params.sq_in_deriv, params.psio; derivs=1, hint=params.psi_hint,
+            sq_hint=params.sq_hint, need_profiles=false)
         return params.bfield.psir * cos_eta + params.bfield.psiz * sin_eta
     end
 
@@ -537,7 +574,7 @@ Direct equilibrium driver: locates the axis, traces each flux surface with `fiel
     with `y_out` sampled at `theta_nodes` through `sample_trace_at_sfl_angles`
   - `override_psi_nodes`: explicit ψ grid used instead of the configured one
 """
-@with_pool pool function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fieldline_int;
+function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fieldline_int;
     override_psi_nodes::Union{Nothing,Vector{Float64}}=nothing)
 
     equil_params = raw_profile.config
@@ -556,17 +593,14 @@ Direct equilibrium driver: locates the axis, traces each flux surface with `fiel
     theta_nodes = range(0.0, 1.0; length=mtheta + 1)
 
     ff_x_nodes = collect(theta_nodes)
-    sq_nodes = zeros!(pool, Float64, mpsi + 1, 4)
-    rzphi_nodes = zeros!(pool, Float64, mpsi + 1, mtheta + 1, 4)
-    ff_val = zeros!(pool, Float64, 4)
-    ff_deriv_val = zeros!(pool, Float64, 4)
+    sq_nodes = zeros(Float64, mpsi + 1, 4)
+    rzphi_nodes = zeros(Float64, mpsi + 1, mtheta + 1, 4)
 
-    for ipsi in (mpsi+1):-1:1  # outermost to innermost
+    function _trace_surface!(ipsi::Int)
         # Every tracer returns the surface sampled at theta_nodes, so all surfaces share SFL abscissae.
         y_out, bfield = fieldline_int(psi_nodes[ipsi], raw_profile, ro, zo, rs2, theta_nodes)
-        checkpoint!(pool, Float64)
 
-        ff_fs_nodes = acquire!(pool, Float64, mtheta + 1, 4)
+        ff_fs_nodes = Matrix{Float64}(undef, mtheta + 1, 4)
         @. ff_fs_nodes[:, 1] = @view(y_out[:, 3])^2
         @. ff_fs_nodes[:, 2] = @view(y_out[:, 1]) / (2π) - ff_x_nodes
         @. ff_fs_nodes[:, 3] = bfield.f * (@view(y_out[:, 4]) - ff_x_nodes * y_out[end, 4])
@@ -576,12 +610,15 @@ Direct equilibrium driver: locates the axis, traces each flux surface with `fiel
 
         ff_interp = cubic_interp(ff_x_nodes, Series(ff_fs_nodes); bc=PeriodicBC())
         ff_deriv = deriv1(ff_interp)
+        ff_val = Vector{Float64}(undef, 4)
+        ff_deriv_val = Vector{Float64}(undef, 4)
+        theta_hint = Ref(1)
 
         # Evaluate the θ-fit and its derivative at the nodes (the Jacobian needs the derivative)
         for itheta in 1:(mtheta+1)
             theta = theta_nodes[itheta]
-            ff_interp(ff_val, theta)
-            ff_deriv(ff_deriv_val, theta)
+            ff_interp(ff_val, theta; hint=theta_hint)
+            ff_deriv(ff_deriv_val, theta; hint=theta_hint)
 
             rzphi_nodes[ipsi, itheta, 1] = ff_val[1]
             rzphi_nodes[ipsi, itheta, 2] = ff_val[2]
@@ -593,7 +630,20 @@ Direct equilibrium driver: locates the axis, traces each flux surface with `fiel
         sq_nodes[ipsi, 2] = bfield.p
         sq_nodes[ipsi, 3] = y_out[end, 2] * 2π * psio
         sq_nodes[ipsi, 4] = y_out[end, 4] * bfield.f / (2π)
-        rewind!(pool, Float64)
+        return nothing
+    end
+
+    # Built-in tracers own all per-surface state (DirectBField, hint refs, buffers) and are
+    # thread-safe; custom caller-supplied tracers run serially in original order so stateful
+    # buffers cannot race.
+    if (fieldline_int === direct_fieldline_int || fieldline_int === arclength_fieldline_int) && Threads.nthreads() > 1
+        Threads.@threads :greedy for ipsi in 1:(mpsi+1)
+            _trace_surface!(ipsi)
+        end
+    else
+        for ipsi in (mpsi+1):-1:1
+            _trace_surface!(ipsi)
+        end
     end
 
     # Temporary splines for q0 extrapolation and optional newq0 revision

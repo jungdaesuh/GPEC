@@ -488,14 +488,11 @@ function equilibrium_solver_by_inversion(
 
     @info "efit_by_inversion: a_low=$(@sprintf("%.1f", a_low*1000)) mm; grid=$(nr_fine)×$(nz_fine) β_r=$(@sprintf("%.2f", β_r)) β_z=$(@sprintf("%.2f", β_z)) (dR=$(@sprintf("%.2f", dR_axis*1000)) mm dZ=$(@sprintf("%.2f", dZ_axis*1000)) mm); zoom threshold ψ<$(@sprintf("%.4f", near_axis_threshold))"
 
-    # Evaluate ψ on the fine grid column by column in parallel; one hint pair per thread, reset at each column.
+    # Evaluate ψ on the fine grid column by column in parallel; each column owns its hint pair.
     ψ_fine = Matrix{Float64}(undef, nr_fine, nz_fine)
-    thread_hints = [(Ref(1), Ref(1)) for _ in 1:Threads.maxthreadid()]
-    Threads.@threads for j in 1:nz_fine
+    Threads.@threads :greedy for j in 1:nz_fine
         z = z_grid[j]
-        h = thread_hints[Threads.threadid()]
-        h[1][] = 1
-        h[2][] = 1
+        h = (Ref(1), Ref(1))
         @inbounds for i in 1:nr_fine
             ψ_fine[i, j] = raw_profile.psi_in((r_fine[i], z); hint=h)
         end
@@ -567,12 +564,12 @@ function equilibrium_solver_by_inversion(
 
         # Grid sizing: n_min_cells at (ro, zo) required for the SMALLEST surface (psilow).
         # sinh-center cell ≈ (4β/sinh(β)) · a_zoom / (n/2) → n ≥ 8β·a_zoom·n_min / (sinh(β)·a_low)
-        sinh_β_r = β_r_use > 1e-6 ? sinh(β_r_use) : 1.0
-        sinh_β_z = β_z_use > 1e-6 ? sinh(β_z_use) : 1.0
-        nr_zoom = max(200, ceil(Int, 8 * β_r_use * a_zoom_r * n_min_cells / (sinh_β_r * a_low)))
-        nz_zoom = max(200, ceil(Int, 8 * β_z_use * a_zoom_z * n_min_cells / (sinh_β_z * a_low)))
-        r_zoom_grid = make_stretched_r_grid(r_zoom_lo, r_zoom_hi, ro, nr_zoom, β_r_use)
-        z_zoom_grid = make_stretched_r_grid(z_zoom_lo, z_zoom_hi, zo, nz_zoom, β_z_use)
+        sinh_β_r = β_r > 1e-6 ? sinh(β_r) : 1.0
+        sinh_β_z = β_z > 1e-6 ? sinh(β_z) : 1.0
+        nr_zoom = max(200, ceil(Int, 8 * β_r * a_zoom_r * n_min_cells / (sinh_β_r * a_low)))
+        nz_zoom = max(200, ceil(Int, 8 * β_z * a_zoom_z * n_min_cells / (sinh_β_z * a_low)))
+        r_zoom_grid = make_stretched_r_grid(r_zoom_lo, r_zoom_hi, ro, nr_zoom, β_r)
+        z_zoom_grid = make_stretched_r_grid(z_zoom_lo, z_zoom_hi, zo, nz_zoom, β_z)
 
         iro_z = clamp(searchsortedfirst(r_zoom_grid, ro), 2, length(r_zoom_grid))
         izo_z = clamp(searchsortedfirst(z_zoom_grid, zo), 2, length(z_zoom_grid))
@@ -581,11 +578,9 @@ function equilibrium_solver_by_inversion(
         @info "efit_by_inversion: zoomed core grid $(nr_zoom)×$(nz_zoom) covering [ro±$(@sprintf("%.0f", a_zoom_r*1000)) mm, zo±$(@sprintf("%.0f", a_zoom_z*1000)) mm]; dR=$(@sprintf("%.2f", dR_zoom*1000)) mm, dZ=$(@sprintf("%.2f", dZ_zoom*1000)) mm (target ≤ $(@sprintf("%.2f", a_low/n_min_cells*1000)) mm); tracing $n_zoom_surfaces surfaces (threshold=$n_near_axis_fill + $zoom_extend_factor× overlap)"
 
         ψ_zoom = Matrix{Float64}(undef, nr_zoom, nz_zoom)
-        Threads.@threads for j in 1:nz_zoom
+        Threads.@threads :greedy for j in 1:nz_zoom
             z = z_zoom_grid[j]
-            h = thread_hints[Threads.threadid()]
-            h[1][] = 1
-            h[2][] = 1
+            h = (Ref(1), Ref(1))
             @inbounds for i in 1:nr_zoom
                 ψ_zoom[i, j] = raw_profile.psi_in((r_zoom_grid[i], z); hint=h)
             end

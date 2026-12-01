@@ -82,6 +82,42 @@ using TOML
         @test all(>(0), B_nodes)
     end
 
+    @testset "DirectByInversion near-axis zoom" begin
+        # psilow below the zoom threshold exercises the dedicated axis-centered zoom grid
+        # (n_near_axis_fill > 0), including the β_r/β_z grid-sizing branch. A coarser global
+        # grid than the default resolution_factor=4 keeps psilow inside that threshold.
+        zoom_config = GeneralizedPerturbedEquilibrium.Equilibrium.EquilibriumConfig(;
+            eq_filename=joinpath(data_dir, "EQDSK_COCOS_02"),
+            eq_type="efit_by_inversion",
+            jac_type="boozer",
+            grid_type="core_edge_packed",
+            mpsi=32,
+            mtheta=64,
+            psilow=1e-4,
+            psihigh=0.99
+        )
+        zoom_input = GeneralizedPerturbedEquilibrium.Equilibrium.run_input(zoom_config, nothing)
+        logger = Test.TestLogger(; min_level=Base.CoreLogging.Info)
+        eq_zoom = Base.CoreLogging.with_logger(logger) do
+            GeneralizedPerturbedEquilibrium.Equilibrium.equilibrium_solver_by_inversion(
+                zoom_input; resolution_factor=0.5)
+        end
+        @test any(log -> log.message isa AbstractString && occursin("zoomed core grid", log.message), logger.logs)
+        @test any(log -> log.message isa AbstractString && occursin("by zoomed core grid", log.message), logger.logs)
+        @test eq_zoom isa GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium
+        @test isapprox(eq_zoom.ro, plasma_eq_efit.ro, atol=1e-3)
+        @test isapprox(eq_zoom.zo, plasma_eq_efit.zo, atol=1e-3)
+        @test all(isfinite, eq_zoom.profiles.q_spline.y)
+        @test all(isfinite, eq_zoom.profiles.F_spline.y)
+        @test all(isfinite, eq_zoom.profiles.P_spline.y)
+        @test all(isfinite, eq_zoom.rzphi_rsquared.nodal_derivs.partials)
+        @test all(isfinite, eq_zoom.rzphi_offset.nodal_derivs.partials)
+        @test all(isfinite, eq_zoom.rzphi_jac.nodal_derivs.partials)
+        B_nodes_zoom = eq_zoom.eqfun_B.nodal_derivs.partials[1, :, :]
+        @test all(isfinite, B_nodes_zoom)
+        @test all(>(0), B_nodes_zoom)
+    end
+
     @testset "Round-trip check sees inter-knot ringing" begin
         flagged(k, m) = GeneralizedPerturbedEquilibrium.Equilibrium._roundtrip_verdict(k, m) !== :ok
         @test !flagged(4.10e-6, 5.02e-6) && !flagged(3.57e-6, 4.19e-6)  # clean psihigh 0.995, 0.999
@@ -309,8 +345,10 @@ using TOML
         fresh = Eq.PlasmaEquilibrium(cfg("ifile", "i33x65.ifile"); override_psi_nodes=nodes)
         @test reformed.rzphi_xs == fresh.rzphi_xs == nodes
         @test map(reformed.profiles.q_spline, nodes) == map(fresh.profiles.q_spline, nodes)
-        @test all(reformed.rzphi_rsquared(pt) == fresh.rzphi_rsquared(pt) && reformed.rzphi_jac(pt) == fresh.rzphi_jac(pt)
-                  for pt in ((0.1, 0.0), (0.5, 0.3), (0.9, 0.7)))
+        for pt in ((0.1, 0.0), (0.5, 0.3), (0.9, 0.7))
+            @test reformed.rzphi_rsquared(pt) == fresh.rzphi_rsquared(pt)
+            @test reformed.rzphi_jac(pt) == fresh.rzphi_jac(pt)
+        end
 
         # The trailing FF′ and p′ records are ignored: a file without them reads the same
         table(file) = Eq.read_ifile(cfg("ifile", file)).ingest.sq_fs

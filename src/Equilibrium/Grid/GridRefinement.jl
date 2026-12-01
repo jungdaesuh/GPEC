@@ -160,22 +160,32 @@ Estimate |f''''| at each node of a (possibly nonuniform) grid by 5-point Newton 
 differences: f'''' ≈ 4!·f[x_{i-2},…,x_{i+2}]. The two nodes at each boundary reuse the
 nearest interior stencil. Returns zeros when fewer than 5 nodes are available.
 """
-function _fourth_derivative_nodes(xs::AbstractVector{<:Real}, ys::AbstractVector{<:Real})
+function _fourth_derivative_nodes!(d4::AbstractVector{Float64}, xs::AbstractVector{<:Real}, ys::AbstractVector{<:Real})
     n = length(xs)
-    d4 = zeros(Float64, n)
+    fill!(d4, 0.0)
     n < 5 && return d4
     @inbounds for i in 1:n
         j = clamp(i - 2, 1, n - 4)  # stencil start: centered where possible, one-sided at ends
-        # Newton divided-difference table over xs[j:j+4]
-        c = Float64[ys[j+k] for k in 0:4]
-        for order in 1:4
-            for k in 4:-1:order
-                c[k+1] = (c[k+1] - c[k]) / (xs[j+k] - xs[j+k-order])
-            end
-        end
-        d4[i] = abs(24.0 * c[5])
+        # Newton divided differences over xs[j:j+4], kept in scalar locals to avoid any allocation.
+        x0, x1, x2, x3, x4 = xs[j], xs[j+1], xs[j+2], xs[j+3], xs[j+4]
+        c0, c1, c2, c3, c4 = ys[j], ys[j+1], ys[j+2], ys[j+3], ys[j+4]
+        c4 = (c4 - c3) / (x4 - x3)
+        c3 = (c3 - c2) / (x3 - x2)
+        c2 = (c2 - c1) / (x2 - x1)
+        c1 = (c1 - c0) / (x1 - x0)
+        c4 = (c4 - c3) / (x4 - x2)
+        c3 = (c3 - c2) / (x3 - x1)
+        c2 = (c2 - c1) / (x2 - x0)
+        c4 = (c4 - c3) / (x4 - x1)
+        c3 = (c3 - c2) / (x3 - x0)
+        c4 = (c4 - c3) / (x4 - x0)
+        d4[i] = abs(24.0 * c4)
     end
     return d4
+end
+
+function _fourth_derivative_nodes(xs::AbstractVector{<:Real}, ys::AbstractVector{<:Real})
+    return _fourth_derivative_nodes!(zeros(Float64, length(xs)), xs, ys)
 end
 
 """
@@ -218,12 +228,13 @@ function _knot_density(equil::PlasmaEquilibrium; tau::Float64, kin::Union{Nothin
     # Curvature is measured against ρ = √ψ (regular at the axis) and converted to a ψ density at the end.
     rs = sqrt.(xs)
     rho_r = zeros(Float64, n)
+    d4 = Vector{Float64}(undef, n)
 
     # 1D profiles
     for spl in (equil.profiles.F_spline, equil.profiles.P_spline, equil.profiles.dVdpsi_spline, equil.profiles.q_spline)
         vals = spl.y
         f_scale = max(maximum(abs, vals), F_SCALE_FLOOR)
-        _density_from_curvature!(rho_r, _fourth_derivative_nodes(rs, vals), f_scale, tau; xs=rs)
+        _density_from_curvature!(rho_r, _fourth_derivative_nodes!(d4, rs, vals), f_scale, tau; xs=rs)
     end
 
     # 2D geometry channels: per-θ-line curvature along ρ, max over θ, plane-wide scale
@@ -231,7 +242,7 @@ function _knot_density(equil::PlasmaEquilibrium; tau::Float64, kin::Union{Nothin
         vals2d = @view interp.nodal_derivs.partials[1, :, :]
         f_scale = max(maximum(abs, vals2d), F_SCALE_FLOOR)
         for itheta in 1:THETA_STRIDE:size(vals2d, 2)
-            _density_from_curvature!(rho_r, _fourth_derivative_nodes(rs, @view(vals2d[:, itheta])), f_scale, tau; xs=rs)
+            _density_from_curvature!(rho_r, _fourth_derivative_nodes!(d4, rs, @view(vals2d[:, itheta])), f_scale, tau; xs=rs)
         end
     end
 
@@ -239,10 +250,11 @@ function _knot_density(equil::PlasmaEquilibrium; tau::Float64, kin::Union{Nothin
     if kin !== nothing
         rs_kin = sqrt.(kin.xs)
         rho_kin = zeros(Float64, length(kin.xs))
+        d4_kin = Vector{Float64}(undef, length(kin.xs))
         for spl in (kin.ni_spline, kin.ne_spline, kin.Ti_spline, kin.Te_spline, kin.omegaE_spline)
             vals = spl.y
             f_scale = max(maximum(abs, vals), F_SCALE_FLOOR)
-            _density_from_curvature!(rho_kin, _fourth_derivative_nodes(rs_kin, vals), f_scale, tau; xs=rs_kin)
+            _density_from_curvature!(rho_kin, _fourth_derivative_nodes!(d4_kin, rs_kin, vals), f_scale, tau; xs=rs_kin)
         end
         kin_itp = cubic_interp(rs_kin, rho_kin; extrap=ExtendExtrap())
         @inbounds for i in 1:n

@@ -64,12 +64,15 @@ function read_imas(config::EquilibriumConfig, dd)
     @assert 0 <= psi_norm_grid[1] && psi_norm_grid[end] <= 1 "read_imas: profiles_1d.psi must lie between psi_axis and psi_boundary"
 
     # GPEC uses |F| = R·|Bt|; the sign is kept in bt_sign
-    sq_fs_nodes = hcat(
-        abs.(f_1d),
-        max.(p_1d .* mu0, 0.0),
-        q_1d,
-        sqrt.(psi_norm_grid)
-    )
+    (length(f_1d) == nw && length(p_1d) == nw && length(q_1d) == nw) ||
+        throw(DimensionMismatch("read_imas: 1D profile lengths ($(length(f_1d)), $(length(p_1d)), $(length(q_1d))) must match profiles_1d.psi length ($nw)"))
+    sq_fs_nodes = Matrix{Float64}(undef, nw, 4)
+    @inbounds for i in 1:nw
+        sq_fs_nodes[i, 1] = abs(f_1d[i])
+        sq_fs_nodes[i, 2] = max(p_1d[i] * mu0, 0.0)
+        sq_fs_nodes[i, 3] = q_1d[i]
+        sq_fs_nodes[i, 4] = sqrt(psi_norm_grid[i])
+    end
     sq_xs = collect(psi_norm_grid)
     sq_in = cubic_interp(sq_xs, Series(sq_fs_nodes); extrap=ExtendExtrap())
 
@@ -83,12 +86,11 @@ function read_imas(config::EquilibriumConfig, dd)
     r_grid = prof2d.grid.dim1
     z_grid = prof2d.grid.dim2
 
-    psi_rz = prof2d.psi .* cocos_factor
-
     # Shift so psi_in = 0 at boundary, psi_in = psio at axis
-    psi_proc = psi_boundary .- psi_rz
-    if psi_boundary - psi_axis < 0.0
-        psi_proc .*= -1.0
+    sign_fac = (psi_boundary - psi_axis < 0.0) ? -1.0 : 1.0
+    psi_proc = Matrix{Float64}(undef, size(prof2d.psi))
+    @inbounds for j in axes(psi_proc, 2), i in axes(psi_proc, 1)
+        psi_proc[i, j] = sign_fac * (psi_boundary - prof2d.psi[i, j] * cocos_factor)
     end
 
     rmin, rmax = extrema(r_grid)
@@ -106,7 +108,7 @@ function read_imas(config::EquilibriumConfig, dd)
           "\n    Z ∈ [$(round(zmin; sigdigits=4)), $(round(zmax; sigdigits=4))] m"
 
     # Raw arrays so an IMAS run can be replayed from gpec.h5 without the dd
-    ingest = DirectIngest(sq_xs, sq_fs_nodes, psi_in_xs, psi_in_ys, Matrix(psi_proc), rmin, rmax, zmin, zmax, psio, bt_sign, ip_sign)
+    ingest = DirectIngest(sq_xs, sq_fs_nodes, psi_in_xs, psi_in_ys, psi_proc, rmin, rmax, zmin, zmax, psio, bt_sign, ip_sign)
 
     return DirectRunInput(config, sq_in, psi_in, psi_in_xs, psi_in_ys, rmin, rmax, zmin, zmax, psio, bt_sign, ip_sign, ingest)
 end

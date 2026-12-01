@@ -24,20 +24,22 @@ function equilibrium_gse!(equil::PlasmaEquilibrium)
     end
 
     # Compute R, Z coordinates using nodal_derivs access
-    r = zeros(Float64, mpsi + 1, mtheta + 1)
-    z = zeros(Float64, mpsi + 1, mtheta + 1)
+    r = Matrix{Float64}(undef, mpsi + 1, mtheta + 1)
+    z = Matrix{Float64}(undef, mpsi + 1, mtheta + 1)
+    ys = equil.rzphi_ys
 
     for ipsi in 1:(mpsi+1)
-        rfac = @. sqrt(equil.rzphi_rsquared.nodal_derivs.partials[1, ipsi, :])
-        angle = @. 2π * (equil.rzphi_ys + equil.rzphi_offset.nodal_derivs.partials[1, ipsi, :])
-        r[ipsi, :] .= ro .+ rfac .* cos.(angle)
-        z[ipsi, :] .= zo .+ rfac .* sin.(angle)
+        @inbounds for itheta in 1:(mtheta+1)
+            rfac = sqrt(equil.rzphi_rsquared.nodal_derivs.partials[1, ipsi, itheta])
+            angle = 2π * (ys[itheta] + equil.rzphi_offset.nodal_derivs.partials[1, ipsi, itheta])
+            sin_angle, cos_angle = sincos(angle)
+            r[ipsi, itheta] = ro + rfac * cos_angle
+            z[ipsi, itheta] = zo + rfac * sin_angle
+        end
     end
 
     # Compute flux quantities using direct array access at grid points
     flux_fs = zeros(Float64, mpsi + 1, mtheta + 1, 2)
-    flux_fsx = zeros(Float64, mpsi + 1, mtheta + 1, 2)  # x-derivatives
-    flux_fsy = zeros(Float64, mpsi + 1, mtheta + 1, 2)  # y-derivatives
     for ipsi in 1:(mpsi+1)
         for itheta in 1:(mtheta+1)
             f1 = equil.rzphi_rsquared.nodal_derivs.partials[1, ipsi, itheta]
@@ -61,17 +63,10 @@ function equilibrium_gse!(equil::PlasmaEquilibrium)
     flux1 = cubic_interp((equil.rzphi_xs, equil.rzphi_ys), flux_fs[:, :, 1]; flux_opts...)
     flux2 = cubic_interp((equil.rzphi_xs, equil.rzphi_ys), flux_fs[:, :, 2]; flux_opts...)
 
-    # Compute flux derivatives at all grid points for diagnostics
-    hint2d = (Ref(1), Ref(1))  # Shared 2D hint for hot loop optimization
-    for ipsi in 0:mpsi
-        for itheta in 0:mtheta
-            query_point = (equil.rzphi_xs[ipsi+1], equil.rzphi_ys[itheta+1])
-            flux_fsx[ipsi+1, itheta+1, 1] = flux1(query_point; deriv=DerivOp(1, 0), hint=hint2d)
-            flux_fsx[ipsi+1, itheta+1, 2] = flux2(query_point; deriv=DerivOp(1, 0), hint=hint2d)
-            flux_fsy[ipsi+1, itheta+1, 1] = flux1(query_point; deriv=DerivOp(0, 1), hint=hint2d)
-            flux_fsy[ipsi+1, itheta+1, 2] = flux2(query_point; deriv=DerivOp(0, 1), hint=hint2d)
-        end
-    end
+    # Nodal partials at the exact grid knots: [2, :, :] is ∂/∂ψ and [3, :, :] is ∂/∂θ,
+    # already computed by the interpolant splines — no re-interpolation needed.
+    flux_x = flux1.nodal_derivs.partials[2, :, :]
+    flux_y = flux2.nodal_derivs.partials[3, :, :]
 
     # Compute source term using direct array access
     source = zeros(Float64, mpsi + 1, mtheta + 1)
@@ -88,13 +83,13 @@ function equilibrium_gse!(equil::PlasmaEquilibrium)
         end
     end
 
-    total = flux_fsx[:, :, 1] .- flux_fsy[:, :, 2] .+ source
-    error = abs.(total) ./ maximum([maximum(abs.(flux_fsx[:, :, 1])), maximum(abs.(flux_fsy[:, :, 2])), maximum(abs.(source))])
+    total = flux_x .- flux_y .+ source
+    error = abs.(total) ./ maximum([maximum(abs.(flux_x)), maximum(abs.(flux_y)), maximum(abs.(source))])
     errlog = ifelse.(error .> 0, log10.(error), 0.0)
 
     if diagnose_maxima
-        fxmax = maximum(abs.(flux_fsx[:, :, 1]))
-        fymax = maximum(abs.(flux_fsy[:, :, 2]))
+        fxmax = maximum(abs.(flux_x))
+        fymax = maximum(abs.(flux_y))
         smax = maximum(abs.(source))
         emax = maximum(abs.(error))
         lmax = maximum(errlog)
@@ -104,9 +99,9 @@ function equilibrium_gse!(equil::PlasmaEquilibrium)
 
     # Integrated error criterion
     term = zeros(Float64, mpsi + 1, 2)
+    fs_matrix = Matrix{Float64}(undef, mtheta + 1, 2)
     for ipsi in 1:(mpsi+1)
-        fs_matrix = zeros(Float64, mtheta + 1, 2)
-        fs_matrix[:, 1] = flux_fsx[ipsi, :, 1]
+        fs_matrix[:, 1] = flux_x[ipsi, :]
         fs_matrix[:, 2] = source[ipsi, :]
         # Snap the repeated endpoint exactly equal to the start
         fs_matrix[end, :] .= fs_matrix[1, :]
@@ -131,8 +126,8 @@ function equilibrium_gse!(equil::PlasmaEquilibrium)
             file["mtheta"] = mtheta
             file["r"] = Float32.(r)
             file["z"] = Float32.(z)
-            file["flux_fsx"] = Float32.(flux_fsx[:, :, 1])
-            file["flux_fsy"] = Float32.(flux_fsy[:, :, 2])
+            file["flux_fsx"] = Float32.(flux_x)
+            file["flux_fsy"] = Float32.(flux_y)
             file["source"] = Float32.(source)
             file["total"] = Float32.(total)
             file["error"] = Float32.(error)
@@ -144,8 +139,8 @@ function equilibrium_gse!(equil::PlasmaEquilibrium)
             gse_data = Array{Float32,3}(undef, mpsi + 1, mtheta + 1, 7)
             for ipsi in 0:mpsi
                 for itheta in 0:mtheta
-                    gse_data[ipsi+1, itheta+1, 1] = Float32(flux.ys[itheta+1])
-                    gse_data[ipsi+1, itheta+1, 2] = Float32(flux.xs[ipsi+1])
+                    gse_data[ipsi+1, itheta+1, 1] = Float32(equil.rzphi_ys[itheta+1])
+                    gse_data[ipsi+1, itheta+1, 2] = Float32(equil.rzphi_xs[ipsi+1])
                     gse_data[ipsi+1, itheta+1, 3] = Float32(flux_fs[ipsi+1, itheta+1, 1])
                     gse_data[ipsi+1, itheta+1, 4] = Float32(flux_fs[ipsi+1, itheta+1, 2])
                     gse_data[ipsi+1, itheta+1, 5] = Float32(source[ipsi+1, itheta+1])
@@ -158,12 +153,12 @@ function equilibrium_gse!(equil::PlasmaEquilibrium)
 
         # Write integrated error criterion
         h5open(joinpath(dirname(equil.config.eq_filename), "gsei.h5"), "w") do file
-            file["xs"] = Float32.(flux.xs)
+            file["xs"] = Float32.(equil.rzphi_xs)
             file["term"] = Float32.(term)
             file["totali"] = Float32.(totali)
             file["errori"] = Float32.(errori)
             file["errlogi"] = Float32.(errlogi)
         end
     end
-    return (; xs=equil.rzphi_xs, ys=equil.rzphi_ys, flux_x=flux_fsx[:, :, 1], flux_y=flux_fsy[:, :, 2], source, total, error, errori=vec(errori))
+    return (; xs=equil.rzphi_xs, ys=equil.rzphi_ys, flux_x=flux_x, flux_y=flux_y, source, total, error, errori=vec(errori))
 end
