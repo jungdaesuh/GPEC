@@ -161,26 +161,23 @@ function SingularQuadratureData(PATCH_RAD::Int, RAD_DIM::Int, INTERP_ORDER::Int)
     return SingularQuadratureData(Gpou, Ppou, P2G, PATCH_DIM, PATCH_RAD, ANG_DIM, RAD_DIM, INTERP_ORDER)
 end
 
-# Cached singular quadrature; rebuilt if PATCH_RAD / RAD_DIM / INTERP_ORDER change
+# Keyed singular quadrature; SINGULAR_QUAD_CACHE mirrors the most recently fetched entry for
+# backward compatibility with callers/tests that inspect it.
 const SINGULAR_QUAD_CACHE = Ref{Union{Nothing,SingularQuadratureData}}(nothing)
+const _SINGULAR_QUAD_DICT = Dict{Tuple{Int,Int,Int},SingularQuadratureData}()
 const _SINGULAR_QUAD_LOCK = ReentrantLock()
 
 """
     get_singular_quadrature(PATCH_RAD, RAD_DIM, INTERP_ORDER)
 
-Return the cached [`SingularQuadratureData`](@ref), rebuilding it if the parameters changed. Takes a lock,
-so concurrent solves on different grids each get the data for their own parameters.
+Return the cached [`SingularQuadratureData`](@ref) for these parameters, building it on first use.
+Concurrent solves with different grids therefore do not thrash one another.
 """
 function get_singular_quadrature(PATCH_RAD::Int, RAD_DIM::Int, INTERP_ORDER::Int)
     @lock _SINGULAR_QUAD_LOCK begin
-        cached = SINGULAR_QUAD_CACHE[]
-        if !isnothing(cached) &&
-           cached.PATCH_RAD == PATCH_RAD &&
-           cached.RAD_DIM == RAD_DIM &&
-           cached.INTERP_ORDER == INTERP_ORDER
-            return cached
+        data = get!(_SINGULAR_QUAD_DICT, (PATCH_RAD, RAD_DIM, INTERP_ORDER)) do
+            SingularQuadratureData(PATCH_RAD, RAD_DIM, INTERP_ORDER)
         end
-        data = SingularQuadratureData(PATCH_RAD, RAD_DIM, INTERP_ORDER)
         SINGULAR_QUAD_CACHE[] = data
         return data
     end
@@ -217,6 +214,16 @@ function extract_patch!(patch::Array{Float64,3}, data::Matrix{Float64}, idx_pol_
         idx_pol = periodic_wrap(idx_pol_center - PATCH_RAD + i - 1, npol)
         idx_tor = periodic_wrap(idx_tor_center - PATCH_RAD + j - 1, ntor)
         idx_src = idx_pol + npol * (idx_tor - 1)
+        patch[i, j, 1] = data[idx_src, 1]
+        patch[i, j, 2] = data[idx_src, 2]
+        patch[i, j, 3] = data[idx_src, 3]
+    end
+end
+
+"""Precomputed-index variant of `extract_patch!` (indices built once per observer)."""
+function extract_patch!(patch::Array{Float64,3}, data::Matrix{Float64}, pol_idx::Vector{Int}, tor_idx::Vector{Int}, npol::Int, PATCH_DIM::Int)
+    @inbounds for j in 1:PATCH_DIM, i in 1:PATCH_DIM
+        idx_src = pol_idx[i] + npol * (tor_idx[j] - 1)
         patch[i, j, 1] = data[idx_src, 1]
         patch[i, j, 2] = data[idx_src, 2]
         patch[i, j, 3] = data[idx_src, 3]
@@ -261,6 +268,8 @@ struct KernelWorkspace
     M_polar_double::Matrix{Float64}
     M_grid_single_flat::Vector{Float64}
     M_grid_double_flat::Vector{Float64}
+    pol_idx::Vector{Int}
+    tor_idx::Vector{Int}
 end
 
 """
@@ -270,18 +279,45 @@ Preallocated patch, polar, and grid buffers for one observer row.
 """
 function KernelWorkspace(PATCH_DIM::Int, RAD_DIM::Int, ANG_DIM::Int)
     return KernelWorkspace(
-        zeros(PATCH_DIM, PATCH_DIM, 3),
-        zeros(PATCH_DIM, PATCH_DIM, 3),
-        zeros(PATCH_DIM, PATCH_DIM, 3),
-        zeros(RAD_DIM, ANG_DIM, 3),
-        zeros(RAD_DIM, ANG_DIM, 3),
-        zeros(RAD_DIM, ANG_DIM, 3),
-        zeros(RAD_DIM, ANG_DIM, 3),
-        zeros(RAD_DIM, ANG_DIM),
-        zeros(RAD_DIM, ANG_DIM),
-        zeros(PATCH_DIM^2),
-        zeros(PATCH_DIM^2)
+        Array{Float64}(undef, PATCH_DIM, PATCH_DIM, 3),
+        Array{Float64}(undef, PATCH_DIM, PATCH_DIM, 3),
+        Array{Float64}(undef, PATCH_DIM, PATCH_DIM, 3),
+        Array{Float64}(undef, RAD_DIM, ANG_DIM, 3),
+        Array{Float64}(undef, RAD_DIM, ANG_DIM, 3),
+        Array{Float64}(undef, RAD_DIM, ANG_DIM, 3),
+        Array{Float64}(undef, RAD_DIM, ANG_DIM, 3),
+        Array{Float64}(undef, RAD_DIM, ANG_DIM),
+        Array{Float64}(undef, RAD_DIM, ANG_DIM),
+        Vector{Float64}(undef, PATCH_DIM^2),
+        Vector{Float64}(undef, PATCH_DIM^2),
+        Vector{Int}(undef, PATCH_DIM),
+        Vector{Int}(undef, PATCH_DIM)
     )
+end
+
+# Checkout/checkin pool: concurrent callers with the same grid must never share mutable workspaces.
+const _KERNEL_WS_CACHE = Dict{NTuple{4,Int},Vector{Vector{KernelWorkspace}}}()
+const _KERNEL_WS_LOCK = ReentrantLock()
+
+function _checkout_workspaces(PATCH_DIM::Int, RAD_DIM::Int, ANG_DIM::Int, nt::Int)
+    key = (PATCH_DIM, RAD_DIM, ANG_DIM, nt)
+    return @lock _KERNEL_WS_LOCK begin
+        pool = get!(_KERNEL_WS_CACHE, key) do
+            Vector{Vector{KernelWorkspace}}()
+        end
+        isempty(pool) ? [KernelWorkspace(PATCH_DIM, RAD_DIM, ANG_DIM) for _ in 1:nt] : pop!(pool)
+    end
+end
+
+function _checkin_workspaces!(ws::Vector{KernelWorkspace}, PATCH_DIM::Int, RAD_DIM::Int, ANG_DIM::Int, nt::Int)
+    key = (PATCH_DIM, RAD_DIM, ANG_DIM, nt)
+    @lock _KERNEL_WS_LOCK begin
+        pool = get!(_KERNEL_WS_CACHE, key) do
+            Vector{Vector{KernelWorkspace}}()
+        end
+        push!(pool, ws)
+    end
+    return nothing
 end
 
 """
@@ -338,36 +374,39 @@ function compute_3D_kernel_matrices!(
 
     # One operator row is accumulated per observer, so the field-period fold and the basis change both happen before anything is stored
     max_threadid = Threads.maxthreadid()
-    workspaces = [KernelWorkspace(PATCH_DIM, RAD_DIM, ANG_DIM) for _ in 1:max_threadid]
+    workspaces = _checkout_workspaces(PATCH_DIM, RAD_DIM, ANG_DIM, max_threadid)
     Trow = eltype(phases)
     rows_double = [zeros(Trow, num_points_per_fp) for _ in 1:max_threadid]
     rows_single = [zeros(Trow, num_points_per_fp) for _ in 1:max_threadid]
     # `store_kernel_row!` needs two rows of scratch: the reconstructed partner and their combination
     sym_work = [zeros(ComplexF64, sym_basis === nothing ? 0 : 2 * num_points_per_fp) for _ in 1:max_threadid]
 
+    try
     # :static pins each task to its thread, so the threadid()-indexed scratch below stays private
     Threads.@threads :static for i_pair in eachindex(observers)
         tid = Threads.threadid()
         ws = workspaces[tid]
         (; r_patch, dr_dθ_patch, dr_dζ_patch, r_polar, dr_dθ_polar, dr_dζ_polar,
-            n_polar, M_polar_single, M_polar_double, M_grid_single_flat, M_grid_double_flat) = ws
+            n_polar, M_polar_single, M_polar_double, M_grid_single_flat, M_grid_double_flat,
+            pol_idx, tor_idx) = ws
         row_double = rows_double[tid]
         row_single = rows_single[tid]
         fill!(row_double, 0)
         populate_greenfunction && fill!(row_single, 0)
 
-        # Convert linear index to 2D indices
+        # Convert linear index to 2D indices; observer coordinates stay in scalar locals
         idx_obs = observers[i_pair]
         i_obs = mod1(idx_obs, observer.mtheta)
         j_obs = (idx_obs - 1) ÷ observer.mtheta + 1
-        r_obs = @view observer.r[idx_obs, :]
+        ox = observer.r[idx_obs, 1]
+        oy = observer.r[idx_obs, 2]
+        oz = observer.r[idx_obs, 3]
 
         # Far field: trapezoidal rule over all sources (the kernels return zero at r_src = r_obs)
         @inbounds for idx_src in 1:num_points
-            # Evaluate kernels at grid points
-            r_src = @view source.r[idx_src, :]
-            n_src = @view source.normal[idx_src, :]
-            far_single, far_double = laplace_kernel(r_obs[1], r_obs[2], r_obs[3], r_src[1], r_src[2], r_src[3], n_src[1], n_src[2], n_src[3])
+            far_single, far_double = laplace_kernel(ox, oy, oz,
+                source.r[idx_src, 1], source.r[idx_src, 2], source.r[idx_src, 3],
+                source.normal[idx_src, 1], source.normal[idx_src, 2], source.normal[idx_src, 3])
 
             # Periodic trapezoidal rule (constant weights); fold this source's field period onto period 0
             d, idx_col = fldmod1(idx_src, num_points_per_fp)
@@ -375,10 +414,18 @@ function compute_3D_kernel_matrices!(
             row_double[idx_col] += phases[d] * (far_double * dθdζ)
         end
 
+        # Precompute the patch's periodic indices once per observer, then reuse them for extraction and POU correction
+        @inbounds for i in 1:PATCH_DIM
+            pol_idx[i] = periodic_wrap(i_obs - patch_rad + i - 1, source.mtheta)
+        end
+        @inbounds for j in 1:PATCH_DIM
+            tor_idx[j] = periodic_wrap(j_obs - patch_rad + j - 1, source.nzeta)
+        end
+
         # Near field: polar quadrature with singular correction. Extract patches of source data around the singular point (size = PATCH_DIM x PATCH_DIM x dof)
-        extract_patch!(r_patch, source.r, i_obs, j_obs, source.mtheta, source.nzeta, PATCH_DIM)
-        extract_patch!(dr_dθ_patch, source.dr_dθ, i_obs, j_obs, source.mtheta, source.nzeta, PATCH_DIM)
-        extract_patch!(dr_dζ_patch, source.dr_dζ, i_obs, j_obs, source.mtheta, source.nzeta, PATCH_DIM)
+        extract_patch!(r_patch, source.r, pol_idx, tor_idx, source.mtheta, PATCH_DIM)
+        extract_patch!(dr_dθ_patch, source.dr_dθ, pol_idx, tor_idx, source.mtheta, PATCH_DIM)
+        extract_patch!(dr_dζ_patch, source.dr_dζ, pol_idx, tor_idx, source.mtheta, PATCH_DIM)
 
         # Interpolate coordinates and tangent vectors to polar quadrature points
         interpolate_to_polar!(r_polar, r_patch, P2G)
@@ -390,9 +437,9 @@ function compute_3D_kernel_matrices!(
 
         # Evaluate kernels and apply quadrature weights: area element × POU, where POU contains rdrdθ already
         @inbounds for ia in 1:ANG_DIM, ir in 1:RAD_DIM
-            r_src = @view r_polar[ir, ia, :]
-            n_src = @view n_polar[ir, ia, :]
-            near_single, near_double = laplace_kernel(r_obs[1], r_obs[2], r_obs[3], r_src[1], r_src[2], r_src[3], n_src[1], n_src[2], n_src[3])
+            near_single, near_double = laplace_kernel(ox, oy, oz,
+                r_polar[ir, ia, 1], r_polar[ir, ia, 2], r_polar[ir, ia, 3],
+                n_polar[ir, ia, 1], n_polar[ir, ia, 2], n_polar[ir, ia, 3])
 
             M_polar_single[ir, ia] = near_single * Ppou[ir, ia] * dθdζ
             M_polar_double[ir, ia] = near_double * Ppou[ir, ia] * dθdζ
@@ -408,16 +455,13 @@ function compute_3D_kernel_matrices!(
 
         # POU correction: singular correction + (1 + Gpou) * far-field terms
         @inbounds for j in 1:PATCH_DIM, i in 1:PATCH_DIM
-            # Map back to global indices
-            idx_pol = periodic_wrap(i_obs - patch_rad + i - 1, source.mtheta)
-            idx_tor = periodic_wrap(j_obs - patch_rad + j - 1, source.nzeta)
-            idx_src = idx_pol + source.mtheta * (idx_tor - 1)
+            idx_src = pol_idx[i] + source.mtheta * (tor_idx[j] - 1)
             d, idx_col = fldmod1(idx_src, num_points_per_fp)
 
             # Remainder of far-field contribution on the singular grid: Gpou = -χ
-            r_src = @view source.r[idx_src, :]
-            n_src = @view source.normal[idx_src, :]
-            far_single, far_double = laplace_kernel(r_obs[1], r_obs[2], r_obs[3], r_src[1], r_src[2], r_src[3], n_src[1], n_src[2], n_src[3])
+            far_single, far_double = laplace_kernel(ox, oy, oz,
+                source.r[idx_src, 1], source.r[idx_src, 2], source.r[idx_src, 3],
+                source.normal[idx_src, 1], source.normal[idx_src, 2], source.normal[idx_src, 3])
 
             # Apply near + far contributions
             populate_greenfunction && (row_single[idx_col] += phases[d] * (M_grid_single[i, j] + far_single * Gpou[i, j] * dθdζ))
@@ -440,5 +484,8 @@ function compute_3D_kernel_matrices!(
                 H[(row_index-1)*nsize+i, (col_index-1)*nsize+i] += 1.0
             end
         end
+    end
+    finally
+        _checkin_workspaces!(workspaces, PATCH_DIM, RAD_DIM, ANG_DIM, max_threadid)
     end
 end

@@ -54,7 +54,7 @@ end
 2D (axisymmetric) vacuum response. Each toroidal mode `n` decouples, so each is one exterior solve for its
 `wv` block, plus an interior solve for `I_v` when `compute_Iv=true`.
 """
-@with_pool pool function _compute_vacuum_response_2d!(vac_data::VacuumResponse, inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false)
+@with_pool pool function _compute_vacuum_response_2d!(vac_data::VacuumResponse, inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false, threaded::Bool=true)
 
     mpert = length(inputs.m_modes)
     mlow = inputs.m_modes[1]
@@ -84,40 +84,50 @@ end
         grad_green = zeros!(pool, num_points_total, num_points_total)
         green_temp = zeros!(pool, num_points_surf, num_points_surf)
         grre = zeros!(pool, ComplexF64, num_points_total, mpert)
+        basis_real = zeros!(pool, Float64, num_points_surf, 2 * mpert)
+        rhs_real = zeros!(pool, Float64, num_points_total, 2 * mpert)
+        @views begin
+            basis_real[:, 1:mpert] .= real.(ft.basis')
+            basis_real[:, (mpert+1):(2mpert)] .= imag.(ft.basis')
+        end
 
         # Plasma–Plasma block
-        compute_2D_kernel_matrices!(grad_green, green_temp, plasma_surf, plasma_surf, n)
+        compute_2D_kernel_matrices!(grad_green, green_temp, plasma_surf, plasma_surf, n; threaded)
 
-        # Project plasma observer onto source basis exp(i*(mθ - nζ))
-        mul!(view(grre, 1:num_points_surf, :), green_temp, ft.basis')
+        # Project plasma observer onto source basis exp(i*(mθ - nζ)) with a real BLAS product
+        mul!(view(rhs_real, 1:num_points_surf, :), green_temp, basis_real)
 
         if !wall.nowall
             # Plasma–Wall block
-            compute_2D_kernel_matrices!(grad_green, green_temp, plasma_surf, wall, n)
+            compute_2D_kernel_matrices!(grad_green, green_temp, plasma_surf, wall, n; threaded)
             # Wall–Wall block
-            compute_2D_kernel_matrices!(grad_green, green_temp, wall, wall, n)
+            compute_2D_kernel_matrices!(grad_green, green_temp, wall, wall, n; threaded)
             # Wall–Plasma block
-            compute_2D_kernel_matrices!(grad_green, green_temp, wall, plasma_surf, n)
+            compute_2D_kernel_matrices!(grad_green, green_temp, wall, plasma_surf, n; threaded)
             # Project wall observer onto source basis exp(i*(mθ - nζ))
-            mul!(view(grre, (num_points_surf+1):num_points_total, :), green_temp, ft.basis')
+            mul!(view(rhs_real, (num_points_surf+1):num_points_total, :), green_temp, basis_real)
         end
 
         if compute_Iv
-            # Copy RHS before exterior solve overwrites grre; keep a kernel copy for interior
-            grri = similar!(pool, grre)
-            grri .= grre
+            # Copy RHS before exterior solve overwrites it; keep a kernel copy for interior
+            rhs_real_int = similar!(pool, rhs_real)
+            rhs_real_int .= rhs_real
             grad_green_interior = similar!(pool, grad_green)
             grad_green_interior .= grad_green
 
             # Exterior operator D_ext = 2I + 𝒦 (Chance 1997 eq. 89), normals out of the vacuum so δB·n = -b. Green's identity has
             # -𝒢·b on the right and the solve uses +𝒢·b, so grre = -(2π)²χ^(vo); (2π)² from GPEC's Jacobian in turns. Overwrites the block.
-            ldiv!(lu!(grad_green), grre)
+            ldiv!(lu!(grad_green), rhs_real)
 
             # Interior: same 𝒦 and right-hand side, diagonal lowered by the double-layer jump 2I, so grri = -(2π)²χ^(vi).
             for i in 1:num_points_total
                 grad_green_interior[i, i] -= 2.0
             end
-            ldiv!(lu!(grad_green_interior), grri)
+            ldiv!(lu!(grad_green_interior), rhs_real_int)
+
+            _unsplit!(grre, rhs_real)
+            grri = similar!(pool, grre)
+            _unsplit!(grri, rhs_real_int)
 
             # Surface-current matrix, Park 2007 eq. 21b: μ₀I^v = χ^(vi) - χ^(vo), so grre - grri = (2π)²μ₀I^v
             g_diff = @view grri[1:num_points_surf, :]
@@ -126,7 +136,8 @@ end
             mul!(I_v_block, ft.basis, g_diff)
             I_v_block ./= num_points_surf
         else
-            ldiv!(lu!(grad_green), grre)
+            ldiv!(lu!(grad_green), rhs_real)
+            _unsplit!(grre, rhs_real)
         end
 
         # Project exterior kernel onto observer basis exp(-i*(mθ - nζ)) and scale to get the response matrix
@@ -146,6 +157,34 @@ end
         vac_data.wall_pts[:, 1] .= wall.x
         vac_data.wall_pts[:, 2] .= 0.0
         vac_data.wall_pts[:, 3] .= wall.z
+    end
+end
+
+"""
+    compute_surface_points(inputs, wall_settings) -> (plasma_pts, wall_pts)
+
+Build only the plasma and wall point clouds (no kernel assembly or factorization), so callers
+that already have a vacuum response can recover the exact coordinates.
+"""
+function compute_surface_points(inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings})
+    if inputs.nzeta == 1
+        plasma_surf = PlasmaGeometry(inputs)
+        wall = WallGeometry(inputs, plasma_surf, wall_settings)
+        n = length(plasma_surf.x)
+        plasma_pts = zeros(n, 3)
+        wall_pts = zeros(n, 3)
+        @views begin
+            plasma_pts[:, 1] .= plasma_surf.x
+            plasma_pts[:, 3] .= plasma_surf.z
+            wall_pts[:, 1] .= wall.x
+            wall_pts[:, 3] .= wall.z
+        end
+        return plasma_pts, wall_pts
+    else
+        full = expand_field_periods(inputs)
+        plasma_surf = PlasmaGeometry3D(full)
+        wall = WallGeometry3D(full, plasma_surf, wall_settings)
+        return plasma_surf.r, wall.r
     end
 end
 
@@ -391,9 +430,9 @@ end
 
 Allocating version of [`compute_vacuum_response!`](@ref).
 """
-function compute_vacuum_response(inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false)
+function compute_vacuum_response(inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false, threaded::Bool=true)
     vac = VacuumResponse(inputs)
-    compute_vacuum_response!(vac, inputs, wall_settings; compute_Iv)
+    compute_vacuum_response!(vac, inputs, wall_settings; compute_Iv, threaded)
     return vac
 end
 
@@ -403,9 +442,9 @@ end
 Compute the vacuum response into `vac_data`. 2D (`inputs.nzeta == 1`) and 3D otherwise. Pass
 `compute_Iv=true` to also fill the surface-current matrix `I_v`.
 """
-function compute_vacuum_response!(vac_data::VacuumResponse, inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false)
+function compute_vacuum_response!(vac_data::VacuumResponse, inputs::VacuumInput, wall_settings::Union{Nothing,WallSettings}; compute_Iv::Bool=false, threaded::Bool=true)
     if inputs.nzeta == 1
-        _compute_vacuum_response_2d!(vac_data, inputs, wall_settings; compute_Iv)
+        _compute_vacuum_response_2d!(vac_data, inputs, wall_settings; compute_Iv, threaded)
     else
         _compute_vacuum_response_3d!(vac_data, inputs, wall_settings; compute_Iv)
     end

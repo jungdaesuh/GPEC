@@ -99,13 +99,15 @@ point clouds the free-boundary result carries to HDF5. `wv` aliases `vac.wv`, wh
 scaled in place.
 """
 function compute_scaled_wv(ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal)
-    (; mlow, mhigh, nlow, nhigh, psilim, qlim, wall_settings) = intr
-    vac_inputs = Vacuum.VacuumInput(equil, psilim, ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, mlow:mhigh, nlow:nhigh)
-    vac = Vacuum.compute_vacuum_response(vac_inputs, wall_settings)
-    wv = vac.wv
-    singfac = vec((mlow:mhigh) .- qlim .* (nlow:nhigh)')
-    wv .*= singfac .* singfac'
-    return wv, vac
+    return Utilities.with_blas_threads(1) do
+        (; mlow, mhigh, nlow, nhigh, psilim, qlim, wall_settings) = intr
+        vac_inputs = Vacuum.VacuumInput(equil, psilim, ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, mlow:mhigh, nlow:nhigh)
+        vac = Vacuum.compute_vacuum_response(vac_inputs, wall_settings)
+        wv = vac.wv
+        singfac = vec((mlow:mhigh) .- qlim .* (nlow:nhigh)')
+        wv .*= singfac .* singfac'
+        return wv, vac
+    end
 end
 
 """
@@ -116,7 +118,7 @@ singfac-scaled vacuum matrix, diagonalized as the pencil (W, N). Returns the eig
 plasma/vacuum/total energies as a [`FreeBoundaryResult`](@ref).
 """
 @with_pool pool function free_run(odet::OdeState, ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, intr::ForceFreeStatesInternal)
-
+    return Utilities.with_blas_threads(1) do
     # Initializations and allocations
     (; mpert, numpert_total, psilim, npert) = intr
     wpt = zeros!(pool, ComplexF64, numpert_total, numpert_total)
@@ -130,7 +132,22 @@ plasma/vacuum/total energies as a [`FreeBoundaryResult`](@ref).
     wp = zeros(ComplexF64, numpert_total, numpert_total)
     @views wp .= (odet.u[:, :, 2] / odet.u[:, :, 1]) ./ equil.psio^2
 
-    wv, vac = compute_scaled_wv(ctrl, equil, intr)
+    # Reuse the edge scan's raw vacuum matrix when it was sampled at exactly this edge.
+    es = odet.edge_scan
+    wv, vac = if !isempty(es.psi) && es.numpert_total == intr.numpert_total &&
+                 es.wvmat !== nothing && !isempty(es.wvmat.cache.x) && es.wvmat.cache.x[end] == psilim
+        wv_cached = Matrix{ComplexF64}(undef, numpert_total, numpert_total)
+        es.wvmat(vec(wv_cached), psilim)
+        singfac = vec((intr.mlow:intr.mhigh) .- intr.qlim .* (intr.nlow:intr.nhigh)')
+        wv_cached .*= singfac .* singfac'
+        plasma_pts, wall_pts = Vacuum.compute_surface_points(
+            Vacuum.VacuumInput(equil, psilim, ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, intr.mlow:intr.mhigh, intr.nlow:intr.nhigh),
+            intr.wall_settings
+        )
+        (wv_cached, (; plasma_pts, wall_pts))
+    else
+        compute_scaled_wv(ctrl, equil, intr)
+    end
 
     # Power-normalization matrix N at the plasma edge: ξ†·N·ξ = ⟨|ξ|²⟩ (see power_norm_matrix!).
     # The Jacobian band is evaluated at psilim (same surface as W), not at the last grid surface.
@@ -195,6 +212,7 @@ plasma/vacuum/total energies as a [`FreeBoundaryResult`](@ref).
     end
 
     return FreeBoundaryResult(wt, wt0, wp, wv, ep, ev, et, n_tor_idx, vacuum_eigenvalue, vac.plasma_pts, vac.wall_pts)
+    end
 end
 
 """
@@ -205,7 +223,7 @@ Cubic ψ-spline of the raw (not singfac-scaled) vacuum response matrices from
 for fast evaluation in `free_compute_total` during the edge dW scan.
 """
 @with_pool pool function free_compute_wv_spline(ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal)
-
+    return Utilities.with_blas_threads(1) do
     profiles = equil.profiles
 
     # Number of psi grid points for the spline: 4 per q-window minimum
@@ -224,18 +242,12 @@ for fast evaluation in `free_compute_total` during the edge dW scan.
     # Raw vacuum matrix at each scan psi (singfac NOT applied; free_compute_total applies it analytically)
     function vacuum_matrix!(i)
         vac_inputs = Vacuum.VacuumInput(equil, psi_array[i], ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, intr.mlow:intr.mhigh, intr.nlow:intr.nhigh)
-        @views wv_array[i, :, :] .= Vacuum.compute_vacuum_response(vac_inputs, intr.wall_settings).wv
+        @views wv_array[i, :, :] .= Vacuum.compute_vacuum_response(vac_inputs, intr.wall_settings; threaded=false).wv
     end
     if ctrl.nzeta_vacuum == 1
-        # The matrices are independent, so each is its own task. The 3D kernel threads internally instead.
-        nblas = BLAS.get_num_threads()
-        BLAS.set_num_threads(1)
-        try
-            Threads.@threads :greedy for i in 1:(npsi+1)
-                vacuum_matrix!(i)
-            end
-        finally
-            BLAS.set_num_threads(nblas)
+        # The matrices are independent, so each is its own task; inner kernels stay single-threaded here.
+        Threads.@threads :greedy for i in 1:(npsi+1)
+            vacuum_matrix!(i)
         end
     else
         foreach(vacuum_matrix!, 1:(npsi+1))
@@ -248,6 +260,7 @@ for fast evaluation in `free_compute_total` during the edge dW scan.
     wvmat = cubic_interp(psi_array, Series(wv_flat); extrap=ExtendExtrap())
 
     return wvmat
+    end
 end
 
 """
@@ -262,7 +275,7 @@ each step of the edge dW scan. The raw vacuum matrix comes from `odet.edge_scan.
 NamedTuple `(total_eigenvalue, plasma_energy, vacuum_energy, vacuum_eigenvalue)`.
 """
 @with_pool pool function free_compute_total(equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, intr::ForceFreeStatesInternal, odet::OdeState)
-
+    return Utilities.with_blas_threads(1) do
     Npert = intr.numpert_total
     wp = zeros!(pool, ComplexF64, Npert, Npert)
     eigenvalues = zeros!(pool, ComplexF64, Npert)
@@ -324,4 +337,5 @@ NamedTuple `(total_eigenvalue, plasma_energy, vacuum_energy, vacuum_eigenvalue)`
     vacuum_eigenvalue = max(0.0, minimum(real.(eigvals(Hermitian(wv), Hermitian(Nmat)))))
 
     return (total_eigenvalue=eigenvalues[1], plasma_energy=plasma_energy, vacuum_energy=vacuum_energy, vacuum_eigenvalue=vacuum_eigenvalue)
+    end
 end

@@ -86,16 +86,18 @@ grad_greenfunction is not zeroed since it fills a different block of the
   - Uses Gaussian quadrature near singular points for improved accuracy
   - Implements analytical singularity removal [Chance Phys. Plasmas 1997 2161]
 """
-@with_pool pool function compute_2D_kernel_matrices!(
+function compute_2D_kernel_matrices!(
     grad_greenfunction::AbstractMatrix{Float64},
     greenfunction::AbstractMatrix{Float64},
     observer::Union{PlasmaGeometry,WallGeometry},
     source::Union{PlasmaGeometry,WallGeometry},
-    n::Int
+    n::Int;
+    threaded::Bool=true
 )
 
     mtheta = length(observer.x)
     dtheta = 2π / mtheta
+    inv_2pi = 1.0 / (2π)
     theta_grid = range(; start=0, length=mtheta, step=dtheta)
 
     # Take a view of the corresponding block of the grad_greenfunction
@@ -118,7 +120,6 @@ grad_greenfunction is not zeroed since it fills a different block of the
     log_correction_array = SVector(log_correction_2, log_correction_1, log_correction_0, log_correction_1, log_correction_2)
 
     # Precompute the n-dependent prefactor 2√π·Γ(1/2-n) [Chance Phys. Plasmas 1997 2161 eq. 40]
-    # This is constant for all source/observer point pairs within this kernel call.
     gamma_prefactor = 2 * sqrt(π) * gamma(0.5 - n)
     pn_cache = get_pn_quad_cache(n)
 
@@ -130,47 +131,28 @@ grad_greenfunction is not zeroed since it fills a different block of the
 
     # Precompute 5-point Lagrange stencils for the 8-point Gaussian nodes.
     stencils_left, stencils_right = GL8_LAGRANGE_STENCILS
-    sing_idx = zeros!(pool, Int, 5)
 
     # Source derivatives on the grid for the Simpson sum; the off-grid Gaussian points use the splines directly
-    dx_dtheta_grid = acquire!(pool, eltype(source.x), mtheta)
-    dz_dtheta_grid = acquire!(pool, eltype(source.z), mtheta)
-
-    # Call in-place API to avoid allocations
+    dx_dtheta_grid = Vector{Float64}(undef, mtheta)
+    dz_dtheta_grid = Vector{Float64}(undef, mtheta)
     d1_spline_x(dx_dtheta_grid, theta_grid)
     d1_spline_z(dz_dtheta_grid, theta_grid)
 
-    for j in 1:mtheta
-        x_obs, z_obs, theta_obs = observer.x[j], observer.z[j], theta_grid[j]
+    x_obs_all, z_obs_all = observer.x, observer.z
+    x_src_all, z_src_all = source.x, source.z
+    self_block = observer === source
+    use_threads = threaded && Threads.nthreads() > 1
 
-        # Perform Simpson integration for nonsingular source points
-        # Nonsingular region endpoints are at j±2, so exclude j-1, j, and j+1.
-        @inbounds for k in 1:(mtheta-3)
-            isrc = mod1(j + 1 + k, mtheta)
-            G_n, gradG_n, gradG_0 = green(x_obs, z_obs, source.x[isrc], source.z[isrc], dx_dtheta_grid[isrc], dz_dtheta_grid[isrc], n; gamma_prefactor, pn_cache)
-
-            # Composite Simpson's 1/3 rule weights, excluding singular points
-            # Note we set to 4 for even/2 for odd since we index from 1 while the formula assumes indexing from 0
-            wsimpson = dtheta / 3 * ((k == 1 || k == mtheta - 3) ? 1 : (iseven(k) ? 4 : 2))
-
-            # Sum contributions to Green's function matrices using Simpson weight
-            if populate_greenfunction
-                greenfunction[j, isrc] += G_n * wsimpson
-            end
-            grad_greenfunction_block[j, isrc] += gradG_n * wsimpson
-            # Subtract regular integral component of δⱼᵢK⁰ [Chance Phys. Plasmas 1997 2161 eq. 83]
-            grad_greenfunction_block[j, j] -= gradG_0 * wsimpson
-        end
-
-        # Perform Gaussian quadrature for singular points (source = obs point)
-        # Indices of the singularity region, [j-2, j-1, j, j+1, j+2] (allocation-free)
-        for (offset_idx, offset) in enumerate(-2:2)
-            sing_idx[offset_idx] = mod1(j + offset + mtheta, mtheta)
-        end
-        # Integrate region of length 2 * dtheta on left/right of singularity
+    # Singular 8-point Gaussian quadrature on row j; rows are disjoint.
+    @inline function singular_row!(j::Int)
+        x_obs, z_obs, theta_obs = x_obs_all[j], z_obs_all[j], theta_grid[j]
+        sing_idx = (
+            mod1(j - 2, mtheta), mod1(j - 1, mtheta), j,
+            mod1(j + 1, mtheta), mod1(j + 2, mtheta)
+        )
         for leftpanel in (true, false)
             gauss_mid = theta_obs + (leftpanel ? -dtheta : dtheta)
-            @inbounds for ig in 1:8 # 8-point Gaussian quadrature
+            @inbounds for ig in 1:8
                 theta_gauss = gauss_mid + GL8.x[ig] * dtheta
                 theta_gauss0 = mod(theta_gauss, 2π)
                 x_gauss = spline_x(theta_gauss0)
@@ -179,34 +161,146 @@ grad_greenfunction is not zeroed since it fills a different block of the
                 dz_dtheta_gauss = d1_spline_z(theta_gauss0)
                 G_n, gradG_n, gradG_0 = green(x_obs, z_obs, x_gauss, z_gauss, dx_dtheta_gauss, dz_dtheta_gauss, n; gamma_prefactor, pn_cache)
 
-                # Get stencil and weight for the Gaussian point
-                s = leftpanel ? stencils_left[ig] : stencils_right[ig]
+                stencil = leftpanel ? stencils_left[ig] : stencils_right[ig]
                 wgauss = GL8.w[ig] * dtheta
 
-                # First type of singularity: 𝒢ⁿ [Chance Phys. Plasmas 1997 2161 eq. 75]
                 if populate_greenfunction
                     if observer isa PlasmaGeometry
-                        # Remove singular behavior by adding on leading-order term
                         G_n += log((theta_obs - theta_gauss)^2) / x_obs
                     end
                     @inbounds for stencil_idx in 1:5
-                        greenfunction[j, sing_idx[stencil_idx]] += G_n * s[stencil_idx] * wgauss
+                        greenfunction[j, sing_idx[stencil_idx]] += G_n * stencil[stencil_idx] * (wgauss * inv_2pi)
                     end
                 end
 
-                # Second type of singularity: 𝒦ⁿ [Chance Phys. Plasmas 1997 2161 eq. 83, 86]
                 @inbounds for stencil_idx in 1:5
-                    grad_greenfunction_block[j, sing_idx[stencil_idx]] += gradG_n * s[stencil_idx] * wgauss
+                    grad_greenfunction_block[j, sing_idx[stencil_idx]] += gradG_n * stencil[stencil_idx] * wgauss
                 end
-                # Subtract off the diverging singular n=0 component
                 grad_greenfunction_block[j, j] -= gradG_0 * wgauss
             end
         end
 
-        # Subtract off analytic singular integral [Chance Phys. Plasmas 1997 2161 eq. 75] if plasma-plasma block
         if populate_greenfunction && observer isa PlasmaGeometry
             @inbounds for stencil_idx in 1:5
-                greenfunction[j, sing_idx[stencil_idx]] -= log_correction_array[stencil_idx] / x_obs
+                greenfunction[j, sing_idx[stencil_idx]] -= log_correction_array[stencil_idx] * inv_2pi / x_obs
+            end
+        end
+        return nothing
+    end
+
+    @inline function simpson_nonself_row!(j::Int)
+        x_obs, z_obs = x_obs_all[j], z_obs_all[j]
+        @inbounds for k in 1:(mtheta-3)
+            isrc = mod1(j + 1 + k, mtheta)
+            G_n, gradG_n, gradG_0 = green(x_obs, z_obs, x_src_all[isrc], z_src_all[isrc], dx_dtheta_grid[isrc], dz_dtheta_grid[isrc], n; gamma_prefactor, pn_cache)
+            wsimpson = dtheta / 3 * ((k == 1 || k == mtheta - 3) ? 1 : (iseven(k) ? 4 : 2))
+            populate_greenfunction && (greenfunction[j, isrc] += G_n * (wsimpson * inv_2pi))
+            grad_greenfunction_block[j, isrc] += gradG_n * wsimpson
+            grad_greenfunction_block[j, j] -= gradG_0 * wsimpson
+        end
+        return nothing
+    end
+
+    if !self_block
+        # Each row owns its output, so the nonsingular and singular phases thread together.
+        # Dynamic scheduling (no :static, no threadid()) remains safe when nested inside outer @threads.
+        if use_threads
+            Threads.@threads for j in 1:mtheta
+                simpson_nonself_row!(j)
+                singular_row!(j)
+            end
+        else
+            for j in 1:mtheta
+                simpson_nonself_row!(j)
+                singular_row!(j)
+            end
+        end
+    else
+        # Phase 1: every unordered pair is evaluated once, producing both ordered contributions.
+        # The diagonal depends on both directions, so accumulate into per-chunk buffers (indexed by
+        # chunk ID, not threadid(), and using default :dynamic scheduling so nested @threads is safe).
+        nt = use_threads ? min(Threads.nthreads(), mtheta) : 1
+        diag_bufs = [zeros(Float64, mtheta) for _ in 1:nt]
+        half = fld(mtheta, 2)
+        maxd = iseven(mtheta) ? half - 1 : half
+
+        @inline function self_pair!(j::Int, d::Int, diag::Vector{Float64})
+            isrc = mod1(j + d, mtheta)
+            k = d - 1
+            krev = mtheta - d - 1
+            w = dtheta / 3 * ((k == 1 || k == mtheta - 3) ? 1 : (iseven(k) ? 4 : 2))
+            wrev = dtheta / 3 * ((krev == 1 || krev == mtheta - 3) ? 1 : (iseven(krev) ? 4 : 2))
+            G_n, cn, c0, cn_rev, c0_rev = _green_self_pair(
+                x_obs_all[j], z_obs_all[j], x_src_all[isrc], z_src_all[isrc],
+                dx_dtheta_grid[isrc], dz_dtheta_grid[isrc], dx_dtheta_grid[j], dz_dtheta_grid[j],
+                n, gamma_prefactor, pn_cache
+            )
+            if populate_greenfunction
+                greenfunction[j, isrc] += G_n * (w * inv_2pi)
+                greenfunction[isrc, j] += G_n * (wrev * inv_2pi)
+            end
+            grad_greenfunction_block[j, isrc] += cn * w
+            grad_greenfunction_block[isrc, j] += cn_rev * wrev
+            diag[j] -= c0 * w
+            diag[isrc] -= c0_rev * wrev
+            return nothing
+        end
+
+        if use_threads
+            Threads.@threads for tid in 1:nt
+                local diag_t = diag_bufs[tid]
+                local j_start = fld((tid - 1) * mtheta, nt) + 1
+                local j_end = fld(tid * mtheta, nt)
+                for j in j_start:j_end
+                    for d in 2:maxd
+                        self_pair!(j, d, diag_t)
+                    end
+                end
+            end
+        else
+            local diag_s = diag_bufs[1]
+            for j in 1:mtheta
+                for d in 2:maxd
+                    self_pair!(j, d, diag_s)
+                end
+            end
+        end
+
+        # Antipodal pairs for even mtheta: one unordered pair covers both ordered cells.
+        if iseven(mtheta) && half >= 2
+            if use_threads
+                nt_half = min(nt, half)
+                Threads.@threads for tid in 1:nt_half
+                    local diag_t = diag_bufs[tid]
+                    local j_start = fld((tid - 1) * half, nt_half) + 1
+                    local j_end = fld(tid * half, nt_half)
+                    for j in j_start:j_end
+                        self_pair!(j, half, diag_t)
+                    end
+                end
+            else
+                for j in 1:half
+                    self_pair!(j, half, diag_bufs[1])
+                end
+            end
+        end
+
+        @inbounds for j in 1:mtheta
+            diag_sum = 0.0
+            for buf in diag_bufs
+                diag_sum += buf[j]
+            end
+            grad_greenfunction_block[j, j] += diag_sum
+        end
+
+        # Phase 2: singular quadrature, one independent row per observer.
+        if use_threads
+            Threads.@threads for j in 1:mtheta
+                singular_row!(j)
+            end
+        else
+            for j in 1:mtheta
+                singular_row!(j)
             end
         end
     end
@@ -221,11 +315,6 @@ grad_greenfunction is not zeroed since it fills a different block of the
     residue = (observer isa WallGeometry) ? 0.0 : (source isa PlasmaGeometry ? 2.0 : -2.0)
     @inbounds for i in 1:mtheta
         grad_greenfunction_block[i, i] += residue
-    end
-
-    # Since we computed 2π𝒢, divide by 2π to get 𝒢
-    if populate_greenfunction
-        greenfunction ./= 2π
     end
 end
 
@@ -330,7 +419,6 @@ function Pn_minus_half_1997(s::Real, n::Int)
 end
 
 function Pn_minus_half_1997!(P::AbstractVector{Float64}, s::Real, n::Int)
-
     P .= 0.0
 
     # n = 0
@@ -340,13 +428,27 @@ function Pn_minus_half_1997!(P::AbstractVector{Float64}, s::Real, n::Int)
         return P
     end
 
-    # n ≥ 1
+    # n ≥ 1: populate all intermediate orders P^0..P^{n+1}
     for i in 1:n
         # Chance 1997 eq.(47)
         P[i+2] = -2 * i * s / sqrt(s^2 - 1) * P[i+1] - (i - 0.5)^2 * P[i]
     end
-
     return P
+end
+
+@inline function _pn_pair_1997(s::Float64, n::Int)
+    y = sqrt(s^2 - 1)
+    p0 = P0_minus_half(s)
+    p1 = P1_minus_half(s)
+    n == 0 && return (p0, p1, p0, p1)
+    pn = p0
+    pp = p1
+    for i in 1:n
+        pm = pn
+        pn = pp
+        pp = -2 * i * s / y * pn - (i - 0.5)^2 * pm
+    end
+    return (p0, p1, pn, pp)
 end
 
 """
@@ -478,12 +580,17 @@ function Pn_minus_half_2007(s::Real, n::Int)
 end
 
 function Pn_minus_half_2007!(P::AbstractVector{Float64}, s::Real, n::Int; pn_cache::PnQuadEntry)
+    p0, p1, pn, pnp1 = _pn_pair_2007(Float64(s), n, pn_cache)
+    P .= 0.0
+    P[1] = p0
+    P[2] = p1
+    n == 0 || (P[end-1] = pn; P[end] = pnp1)
+    return P
+end
 
+@inline function _pn_pair_2007(s::Float64, n::Int, pn_cache::PnQuadEntry)
     # Constants
     pii = 2.0 / π
-
-    # Initialize output array
-    P .= 0.0
 
     # Preliminary computations
     xxq = s * s
@@ -507,10 +614,9 @@ function Pn_minus_half_2007!(P::AbstractVector{Float64}, s::Real, n::Int; pn_cac
     # Base cases: P^0 and P^1
     pn = pii * m1sqrt * K
     pnp = pii * m1sqrti * E
-
-    P[1] = pn  # P^0_{-1/2}
+    p0 = pn
     pp = (pnp - s * pn) / (2.0 * y)
-    P[2] = pp  # P^1_{-1/2}
+    p1 = pp
 
     # Use Gaussian integration if n*rhohat >= 0.1
     if n * rhohat >= 0.1
@@ -541,14 +647,14 @@ function Pn_minus_half_2007!(P::AbstractVector{Float64}, s::Real, n::Int; pn_cac
         pcoef = sqrt((s - 1.0) / (s + 1.0))
         pcoef_n = pcoef^n  # pcoef^(n+1) = pcoef_n · pcoef; reuse to avoid a second pow call
 
-        P[end-1] = pcoef_n * gint * pn_cache.gauss_norm_n    # P^n_{-1/2}
-        P[end] = pcoef_n * pcoef * gintp * pn_cache.gauss_norm_np1  # P^{n+1}_{-1/2}
+        pn = pcoef_n * gint * pn_cache.gauss_norm_n    # P^n_{-1/2}
+        pnp1 = pcoef_n * pcoef * gintp * pn_cache.gauss_norm_np1  # P^{n+1}_{-1/2}
+        # Preserve original P[end-1] = pn aliasing P[2] when n == 1 (avoids cancellation in elliptic P1 near s=1)
+        n == 1 && (p1 = pn)
 
     else
         # Use upward recurrence for small n*rhohat < 0.1
-        if n == 0
-            return P
-        end
+        n == 0 && return (p0, p1, p0, p1)
 
         for i in 1:n
             ak02 = 0.5 - i
@@ -557,11 +663,10 @@ function Pn_minus_half_2007!(P::AbstractVector{Float64}, s::Real, n::Int; pn_cac
             pp = -2.0 * i * s * pn / y - ak02 * ak02 * pm
         end
 
-        P[end-1] = pn   # P^n_{-1/2}
-        P[end] = pp     # P^{n+1}_{-1/2}
+        pnp1 = pp     # P^{n+1}_{-1/2}
     end
 
-    return P
+    return (p0, p1, pn, pnp1)
 end
 
 """
@@ -589,7 +694,7 @@ Port of Fortran `green`.
   - `coupling_n`: 𝒥 ∇'𝒢ⁿ∇'ℒ — Coupling term for mode n
   - `coupling_0`: 1/(2π) 𝒥 ∇'𝒢⁰∇'ℒ — Coupling term for mode 0
 """
-@with_pool pool function green(
+@inline function green(
     x_obs::Float64,
     z_obs::Float64,
     x_source::Float64,
@@ -626,14 +731,7 @@ Port of Fortran `green`.
 
     s = S / R2
 
-    legendre = acquire!(pool, Float64, n + 2)
-    if uselegacygreenfunction
-        Pn_minus_half_1997!(legendre, s, n)
-    else
-        Pn_minus_half_2007!(legendre, s, n; pn_cache)
-    end
-
-    p0, p1, pnp1, pn = @inbounds legendre[1], legendre[2], legendre[end], legendre[end-1]
+    p0, p1, pn, pnp1 = uselegacygreenfunction ? _pn_pair_1997(s, n) : _pn_pair_2007(s, n, pn_cache)
 
     gg = gamma_prefactor / R
     G_n = gg * pn
@@ -648,4 +746,66 @@ Port of Fortran `green`.
     dG_dZ0_R5 = ζ * (S * p0 + fourXmult * p1)
     coupling_0 = -x_source * (dz_dtheta * dG_dX0_R5 - dx_dtheta * dG_dZ0_R5) / R5
     return G_n, coupling_n, coupling_0
+end
+
+"""
+    _green_self_pair(...) -> (G_n, cn_fwd, c0_fwd, cn_rev, c0_rev)
+
+Evaluate both directions of one unordered plasma-plasma pair from a single set of symmetric
+geometric quantities. The scene swaps `D ↔ E`, flips `ζ`, and uses the other point's tangents.
+"""
+@inline function _green_self_pair(
+    x_obs::Float64, z_obs::Float64, x_source::Float64, z_source::Float64,
+    dx_fwd::Float64, dz_fwd::Float64, dx_rev::Float64, dz_rev::Float64,
+    n::Int, gamma_prefactor::Float64, pn_cache::PnQuadEntry
+)
+    x_obs2 = x_obs^2
+    x_source2 = x_source^2
+    x_minus2 = (x_obs - x_source)^2
+    x_multiple = x_obs * x_source
+    ζ = z_obs - z_source
+    ζ2 = ζ^2
+
+    ρ2 = x_minus2 + ζ2
+    R4 = ρ2 * (ρ2 + 4 * x_multiple)
+    R2 = sqrt(R4)
+    R = sqrt(R2)
+    R5 = R4 * R
+
+    S = x_obs2 + x_source2 + ζ2
+    a = x_obs2 - x_source2
+    D = a + ζ2
+    E = ζ2 - a
+    fourXmult = 4 * x_multiple
+    twoXobsD = 2 * x_obs * D
+    xSourceE = x_source * E
+    twoXsourceE = 2 * x_source * E
+    xObsD = x_obs * D
+
+    s = S / R2
+    p0, p1, pn, pnp1 = _pn_pair_2007(s, n, pn_cache)
+
+    gg = gamma_prefactor / R
+    G_n = gg * pn
+    grad_gg = gg / (2π * R4)
+
+    # Forward: observer at x_obs, source at x_source
+    dG_dX = grad_gg * ((n * S * D - x_source * xSourceE) * pn / x_source + twoXobsD * pnp1)
+    dG_dZ = grad_gg * ((2n + 1) * S * pn + fourXmult * pnp1) * ζ
+    coupling_n = -x_source * (dz_fwd * dG_dX - dx_fwd * dG_dZ)
+
+    dG_dX0_R5 = twoXobsD * p1 - xSourceE * p0
+    dG_dZ0_R5 = ζ * (S * p0 + fourXmult * p1)
+    coupling_0 = -x_source * (dz_fwd * dG_dX0_R5 - dx_fwd * dG_dZ0_R5) / R5
+
+    # Reverse: observer at x_source, source at x_obs; D↔E and ζ→-ζ
+    dG_dX_r = grad_gg * ((n * S * E - x_obs * xObsD) * pn / x_obs + twoXsourceE * pnp1)
+    dG_dZ_r = grad_gg * ((2n + 1) * S * pn + fourXmult * pnp1) * (-ζ)
+    coupling_n_r = -x_obs * (dz_rev * dG_dX_r - dx_rev * dG_dZ_r)
+
+    dG_dX0_R5_r = twoXsourceE * p1 - xObsD * p0
+    dG_dZ0_R5_r = (-ζ) * (S * p0 + fourXmult * p1)
+    coupling_0_r = -x_obs * (dz_rev * dG_dX0_R5_r - dx_rev * dG_dZ0_R5_r) / R5
+
+    return G_n, coupling_n, coupling_0, coupling_n_r, coupling_0_r
 end

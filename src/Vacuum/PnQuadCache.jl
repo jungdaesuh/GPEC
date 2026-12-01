@@ -46,7 +46,11 @@ into the package image.
 """
 function reset_caches!()
     @lock _PN_CACHE_LOCK empty!(_PN_CACHE)
-    @lock _SINGULAR_QUAD_LOCK SINGULAR_QUAD_CACHE[] = nothing
+    @lock _SINGULAR_QUAD_LOCK begin
+        SINGULAR_QUAD_CACHE[] = nothing
+        empty!(_SINGULAR_QUAD_DICT)
+    end
+    @lock _KERNEL_WS_LOCK empty!(_KERNEL_WS_CACHE)
     return nothing
 end
 
