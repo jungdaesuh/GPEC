@@ -162,25 +162,36 @@ function _collect_surface_response_background(
 
     for i in eachindex(theta_vals)
         theta = theta_vals[i]
-        f = ntuple(k -> rz[k].nodal_derivs.partials[1, flux_surface_index, i], 4)
-        fx = ntuple(k -> rz[k].nodal_derivs.partials[2, flux_surface_index, i], 4)
-        fy = ntuple(k -> rz[k].nodal_derivs.partials[3, flux_surface_index, i], 4)
-        fxy = ntuple(k -> rz[k].nodal_derivs.partials[4, flux_surface_index, i], 4)
+        f1 = rz[1].nodal_derivs.partials[1, flux_surface_index, i]
+        f2 = rz[2].nodal_derivs.partials[1, flux_surface_index, i]
+        f3 = rz[3].nodal_derivs.partials[1, flux_surface_index, i]
+        f4 = rz[4].nodal_derivs.partials[1, flux_surface_index, i]
+        fx1 = rz[1].nodal_derivs.partials[2, flux_surface_index, i]
+        fx2 = rz[2].nodal_derivs.partials[2, flux_surface_index, i]
+        fx3 = rz[3].nodal_derivs.partials[2, flux_surface_index, i]
+        fx4 = rz[4].nodal_derivs.partials[2, flux_surface_index, i]
+        fy1 = rz[1].nodal_derivs.partials[3, flux_surface_index, i]
+        fy2 = rz[2].nodal_derivs.partials[3, flux_surface_index, i]
+        fy3 = rz[3].nodal_derivs.partials[3, flux_surface_index, i]
+        fy4 = rz[4].nodal_derivs.partials[3, flux_surface_index, i]
+        fxy1 = rz[1].nodal_derivs.partials[4, flux_surface_index, i]
+        fxy2 = rz[2].nodal_derivs.partials[4, flux_surface_index, i]
+        fxy3 = rz[3].nodal_derivs.partials[4, flux_surface_index, i]
+        fxy4 = rz[4].nodal_derivs.partials[4, flux_surface_index, i]
 
-        rho = sqrt(f[1])
-        eta = 2pi * (theta + f[2])
-        ceta = cos(eta)
-        seta = sin(eta)
+        rho = sqrt(f1)
+        eta = 2pi * (theta + f2)
+        seta, ceta = sincos(eta)
         r = plasma_eq.ro + rho * ceta
-        jac = f[4]
+        jac = f4
 
-        rho_psi = fx[1] / (2 * rho)
-        rho_theta = fy[1] / (2 * rho)
-        rho_psitheta = fxy[1] / (2 * rho) - fx[1] * fy[1] / (4 * f[1] * rho)
+        rho_psi = fx1 / (2 * rho)
+        rho_theta = fy1 / (2 * rho)
+        rho_psitheta = fxy1 / (2 * rho) - fx1 * fy1 / (4 * f1 * rho)
 
-        eta_psi = 2pi * fx[2]
-        eta_theta = 2pi * (1 + fy[2])
-        eta_psitheta = 2pi * fxy[2]
+        eta_psi = 2pi * fx2
+        eta_theta = 2pi * (1 + fy2)
+        eta_psitheta = 2pi * fxy2
 
         Rpsi = rho_psi * ceta - rho * seta * eta_psi
         Rtheta = rho_theta * ceta - rho * seta * eta_theta
@@ -201,53 +212,75 @@ function _collect_surface_response_background(
             rho * seta * eta_psi * eta_theta +
             rho * ceta * eta_psitheta
 
-        v = zeros(3, 3)
-        v[1, 1] = fx[1] / (2 * rho * jac)
-        v[1, 2] = fx[2] * 2pi * rho / jac
-        v[1, 3] = fx[3] * r / jac
-        v[2, 1] = fy[1] / (2 * rho * jac)
-        v[2, 2] = (1 + fy[2]) * 2pi * rho / jac
-        v[2, 3] = fy[3] * r / jac
-        v[3, 3] = 2pi * r / jac
+        v11 = fx1 / (2 * rho * jac)
+        v12 = fx2 * 2pi * rho / jac
+        v13 = fx3 * r / jac
+        v21 = fy1 / (2 * rho * jac)
+        v22 = (1 + fy2) * 2pi * rho / jac
+        v23 = fy3 * r / jac
+        v33 = 2pi * r / jac
 
-        w = zeros(3, 3)
-        w[1, 1] = (1 + fy[2]) * (2pi)^2 * rho * r / jac
-        w[1, 2] = -fy[1] * pi * r / (rho * jac)
-        w[2, 1] = -fx[2] * (2pi)^2 * r * rho / jac
-        w[2, 2] = fx[1] * pi * r / (rho * jac)
-        w[3, 1] = (fx[2] * fy[3] - fx[3] * (1 + fy[2])) * 2pi * r * rho / jac
-        w[3, 2] = (fx[3] * fy[1] - fx[1] * fy[3]) * r / (2 * rho * jac)
-        w[3, 3] = 1 / (2pi * r)
+        w11 = (1 + fy2) * (2pi)^2 * rho * r / jac
+        w12 = -fy1 * pi * r / (rho * jac)
+        w21 = -fx2 * (2pi)^2 * r * rho / jac
+        w22 = fx1 * pi * r / (rho * jac)
+        w31 = (fx2 * fy3 - fx3 * (1 + fy2)) * 2pi * r * rho / jac
+        w32 = (fx3 * fy1 - fx1 * fy3) * r / (2 * rho * jac)
+        w33 = 1 / (2pi * r)
 
-        grad_psi = Vector(@view w[1, :])
-        grad_theta = Vector(@view w[2, :])
-        grad_zeta = Vector(@view w[3, :])
+        grad_psi = SVector(w11, w12, 0.0)
+        grad_theta = SVector(w21, w22, 0.0)
+        grad_zeta = SVector(w31, w32, w33)
 
-        v_theta_zeta = Vector(@view v[1, :])
-        v_zeta_psi = Vector(@view v[2, :])
-        v_psi_theta = Vector(@view v[3, :])
+        v_theta_zeta = SVector(v11, v12, v13)
+        v_zeta_psi = SVector(v21, v22, v23)
+        v_psi_theta = SVector(0.0, 0.0, v33)
 
-        B_vec = (v_zeta_psi + q0 .* v_psi_theta) * chi_prime0
+        B_vec = (v_zeta_psi + q0 * v_psi_theta) * chi_prime0
         bsq = dot(B_vec, B_vec)
         gradpsi_sq = dot(grad_psi, grad_psi)
 
-        f0[i, :] .= f
-        fx0[i, :] .= fx
-        fy0[i, :] .= fy
-        fxy0[i, :] .= fxy
+        f0[i, 1] = f1
+        f0[i, 2] = f2
+        f0[i, 3] = f3
+        f0[i, 4] = f4
+        fx0[i, 1] = fx1
+        fx0[i, 2] = fx2
+        fx0[i, 3] = fx3
+        fx0[i, 4] = fx4
+        fy0[i, 1] = fy1
+        fy0[i, 2] = fy2
+        fy0[i, 3] = fy3
+        fy0[i, 4] = fy4
+        fxy0[i, 1] = fxy1
+        fxy0[i, 2] = fxy2
+        fxy0[i, 3] = fxy3
+        fxy0[i, 4] = fxy4
         rho0[i] = rho
         eta0[i] = eta
         r0[i] = r
         gradpsi_sq0[i] = gradpsi_sq
-        h_theta0[i] = fy[3] / (2pi)
+        h_theta0[i] = fy3 / (2pi)
         C_theta[i] = (Rpsitheta * Ztheta - Rtheta * Zpsitheta) / (Rpsi * Ztheta - Rtheta * Zpsi)
-        Iper0[i] = dot(q0 .* grad_theta .- grad_zeta, grad_psi) / gradpsi_sq
+        Iper0[i] = dot(q0 * grad_theta - grad_zeta, grad_psi) / gradpsi_sq
         bsq0[i] = bsq
         jac0[i] = jac
         bdot_theta_phi0[i] = dot(B_vec, v_theta_zeta)
-        v0[i, :, :] .= v
-        v_zeta_psi0[i, :] .= v_zeta_psi
-        v_psi_theta0[i, :] .= v_psi_theta
+        v0[i, 1, 1] = v11
+        v0[i, 1, 2] = v12
+        v0[i, 1, 3] = v13
+        v0[i, 2, 1] = v21
+        v0[i, 2, 2] = v22
+        v0[i, 2, 3] = v23
+        v0[i, 3, 1] = 0.0
+        v0[i, 3, 2] = 0.0
+        v0[i, 3, 3] = v33
+        v_zeta_psi0[i, 1] = v21
+        v_zeta_psi0[i, 2] = v22
+        v_zeta_psi0[i, 3] = v23
+        v_psi_theta0[i, 1] = 0.0
+        v_psi_theta0[i, 2] = 0.0
+        v_psi_theta0[i, 3] = v33
     end
 
     dbsq_dtheta = _periodic_fft_lowpass_derivative(bsq0, theta_vals; nkeep=16)
@@ -293,6 +326,25 @@ function _collect_surface_response_background(
     )
 end
 
+# FFTW plan creation is not thread-safe, so cache one real plan pair per transform length
+# under a lock. Executing a cached plan via `mul!` with per-call buffers is thread-safe.
+const _BALLOONING_FFT_PLAN_LOCK = ReentrantLock()
+const _BALLOONING_FFT_PLAN_CACHE = Dict{Int, Any}()
+
+function _ballooning_fft_plans(n::Int)
+    lock(_BALLOONING_FFT_PLAN_LOCK)
+    try
+        return get!(_BALLOONING_FFT_PLAN_CACHE, n) do
+            (
+                FFTW.plan_rfft(Vector{Float64}(undef, n)),
+                FFTW.plan_irfft(Vector{ComplexF64}(undef, n ÷ 2 + 1), n)
+            )
+        end
+    finally
+        unlock(_BALLOONING_FFT_PLAN_LOCK)
+    end
+end
+
 function _periodic_fft_lowpass_derivative(
     vals::AbstractVector{<:Real},
     xs::AbstractVector{<:Real};
@@ -309,19 +361,35 @@ function _periodic_fft_lowpass_derivative(
         throw(ArgumentError("Periodic grid must span a positive interval"))
     end
 
-    coeffs = FFTW.fft(ComplexF64.(vals[1:n]))
-    deriv_coeffs = zeros(ComplexF64, n)
     maxmode = min(nkeep, fld(n, 2))
+    rplan, irplan = _ballooning_fft_plans(n)
+
+    in_buf = Vector{Float64}(undef, n)
+    coeffs = Vector{ComplexF64}(undef, n ÷ 2 + 1)
+    out_buf = Vector{Float64}(undef, n)
 
     @inbounds for j in 1:n
-        mode = j <= div(n, 2) + 1 ? j - 1 : j - 1 - n
-        if abs(mode) <= maxmode
-            deriv_coeffs[j] = (im * 2pi * mode / period) * coeffs[j]
+        in_buf[j] = Float64(vals[j])
+    end
+    mul!(coeffs, rplan, in_buf)
+
+    @inbounds for j in eachindex(coeffs)
+        mode = j - 1
+        if mode == 0 || mode > maxmode
+            coeffs[j] = 0.0 + 0.0im
+        else
+            coeffs[j] *= im * (2pi * mode / period)
         end
     end
 
-    deriv = real.(FFTW.ifft(deriv_coeffs))
-    return vcat(deriv, deriv[1])
+    # The complex-FFT reference drops the purely imaginary Nyquist derivative term
+    # when taking the real part, so zero that bin explicitly for even transform lengths.
+    if iseven(n)
+        coeffs[n ÷ 2 + 1] = 0.0 + 0.0im
+    end
+
+    mul!(out_buf, irplan, coeffs)
+    return vcat(out_buf, out_buf[1])
 end
 
 function _calculate_i_per_perturbed(
@@ -383,16 +451,38 @@ function _ballooning_theta_scale(
     return theta_scale > 0.0 ? theta_scale : fallback
 end
 
-function prepare_ballooning_coefficients(
-    flux_surface_index::Int,
-    plasma_eq::Equilibrium.PlasmaEquilibrium;
-    corr_qprime::Float64=0.0,
-    corr_pprime::Float64=0.0,
-    theta_k::Float64=0.0
-)
-    mtheta = length(plasma_eq.rzphi_ys) - 1
-    theta_grid = Vector(plasma_eq.rzphi_ys)
+struct BallooningSurfaceBase
+    theta_grid::Vector{Float64}
+    theta_min::Float64
+    theta_period::Float64
+    theta_k_wrapped::Float64
+    theta_k_reference::Float64
+    q0::Float64
+    q0prime::Float64
+    p0prime::Float64
+    two_pi_f0::Float64
+    chi_prime0::Float64
+    bsq::Vector{Float64}
+    gradpsi_sq0::Vector{Float64}
+    jac_arr::Vector{Float64}
+    jac_chiprime::Vector{Float64}
+    jac_psi::Vector{Float64}
+    bsq_psi::Vector{Float64}
+    kappas::Vector{Float64}
+    i_per0_shifted::Vector{Float64}
+    i_per0_thetak_shift::Float64
+    kappaw_periodic_base::Vector{Float64}
+    i_per_P_shifted::Vector{Float64}
+    i_per_q_shifted::Vector{Float64}
+end
 
+function _build_ballooning_surface_base(
+    flux_surface_index::Int,
+    plasma_eq::Equilibrium.PlasmaEquilibrium,
+    theta_k::Float64;
+    need_perturb_basis::Bool=true
+)
+    theta_grid = Vector{Float64}(plasma_eq.rzphi_ys)
     bg = _collect_surface_response_background(flux_surface_index, plasma_eq, theta_grid)
 
     theta_min = theta_grid[1]
@@ -409,121 +499,165 @@ function prepare_ballooning_coefficients(
     i_per0_shifted = bg.Iper0 .- i_per0_theta_k
 
     two_pi_f = bg.two_pi_f0
-    pressure_gradient = bg.p0prime
     q = bg.q0
     q_derivative = bg.q0prime
     chi_prime = bg.chi_prime0
-
     bsq = bg.bsq0
-    jac_arr_loop1 = bg.jac0
-    jac_psi_loop1 = zeros(mtheta + 1)
-    bsq_psi_loop1 = zeros(mtheta + 1)
-    bdot_theta_phi_loop1 = bg.bdot_theta_phi0
+    jac_arr = bg.jac0
+    mtheta = length(theta_grid) - 1
 
-    for itheta in 0:mtheta
+    jac_psi = Vector{Float64}(undef, mtheta + 1)
+    bsq_psi = Vector{Float64}(undef, mtheta + 1)
+
+    @inbounds for itheta in 0:mtheta
         idx = itheta + 1
-        jac_psi_loop1[idx] = bg.fx0[idx, 4]
-        drfac_dp = bg.fx0[idx, 1] / (2 * bg.rho0[idx])
+        jp = bg.fx0[idx, 4]
+        jac_psi[idx] = jp
+        jac0 = bg.jac0[idx]
+        rho0 = bg.rho0[idx]
+        drfac_dp = bg.fx0[idx, 1] / (2 * rho0)
         eta_dp = 2pi * bg.fx0[idx, 2]
-        dr_dp = drfac_dp * cos(bg.eta0[idx]) - bg.rho0[idx] * sin(bg.eta0[idx]) * eta_dp
+        dr_dp = drfac_dp * cos(bg.eta0[idx]) - rho0 * sin(bg.eta0[idx]) * eta_dp
 
         dv21_dp =
-            (bg.fxy0[idx, 1] / (2 * bg.rho0[idx]) - bg.fx0[idx, 1] * bg.fy0[idx, 1] / (4 * bg.f0[idx, 1] * bg.rho0[idx])) / bg.jac0[idx] -
-            bg.v0[idx, 2, 1] * jac_psi_loop1[idx] / bg.jac0[idx]
-        dv22_dp = (bg.fxy0[idx, 2] * 2pi * bg.rho0[idx] + (1 + bg.fy0[idx, 2]) * 2pi * drfac_dp) / bg.jac0[idx] - bg.v0[idx, 2, 2] * jac_psi_loop1[idx] / bg.jac0[idx]
-        dv23_dp = (bg.fxy0[idx, 3] * bg.r0[idx] + bg.fy0[idx, 3] * dr_dp) / bg.jac0[idx] - bg.v0[idx, 2, 3] * jac_psi_loop1[idx] / bg.jac0[idx]
-        dv33_dp = (2pi * dr_dp) / bg.jac0[idx] - bg.v0[idx, 3, 3] * jac_psi_loop1[idx] / bg.jac0[idx]
+            (bg.fxy0[idx, 1] / (2 * rho0) - bg.fx0[idx, 1] * bg.fy0[idx, 1] / (4 * bg.f0[idx, 1] * rho0)) / jac0 -
+            bg.v0[idx, 2, 1] * jp / jac0
+        dv22_dp = (bg.fxy0[idx, 2] * 2pi * rho0 + (1 + bg.fy0[idx, 2]) * 2pi * drfac_dp) / jac0 - bg.v0[idx, 2, 2] * jp / jac0
+        dv23_dp = (bg.fxy0[idx, 3] * bg.r0[idx] + bg.fy0[idx, 3] * dr_dp) / jac0 - bg.v0[idx, 2, 3] * jp / jac0
+        dv33_dp = (2pi * dr_dp) / jac0 - bg.v0[idx, 3, 3] * jp / jac0
 
-        grad_theta_dp = [dv21_dp, dv22_dp, dv23_dp]
-        grad_zeta_dp = [0.0, 0.0, dv33_dp]
-        dbase_dp = grad_theta_dp + q * grad_zeta_dp + q_derivative * (@view bg.v0[idx, 3, :])
+        dbase_dp = SVector(
+            dv21_dp + q_derivative * bg.v0[idx, 3, 1],
+            dv22_dp + q_derivative * bg.v0[idx, 3, 2],
+            dv23_dp + q * dv33_dp + q_derivative * bg.v0[idx, 3, 3]
+        )
         dB_dp = dbase_dp * chi_prime
-        bsq_psi_loop1[idx] = 2 * dot((@view bg.v_zeta_psi0[idx, :]) .+ q .* (@view bg.v_psi_theta0[idx, :]), dB_dp) * chi_prime
+        v_zeta_psi = SVector(bg.v_zeta_psi0[idx, 1], bg.v_zeta_psi0[idx, 2], bg.v_zeta_psi0[idx, 3])
+        v_psi_theta = SVector(bg.v_psi_theta0[idx, 1], bg.v_psi_theta0[idx, 2], bg.v_psi_theta0[idx, 3])
+        bsq_psi[idx] = 2 * dot(v_zeta_psi + q * v_psi_theta, dB_dp) * chi_prime
     end
 
     bmag = sqrt.(bsq)
-    kappaw_periodic = zeros(mtheta + 1)
-
-    spl1_vals = jac_arr_loop1 .* bdot_theta_phi_loop1 ./ bmag
+    spl1_vals = jac_arr .* bg.bdot_theta_phi0 ./ bmag
     spl1_deriv = _periodic_fft_lowpass_derivative(spl1_vals, theta_grid; nkeep=32)
 
-    cell1 = -(jac_psi_loop1 ./ jac_arr_loop1 .+ 0.5 .* bsq_psi_loop1 ./ bsq) ./ chi_prime
-    cell2 = spl1_deriv ./ (jac_arr_loop1 .* bmag)
-    cell3 = two_pi_f .* q_derivative ./ (bsq .* jac_arr_loop1)
+    cell1 = -(jac_psi ./ jac_arr .+ 0.5 .* bsq_psi ./ bsq) ./ chi_prime
+    cell2 = spl1_deriv ./ (jac_arr .* bmag)
+    cell3 = two_pi_f .* q_derivative ./ (bsq .* jac_arr)
+    kappaw_periodic_base = cell1 .+ cell2 .+ cell3
+    jac_chiprime = jac_arr ./ chi_prime
 
-    kappaw_periodic .= cell1 .+ cell2 .+ cell3
-
-    pressure_gradient += corr_pprime
-    q_derivative += corr_qprime
-    i_per_perturbed = _calculate_i_per_perturbed(
-        bg,
-        theta_grid,
-        corr_qprime,
-        corr_pprime;
-        theta_k=theta_k_wrapped
-    )
-
-    nabla_beta_sq_b_sq_periodic = zeros(mtheta + 1)
-    nabla_beta_sq_b_sq_peculiar_1st = zeros(mtheta + 1)
-    nabla_beta_sq_b_sq_peculiar_2nd = zeros(mtheta + 1)
-    jac_chiprime = zeros(mtheta + 1)
-    pprime_chiprime = fill(pressure_gradient / chi_prime, mtheta + 1)
-
-    for itheta in 0:mtheta
-        grad_psi_sq = bg.gradpsi_sq0[itheta+1]
-        i_per_val = i_per0_shifted[itheta+1]
-        i_per_total = i_per_val + i_per_perturbed[itheta+1]
-
-        term1 = 1.0 / (chi_prime^2 * grad_psi_sq)
-        term2_factor = grad_psi_sq / bsq[itheta+1]
-
-        nabla_beta_sq_b_sq_periodic[itheta+1] = term1 + term2_factor * (i_per_total^2 - 2.0 * theta_k_reference * q_derivative * i_per_total + (theta_k_reference * q_derivative)^2)
-        nabla_beta_sq_b_sq_peculiar_1st[itheta+1] = term2_factor * (2.0 * q_derivative * i_per_total - 2.0 * theta_k_reference * q_derivative^2)
-        nabla_beta_sq_b_sq_peculiar_2nd[itheta+1] = term2_factor * (q_derivative^2)
-
-        jac_chiprime[itheta+1] = jac_arr_loop1[itheta+1] / chi_prime
+    if need_perturb_basis
+        i_per_P_shifted = _calculate_i_per_perturbed(bg, theta_grid, 0.0, 1.0; theta_k=theta_k_wrapped)
+        i_per_q_shifted = _calculate_i_per_perturbed(bg, theta_grid, 1.0, 0.0; theta_k=theta_k_wrapped)
+    else
+        i_per_P_shifted = Float64[]
+        i_per_q_shifted = Float64[]
     end
 
-    kappas = bg.kappas0
-    kappaw_periodic .+= -kappas .* i_per_perturbed .+ (theta_k_reference .* q_derivative .+ i_per0_thetak_shift) .* kappas
-    kappaw_secular = q_derivative .* kappas
+    return BallooningSurfaceBase(
+        theta_grid,
+        theta_min,
+        theta_period,
+        theta_k_wrapped,
+        theta_k_reference,
+        bg.q0,
+        bg.q0prime,
+        bg.p0prime,
+        bg.two_pi_f0,
+        bg.chi_prime0,
+        bg.bsq0,
+        bg.gradpsi_sq0,
+        bg.jac0,
+        jac_chiprime,
+        jac_psi,
+        bsq_psi,
+        bg.kappas0,
+        i_per0_shifted,
+        i_per0_thetak_shift,
+        kappaw_periodic_base,
+        i_per_P_shifted,
+        i_per_q_shifted
+    )
+end
 
-    # Spline only the 7 coefficients the ODE RHS reads; bsq and sigma feed d0bar only.
-    bf_fs = zeros(mtheta + 1, 7)
-    bf_fs[:, 1] = nabla_beta_sq_b_sq_periodic
-    bf_fs[:, 2] = nabla_beta_sq_b_sq_peculiar_1st
-    bf_fs[:, 3] = nabla_beta_sq_b_sq_peculiar_2nd
-    bf_fs[:, 4] = kappaw_periodic
-    bf_fs[:, 5] = kappaw_secular
-    bf_fs[:, 6] = jac_chiprime
-    bf_fs[:, 7] = pprime_chiprime
+function _prepare_ballooning_coefficients(
+    base::BallooningSurfaceBase;
+    corr_qprime::Float64=0.0,
+    corr_pprime::Float64=0.0,
+    compute_di::Bool=true,
+    bf_fs_buf=nothing,
+    n0_fs_buf=nothing
+)
+    theta_grid = base.theta_grid
+    mtheta = length(theta_grid) - 1
+    chi_prime = base.chi_prime0
+    two_pi_f = base.two_pi_f0
+    q_derivative = base.q0prime + corr_qprime
+    pressure_gradient = base.p0prime + corr_pprime
+    theta_k_reference = base.theta_k_reference
+    theta_k_shift = base.i_per0_thetak_shift
+
+    bsq = base.bsq
+    jac_chiprime = base.jac_chiprime
+    kappas = base.kappas
+    i_per0_shifted = base.i_per0_shifted
+    kappaw_base = base.kappaw_periodic_base
+    i_per_P = base.i_per_P_shifted
+    i_per_q = base.i_per_q_shifted
+    use_perturb_basis = !isempty(i_per_P)
+    pprime_chiprime = pressure_gradient / chi_prime
+
+    bf_fs = bf_fs_buf === nothing ? Matrix{Float64}(undef, mtheta + 1, 7) : bf_fs_buf
+
+    @inbounds for itheta in 0:mtheta
+        idx = itheta + 1
+        grad_psi_sq = base.gradpsi_sq0[idx]
+        i_per_val = i_per0_shifted[idx]
+        i_per_perturbed = use_perturb_basis ? corr_pprime * i_per_P[idx] + corr_qprime * i_per_q[idx] : 0.0
+        i_per_total = i_per_val + i_per_perturbed
+
+        term1 = 1.0 / (chi_prime^2 * grad_psi_sq)
+        term2_factor = grad_psi_sq / bsq[idx]
+
+        bf_fs[idx, 1] = term1 + term2_factor * (i_per_total^2 - 2.0 * theta_k_reference * q_derivative * i_per_total + (theta_k_reference * q_derivative)^2)
+        bf_fs[idx, 2] = term2_factor * (2.0 * q_derivative * i_per_total - 2.0 * theta_k_reference * q_derivative^2)
+        bf_fs[idx, 3] = term2_factor * (q_derivative^2)
+        bf_fs[idx, 4] = kappaw_base[idx] - kappas[idx] * i_per_perturbed + (theta_k_reference * q_derivative + theta_k_shift) * kappas[idx]
+        bf_fs[idx, 5] = q_derivative * kappas[idx]
+        bf_fs[idx, 6] = jac_chiprime[idx]
+        bf_fs[idx, 7] = pprime_chiprime
+    end
 
     theta_scale = _ballooning_theta_scale(
-        nabla_beta_sq_b_sq_periodic,
-        nabla_beta_sq_b_sq_peculiar_1st,
-        nabla_beta_sq_b_sq_peculiar_2nd
+        @view(bf_fs[:, 1]),
+        @view(bf_fs[:, 2]),
+        @view(bf_fs[:, 3])
     )
     theta_max = min(BALLOONING_THETA_MAX_CAP, BALLOONING_THETA_SCALE_MULTIPLIER * theta_scale)
 
-    sigma = .-(two_pi_f .* pressure_gradient .* q_derivative) ./ (chi_prime^2 .* bsq)
+    di = NaN
+    if compute_di
+        n0_fs = n0_fs_buf === nothing ? Matrix{Float64}(undef, mtheta + 1, 4) : n0_fs_buf
+        @inbounds for itheta in 0:mtheta
+            idx = itheta + 1
+            nb2 = bf_fs[idx, 3]
+            jc = bf_fs[idx, 6]
+            pp = bf_fs[idx, 7]
+            kp = bf_fs[idx, 4]
+            sigma = -(two_pi_f * pressure_gradient * q_derivative) / (chi_prime^2 * bsq[idx])
+            m0_12 = jc / nb2
+            m0_21 = -2.0 * jc * pp * kp
+            n0_fs[idx, 1] = 0.5 + m0_12 * sigma
+            n0_fs[idx, 2] = m0_12
+            n0_fs[idx, 3] = m0_21 - sigma - m0_12 * sigma^2
+            n0_fs[idx, 4] = -0.5 - m0_12 * sigma
+        end
 
-    m0_12 = jac_chiprime ./ nabla_beta_sq_b_sq_peculiar_2nd
-    m0_21 = -2.0 .* jac_chiprime .* pprime_chiprime .* kappaw_periodic
-
-    n0_fs = zeros(mtheta + 1, 4)
-    n0_fs[:, 1] = 0.5 .+ m0_12 .* sigma
-    n0_fs[:, 2] = m0_12
-    n0_fs[:, 3] = m0_21 .- sigma .- m0_12 .* sigma .^ 2
-    n0_fs[:, 4] = -0.5 .- m0_12 .* sigma
-
-    @views n0_fs[end, :] .= n0_fs[1, :]
-    n0_int = FastInterpolations.integrate(cubic_interp(theta_grid, Series(n0_fs); bc=PeriodicBC()))
-
-    d0bar = zeros(2, 2)
-    d0bar[1, 1] = n0_int[1]
-    d0bar[1, 2] = n0_int[2]
-    d0bar[2, 1] = n0_int[3]
-    d0bar[2, 2] = n0_int[4]
+        @views n0_fs[end, :] .= n0_fs[1, :]
+        n0_int = FastInterpolations.integrate(cubic_interp(theta_grid, Series(n0_fs); bc=PeriodicBC()))
+        di = n0_int[1] * n0_int[4] - n0_int[2] * n0_int[3]
+    end
 
     @views bf_fs[end, :] .= bf_fs[1, :]
     ode_coefficient_spline = (
@@ -534,8 +668,54 @@ function prepare_ballooning_coefficients(
 
     return (
         ode_coefficient_spline=ode_coefficient_spline,
-        di=det(d0bar),
+        di=di,
         theta_grid=theta_grid
+    )
+end
+
+function _ballooning_delta_prime(
+    base::BallooningSurfaceBase;
+    corr_qprime::Float64=0.0,
+    corr_pprime::Float64=0.0,
+    theta_k::Float64=0.0,
+    compute_di::Bool=true,
+    bf_fs_buf=nothing,
+    n0_fs_buf=nothing
+)
+    coeff_data = _prepare_ballooning_coefficients(
+        base;
+        corr_qprime=corr_qprime,
+        corr_pprime=corr_pprime,
+        compute_di=compute_di,
+        bf_fs_buf=bf_fs_buf,
+        n0_fs_buf=n0_fs_buf
+    )
+    delta_prime = integrate_ballooning_ode(
+        coeff_data.ode_coefficient_spline;
+        theta_k=theta_k
+    ).value
+
+    return (delta_prime=delta_prime, di=coeff_data.di)
+end
+
+function prepare_ballooning_coefficients(
+    flux_surface_index::Int,
+    plasma_eq::Equilibrium.PlasmaEquilibrium;
+    corr_qprime::Float64=0.0,
+    corr_pprime::Float64=0.0,
+    theta_k::Float64=0.0
+)
+    base = _build_ballooning_surface_base(
+        flux_surface_index,
+        plasma_eq,
+        theta_k;
+        need_perturb_basis=(corr_pprime != 0.0 || corr_qprime != 0.0)
+    )
+    return _prepare_ballooning_coefficients(
+        base;
+        corr_qprime=corr_qprime,
+        corr_pprime=corr_pprime,
+        compute_di=true
     )
 end
 
@@ -605,19 +785,19 @@ function ballooning_delta_prime(
     corr_pprime::Float64=0.0,
     theta_k::Float64=0.0
 )
-    coeff_data = prepare_ballooning_coefficients(
+    base = _build_ballooning_surface_base(
         psi_idx,
-        plasma_eq;
+        plasma_eq,
+        theta_k;
+        need_perturb_basis=(corr_pprime != 0.0 || corr_qprime != 0.0)
+    )
+    return _ballooning_delta_prime(
+        base;
         corr_qprime=corr_qprime,
         corr_pprime=corr_pprime,
-        theta_k=theta_k
+        theta_k=theta_k,
+        compute_di=true
     )
-    delta_prime = integrate_ballooning_ode(
-        coeff_data.ode_coefficient_spline;
-        theta_k=theta_k
-    ).value
-
-    return (delta_prime=delta_prime, di=coeff_data.di)
 end
 
 """
@@ -644,23 +824,38 @@ function scan_delta_prime_map(
     delta_prime_map = fill(NaN, length(s_scales_f), length(alpha_scales_f))
     di_map = fill(NaN, length(s_scales_f), length(alpha_scales_f))
 
+    base = try
+        _build_ballooning_surface_base(psi_idx, plasma_eq, theta_k; need_perturb_basis=true)
+    catch err
+        verbose && @warn "s-alpha scan base failed" psi_idx exception=err
+        nothing
+    end
+    bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
+    n0_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 4)
+
     for is in eachindex(s_scales_f), ia in eachindex(alpha_scales_f)
         corr_qprime = ref.qprime_norm_ref * (s_scales_f[is] - 1.0)
         corr_pprime = ref.pprime_norm_ref * (alpha_scales_f[ia] - 1.0)
 
-        result = try
-            ballooning_delta_prime(
-                psi_idx,
-                plasma_eq;
-                corr_qprime=corr_qprime,
-                corr_pprime=corr_pprime,
-                theta_k=theta_k
-            )
-        catch err
-            if verbose
-                @warn "s-alpha scan point failed" psi_idx is ia err
-            end
+        result = if base === nothing
             nothing
+        else
+            try
+                _ballooning_delta_prime(
+                    base;
+                    corr_qprime=corr_qprime,
+                    corr_pprime=corr_pprime,
+                    theta_k=theta_k,
+                    compute_di=true,
+                    bf_fs_buf=bf_fs_buf,
+                    n0_fs_buf=n0_fs_buf
+                )
+            catch err
+                if verbose
+                    @warn "s-alpha scan point failed" psi_idx is ia err
+                end
+                nothing
+            end
         end
 
         if result !== nothing
@@ -713,18 +908,30 @@ function ballooning_alpha_crossings(
 )
     ref = salpha_reference(psi_idx, plasma_eq)
 
+    base = try
+        _build_ballooning_surface_base(psi_idx, plasma_eq, theta_k; need_perturb_basis=true)
+    catch
+        nothing
+    end
+    bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
+
     # Δ' vs α scaling at fixed shear; a failed evaluation (extreme corrections) returns NaN and is not a crossing.
     delta_at(scale) =
-        try
-            ballooning_delta_prime(
-                psi_idx,
-                plasma_eq;
-                corr_qprime=0.0,
-                corr_pprime=ref.pprime_norm_ref * (scale - 1.0),
-                theta_k=theta_k
-            ).delta_prime
-        catch
+        if base === nothing
             NaN
+        else
+            try
+                _ballooning_delta_prime(
+                    base;
+                    corr_qprime=0.0,
+                    corr_pprime=ref.pprime_norm_ref * (scale - 1.0),
+                    theta_k=theta_k,
+                    compute_di=false,
+                    bf_fs_buf=bf_fs_buf
+                ).delta_prime
+            catch
+                NaN
+            end
         end
 
     samples = collect(range(0.0, max_alpha_scale; length=n_scan + 1))
@@ -825,9 +1032,11 @@ function ballooning_alpha_boundary(
     Threads.@threads :greedy for i in 1:npsi
         _in_ballooning_scan_window(xs[i], xs[end], psi_window) || continue
         try
-            alpha[i] = salpha_reference(i, plasma_eq).alpha_ref
-            alpha_critical[i] = critical_ballooning_alpha(i, plasma_eq;
-                theta_k=theta_k, n_scan=n_scan, max_alpha_scale=max_alpha_scale, tol=tol).alpha_crit
+            cr = ballooning_alpha_crossings(i, plasma_eq;
+                theta_k=theta_k, n_scan=n_scan, max_alpha_scale=max_alpha_scale, tol=tol,
+                max_crossings=1)
+            alpha[i] = cr.reference.alpha_ref
+            isempty(cr.alphas) || (alpha_critical[i] = cr.alphas[1])
         catch err
             if verbose
                 @warn "ballooning alpha boundary failed" psi_idx = i exception = err
@@ -930,18 +1139,30 @@ function ballooning_qprime_crossings(
 )
     ref = salpha_reference(psi_idx, plasma_eq)
 
+    base = try
+        _build_ballooning_surface_base(psi_idx, plasma_eq, theta_k; need_perturb_basis=true)
+    catch
+        nothing
+    end
+    bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
+
     # Δ' vs q' scaling at the experimental pressure gradient; a failed evaluation returns NaN and is not a crossing.
     delta_at(scale) =
-        try
-            ballooning_delta_prime(
-                psi_idx,
-                plasma_eq;
-                corr_qprime=ref.qprime_norm_ref * (scale - 1.0),
-                corr_pprime=0.0,
-                theta_k=theta_k
-            ).delta_prime
-        catch
+        if base === nothing
             NaN
+        else
+            try
+                _ballooning_delta_prime(
+                    base;
+                    corr_qprime=ref.qprime_norm_ref * (scale - 1.0),
+                    corr_pprime=0.0,
+                    theta_k=theta_k,
+                    compute_di=false,
+                    bf_fs_buf=bf_fs_buf
+                ).delta_prime
+            catch
+                NaN
+            end
         end
 
     samples = collect(range(max_qprime_scale, min_qprime_scale; length=n_scan + 1))
@@ -1110,7 +1331,7 @@ function integrate_ballooning_ode(ode_coefficient_spline; theta_k::Float64=0.0, 
     itp = ode_coefficient_spline.itp
     theta_min = first(ode_coefficient_spline.xs)
     theta_period = last(ode_coefficient_spline.xs) - theta_min
-    ode_params = (itp=itp, coeffs=zeros(Float64, length(itp(theta_min))), theta_min=theta_min, theta_period=theta_period, hint=Ref(1))
+    ode_params = (itp=itp, coeffs=Vector{Float64}(undef, 7), theta_min=theta_min, theta_period=theta_period, hint=Ref(1))
 
     # Only the endpoint log-derivative is used, so don't store the full trajectory or build dense output.
     problem_left = ODEProblem(
