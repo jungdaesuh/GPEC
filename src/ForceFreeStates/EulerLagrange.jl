@@ -18,8 +18,8 @@ working (Jacobian) coordinate (see `power_norm_matrix!`).
     numpert_total::Int
     N_edge::Int
 
-    # Vacuum matrix spline and evaluation infrastructure
-    wvmat::CubicSeriesInterpolant{Float64,ComplexF64} = _empty_series_interp_complex(numpert_total^2)
+    # Vacuum matrix spline and evaluation infrastructure; built only when an edge scan runs
+    wvmat::Union{Nothing,CubicSeriesInterpolant{Float64,ComplexF64}} = nothing
     wv_hint::Base.RefValue{Int} = Ref(1)
 
     # Scan results; NaN where the wp solve was singular
@@ -256,48 +256,54 @@ must be a `Forward`, whose settings it reads; `verbose` overrides `intr.verbose`
 function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, intr::ForceFreeStatesInternal;
     verbose::Bool=intr.verbose)
 
-    odet = OdeState(intr.numpert_total, ctrl.algorithm.numsteps_init, ctrl.algorithm.numunorms_init, intr.msing)
-    initialize_el_at_axis!(odet, ctrl, mats, equil.profiles, intr)
+    return Utilities.with_blas_threads(1) do
+        # Start small and grow geometrically; kinetic runs never write ca_l/ca_r.
+        init_steps = min(ctrl.algorithm.numsteps_init, 256)
+        init_unorms = min(ctrl.algorithm.numunorms_init, 32)
+        msing_alloc = ctrl.kinetic !== nothing ? 0 : intr.msing
+        odet = OdeState(intr.numpert_total, init_steps, init_unorms, msing_alloc)
+        initialize_el_at_axis!(odet, ctrl, mats, equil.profiles, intr)
 
-    chunks = chunk_el_integration_bounds(odet, ctrl, intr)
-    bases = ctrl.kinetic === nothing ? asymptotic_bases(chunks, ctrl, equil, mats, intr) : nothing
+        chunks = chunk_el_integration_bounds(odet, ctrl, intr)
+        bases = ctrl.kinetic === nothing ? asymptotic_bases(chunks, ctrl, equil, mats, intr) : nothing
 
-    if verbose
-        @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" equil.profiles.q_spline(odet.psifac)))"
-    end
-
-    for chunk in chunks
-        integrate_el_region!(odet, ctrl, equil, mats, intr, chunk)
         if verbose
-            @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" odet.q)),  steps = $(odet.total_steps)"
+            @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" equil.profiles.q_spline(odet.psifac)))"
         end
 
-        # Cross a singular surface after integration if this chunk requires it
-        if chunk.needs_crossing
-            if ctrl.kinetic !== nothing
-                cross_kinetic_singular_surf!(odet, ctrl, equil, mats, intr, chunk.ising)
-            else
-                cross_ideal_singular_surf!(odet, ctrl, equil, intr, chunk.ising, bases[chunk.ising])
+        for chunk in chunks
+            integrate_el_region!(odet, ctrl, equil, mats, intr, chunk)
+            if verbose
+                @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" odet.q)),  steps = $(odet.total_steps)"
+            end
+
+            # Cross a singular surface after integration if this chunk requires it
+            if chunk.needs_crossing
+                if ctrl.kinetic !== nothing
+                    cross_kinetic_singular_surf!(odet, ctrl, equil, mats, intr, chunk.ising)
+                else
+                    cross_ideal_singular_surf!(odet, ctrl, equil, intr, chunk.ising, bases[chunk.ising])
+                end
             end
         end
+
+        # `odet.step` points one past the last stored step; trim unused storage
+        odet.step -= 1
+        trim_storage!(odet)
+
+        scan_edge_dW!(odet, ctrl, equil, mats, intr; verbose)
+
+        if verbose
+            @info "Evaluating fixed-boundary stability criterion"
+        end
+        odet.nzero = evaluate_stability_criterion!(odet, equil.profiles)
+
+        # Undo Gaussian reduction to get true solution vectors
+        transform_u!(odet, intr)
+        bases === nothing || fill_crossings!(odet, bases, crossing_fill_fractions(ctrl), equil, intr)
+
+        return odet, nothing
     end
-
-    # `odet.step` points one past the last stored step; trim unused storage
-    odet.step -= 1
-    trim_storage!(odet)
-
-    scan_edge_dW!(odet, ctrl, equil, mats, intr; verbose)
-
-    if verbose
-        @info "Evaluating fixed-boundary stability criterion"
-    end
-    odet.nzero = evaluate_stability_criterion!(odet, equil.profiles)
-
-    # Undo Gaussian reduction to get true solution vectors
-    transform_u!(odet, intr)
-    bases === nothing || fill_crossings!(odet, bases, crossing_fill_fractions(ctrl), equil, intr)
-
-    return odet, nothing
 end
 
 """
@@ -773,7 +779,9 @@ the previous reduction's pivot order. Errors if any norm is zero. Port of Fortra
 """
 function compute_solution_norms!(u::Array{ComplexF64,3}, odet::OdeState, ctrl::ForceFreeStatesControl, intr::ForceFreeStatesInternal, sing_flag::Bool)
 
-    odet.unorm .= norm.(eachcol(u[:, :, 1]))
+    @inbounds for j in axes(u, 2)
+        odet.unorm[j] = norm(@view u[:, j, 1])
+    end
     if minimum(odet.unorm) == 0
         jmax = argmin(odet.unorm)
         error("One of the first solution vector norms unorm(1,$jmax) = 0")
@@ -800,14 +808,32 @@ function compute_solution_norms!(u::Array{ComplexF64,3}, odet::OdeState, ctrl::F
     end
 end
 
-# Advance to the next slot of the reduction record; once the storage is full the last slot is reused.
+# Advance to the next slot of the reduction record, growing its storage geometrically as needed.
 function next_fixup!(odet::OdeState, ctrl::ForceFreeStatesControl)
-    if odet.ifix < ctrl.algorithm.numunorms_init
-        odet.ifix += 1
-    else
-        @warn "unorm storage reached, no longer saving fixfac data. Stability outputs and unorming will be correct, but cannot reconstruct `u`. \n
-        Increase `numunorms_init` if needed. Automatic resizing will be added in a future version."
+    if odet.ifix >= size(odet.fixfac, 3)
+        oldcap = size(odet.fixfac, 3)
+        newcap = max(2 * oldcap, 32)
+        N = odet.numpert_total
+        fixfac = zeros(ComplexF64, N, N, newcap)
+        index = zeros(Int, N, newcap)
+        sing_flag = falses(newcap)
+        zeroed_idx = [Int[] for _ in 1:newcap]
+        fixstep = zeros(Int64, newcap)
+        @views fixfac[:, :, 1:oldcap] .= odet.fixfac
+        @views index[:, 1:oldcap] .= odet.index
+        @views sing_flag[1:oldcap] .= odet.sing_flag
+        @views fixstep[1:oldcap] .= odet.fixstep
+        for i in 1:oldcap
+            zeroed_idx[i] = odet.zeroed_idx[i]
+        end
+        odet.fixfac = fixfac
+        odet.index = index
+        odet.sing_flag = sing_flag
+        odet.zeroed_idx = zeroed_idx
+        odet.fixstep = fixstep
     end
+    odet.ifix += 1
+    return odet.ifix
 end
 
 """
@@ -833,7 +859,14 @@ function apply_gaussian_reduction!(u::Array{ComplexF64,3}, odet::OdeState, intr:
     col_free = trues(intr.numpert_total)
     for isol in 1:intr.numpert_total
         ksol = growth_order[isol]
-        @views kpert = argmax(abs.(u[:, ksol, 1]) .* row_free)
+        kpert, best = 1, -Inf
+        @inbounds for i in 1:intr.numpert_total
+            row_free[i] || continue
+            a = abs(u[i, ksol, 1])
+            if a > best
+                best, kpert = a, i
+            end
+        end
         odet.index[isol, ifix] = ksol
         col_free[ksol] = false
         row_free[kpert] = false
@@ -920,61 +953,69 @@ Undo the Gaussian reductions applied during integration, transforming the stored
 """
 function transform_u!(odet::OdeState, intr::ForceFreeStatesInternal)
 
-    gauss = Array{ComplexF64,3}(undef, intr.numpert_total, intr.numpert_total, odet.ifix)
-    # Transformation matrices for each region between fixups (ifix + 1 regions)
-    transforms = Array{ComplexF64,3}(undef, intr.numpert_total, intr.numpert_total, odet.ifix + 1)
-    gauss_buffer = Matrix{ComplexF64}(undef, intr.numpert_total, intr.numpert_total)
-    identity = Matrix{ComplexF64}(I, intr.numpert_total, intr.numpert_total)
-    temp = Matrix{ComplexF64}(undef, intr.numpert_total, intr.numpert_total)
-    mask = trues(intr.numpert_total)
+    return Utilities.with_blas_threads(1) do
+        odet.ifix == 0 && return nothing
+        N = intr.numpert_total
+        # One running region transform, one rank-1 reduction matrix, one product buffer.
+        curr_T = Matrix{ComplexF64}(undef, N, N)
+        G = Matrix{ComplexF64}(undef, N, N)
+        buf = Matrix{ComplexF64}(undef, N, N)
+        mask = trues(N)
+        curr_T .= 0
+        @inbounds for i in 1:N
+            curr_T[i, i] = 1
+        end
 
-    # Construct gaussian reduction matrices for each fixup
-    for ifix in 1:odet.ifix
-        gauss[:, :, ifix] .= identity
-        mask .= true
-        for isol in 1:intr.numpert_total
-            ksol = odet.index[isol, ifix]
-            mask[ksol] = false
-            temp .= identity
-            for jsol in 1:intr.numpert_total
-                if mask[jsol]
-                    temp[ksol, jsol] = odet.fixfac[ksol, jsol, ifix]
+        # Sweep backwards: region ifix uses G_ifix · G_{ifix+1} · … · G_last. The region after the
+        # last fixup needs no multiplication at all because its transform is the identity.
+        for ifix in odet.ifix:-1:1
+            G .= 0
+            @inbounds for i in 1:N
+                G[i, i] = 1
+            end
+            mask .= true
+            for isol in 1:N
+                ksol = odet.index[isol, ifix]
+                mask[ksol] = false
+                # Right-multiplying by I + e_ksol·rowᴴ updates only the masked columns.
+                for jsol in 1:N
+                    mask[jsol] || continue
+                    f = odet.fixfac[ksol, jsol, ifix]
+                    iszero(f) && continue
+                    @inbounds for i in 1:N
+                        G[i, jsol] += f * G[i, ksol]
+                    end
                 end
             end
-            mul!(gauss_buffer, view(gauss, :, :, ifix), temp)
-            gauss[:, :, ifix] .= gauss_buffer
-        end
-        # Drop the resonant solutions zeroed at an ideal crossing
-        if odet.sing_flag[ifix]
-            for zeroed_idx in odet.zeroed_idx[ifix]
-                gauss[:, odet.index[zeroed_idx, ifix], ifix] .= 0.0
+            # Drop the resonant solutions zeroed at an ideal crossing
+            if odet.sing_flag[ifix]
+                for zeroed_idx in odet.zeroed_idx[ifix]
+                    @views G[:, odet.index[zeroed_idx, ifix]] .= 0
+                end
+            end
+
+            mul!(buf, G, curr_T)
+            copyto!(curr_T, buf)
+
+            jfix = ifix == 1 ? 1 : odet.fixstep[ifix - 1] + 1
+            kfix = odet.fixstep[ifix]
+            if jfix <= kfix
+                for istep in jfix:kfix
+                    mul!(buf, @view(odet.u_store[:, :, 1, istep]), curr_T)
+                    @views odet.u_store[:, :, 1, istep] .= buf
+                    mul!(buf, @view(odet.u_store[:, :, 2, istep]), curr_T)
+                    @views odet.u_store[:, :, 2, istep] .= buf
+                    # Only analytically supplied (galerkin) derivative stores exist yet; materialized ones come after
+                    if !isempty(odet.du_store)
+                        mul!(buf, @view(odet.du_store[:, :, istep]), curr_T)
+                        @views odet.du_store[:, :, istep] .= buf
+                        mul!(buf, @view(odet.xi_s_store[:, :, istep]), curr_T)
+                        @views odet.xi_s_store[:, :, istep] .= buf
+                    end
+                end
             end
         end
-    end
-
-    # Region i lies between fixups i-1 and i; its transform is the product of all later reductions
-    transforms[:, :, end] .= identity
-    for ifix in odet.ifix:-1:1
-        mul!(view(transforms, :, :, ifix), view(gauss, :, :, ifix), view(transforms, :, :, (ifix + 1)))
-    end
-
-    jfix = 1
-    for ifix in 1:(odet.ifix+1)
-        kfix = ifix != odet.ifix + 1 ? odet.fixstep[ifix] : odet.step
-        @views for istep in jfix:kfix
-            mul!(gauss_buffer, odet.u_store[:, :, 1, istep], transforms[:, :, ifix])
-            odet.u_store[:, :, 1, istep] .= gauss_buffer
-            mul!(gauss_buffer, odet.u_store[:, :, 2, istep], transforms[:, :, ifix])
-            odet.u_store[:, :, 2, istep] .= gauss_buffer
-            # Only analytically supplied (galerkin) derivative stores exist yet; materialized ones come after
-            if !isempty(odet.du_store)
-                mul!(gauss_buffer, odet.du_store[:, :, istep], transforms[:, :, ifix])
-                odet.du_store[:, :, istep] .= gauss_buffer
-                mul!(gauss_buffer, odet.xi_s_store[:, :, istep], transforms[:, :, ifix])
-                odet.xi_s_store[:, :, istep] .= gauss_buffer
-            end
-        end
-        jfix = kfix + 1
+        return nothing
     end
 end
 
@@ -1026,22 +1067,23 @@ caller's interval-search accelerators, so concurrent callers just pass their own
     Npert = intr.numpert_total
 
     singfac_vec = acquire!(pool, Float64, Npert)
-    singfac_mat = reshape(singfac_vec, intr.mpert, intr.npert)
 
     fmat_lower = acquire!(pool, ComplexF64, Npert, Npert)
     kmat = similar!(pool, fmat_lower)
     gmat = similar!(pool, fmat_lower)
-    tmp_mat = acquire!(pool, ComplexF64, Npert, size(u, 2))
 
-    fill!(tmp_mat, zero(ComplexF64))
     u1 = @view(u[:, :, 1])
     u2 = @view(u[:, :, 2])
     du1 = @view(du[:, :, 1])
     du2 = @view(du[:, :, 2])
 
-    # singfac = 1 / (m - nq)
+    # singfac = 1 / (m - nq), filled in the same (m inner, n outer) order as the reshaped matrix
     q = equil.profiles.q_spline(psieval; hint=spline_hint)
-    singfac_mat .= 1.0 ./ ((intr.mlow:intr.mhigh) .- q .* (intr.nlow:intr.nhigh)')
+    idx = 1
+    @inbounds for n in intr.nlow:intr.nhigh, m in intr.mlow:intr.mhigh
+        singfac_vec[idx] = inv(m - n * q)
+        idx += 1
+    end
 
     kin = mats.kinetic
     if kinetic
@@ -1073,8 +1115,11 @@ caller's interval-search accelerators, so concurrent callers just pass their own
         # K̄†(i,j) = KK†*q2 + R3
         # where q1 = (m₁ - n*q), q2 = (m₂ - n*q) — direct singfac, NOT 1/(m-nq) as in ideal path
         singfac_direct = acquire!(pool, Float64, Npert)
-        singfac_direct_mat = reshape(singfac_direct, intr.mpert, intr.npert)
-        singfac_direct_mat .= (intr.mlow:intr.mhigh) .- q .* (intr.nlow:intr.nhigh)'
+        idx = 1
+        @inbounds for n in intr.nlow:intr.nhigh, m in intr.mlow:intr.mhigh
+            singfac_direct[idx] = m - n * q
+            idx += 1
+        end
 
         # fmat_lower, kmat, kaat_kin hold F̄, K̄, K̄†
         kaat_kin = similar!(pool, fmat_lower)
@@ -1091,19 +1136,16 @@ caller's interval-search accelerators, so concurrent callers just pass their own
         gmat .= gaat_kin
 
         # Kinetic ODE (Logan 2015 Eq 7.46): singfac absorbed into F̄/K̄/K̄†, no explicit Q⁻¹
-        # du₁ = F̄⁻¹(u₂ - K̄·u₁)
+        # du₁ = F̄⁻¹(u₂ - K̄·u₁), accumulated directly in du1
         du1 .= u2
-        mul!(tmp_mat, kmat, u1)
-        du1 .-= tmp_mat
+        mul!(du1, kmat, u1, -1.0, 1.0)
         # Kinetic F̄ is non-Hermitian: LU rather than Cholesky
         _, ipiv2, _ = LAPACK.getrf!(fmat_lower)
         LAPACK.getrs!('N', fmat_lower, ipiv2, du1)
 
         # du₂ = Ḡ†·u₁ + K̄†·du₁  (Logan 2015 Eq C.10-C.11)
-        mul!(tmp_mat, gmat, u1)
-        du2 .= tmp_mat
-        mul!(tmp_mat, kaat_kin, du1)
-        du2 .+= tmp_mat
+        mul!(du2, gmat, u1)
+        mul!(du2, kaat_kin, du1, 1.0, 1.0)
 
     else
         # Ideal path [Glasser 2016 Eqs. 22-24]
@@ -1113,15 +1155,12 @@ caller's interval-search accelerators, so concurrent callers just pass their own
 
         # du[1] = - F̄⁻¹ * K̄ * u[1] + F̄⁻¹ * Q⁻¹ * u[2]
         du1 .= u2 .* singfac_vec
-        mul!(tmp_mat, kmat, u1)
-        du1 .-= tmp_mat
+        mul!(du1, kmat, u1, -1.0, 1.0)
         ldiv!(LowerTriangular(fmat_lower), du1)
         ldiv!(UpperTriangular(fmat_lower'), du1)
         # du[2] = G * u[1] + K̄^† * du[1] = G * u[1] - K̄^† * F̄⁻¹ * K̄ * u[1] + K̄^† * F̄⁻¹ * Q⁻¹ * u[2]
-        mul!(tmp_mat, gmat, u1)
-        du2 .= tmp_mat
-        mul!(tmp_mat, adjoint(kmat), du1)
-        du2 .+= tmp_mat
+        mul!(du2, gmat, u1)
+        mul!(du2, adjoint(kmat), du1, 1.0, 1.0)
         # du[1] = - Q⁻¹ * F̄⁻¹ * K̄ * u[1] + Q⁻¹ * F̄⁻¹ * Q⁻¹ * u[2]
         du1 .*= singfac_vec
     end
@@ -1138,33 +1177,31 @@ With `kinetic=true` the non-Hermitian kinetic A is used.
 @with_pool pool function compute_node_xi_s!(xi_s::AbstractMatrix{ComplexF64}, du1::AbstractMatrix{ComplexF64},
     u1::AbstractMatrix{ComplexF64}, mats::MatrixSplines, psieval::Float64; kinetic::Bool=false, hint::Base.RefValue{Int}=Ref(1))
 
-    Npert = size(u1, 1)
-    amat = acquire!(pool, ComplexF64, Npert, Npert)
-    bmat = similar!(pool, amat)
-    cmat = similar!(pool, amat)
-    tmp_mat = similar!(pool, amat)
+    return Utilities.with_blas_threads(1) do
+        Npert = size(u1, 1)
+        amat = acquire!(pool, ComplexF64, Npert, Npert)
+        bmat = similar!(pool, amat)
+        cmat = similar!(pool, amat)
 
-    # The kinetic A is non-Hermitian, hence LU below instead of Cholesky
-    active_mats = kinetic ? mats.kinetic : mats.ideal
-    active_mats === nothing && error("compute_node_xi_s! called with kinetic=true but mats carries no kinetic matrices")
-    active_mats.A_spline(vec(amat), psieval; hint=hint)
-    active_mats.B_spline(vec(bmat), psieval; hint=hint)
-    active_mats.C_spline(vec(cmat), psieval; hint=hint)
+        # The kinetic A is non-Hermitian, hence LU below instead of Cholesky
+        active_mats = kinetic ? mats.kinetic : mats.ideal
+        active_mats === nothing && error("compute_node_xi_s! called with kinetic=true but mats carries no kinetic matrices")
+        active_mats.A_spline(vec(amat), psieval; hint=hint)
+        active_mats.B_spline(vec(bmat), psieval; hint=hint)
+        active_mats.C_spline(vec(cmat), psieval; hint=hint)
 
-    # bmat = A⁻¹ bmat, cmat = A⁻¹ cmat in place
-    if kinetic
-        _, ipiv, _ = LAPACK.getrf!(amat)
-        LAPACK.getrs!('N', amat, ipiv, bmat)
-        LAPACK.getrs!('N', amat, ipiv, cmat)
-    else
-        LAPACK.potrf!('U', amat)
-        LAPACK.potrs!('U', amat, bmat)
-        LAPACK.potrs!('U', amat, cmat)
+        # Form the right-hand side first, then solve A·xi_s = rhs once.
+        mul!(xi_s, bmat, du1)
+        mul!(xi_s, cmat, u1, 1.0, 1.0)
+        xi_s .*= -1
+
+        if kinetic
+            _, ipiv, _ = LAPACK.getrf!(amat)
+            LAPACK.getrs!('N', amat, ipiv, xi_s)
+        else
+            LAPACK.potrf!('U', amat)
+            LAPACK.potrs!('U', amat, xi_s)
+        end
+        return xi_s
     end
-
-    mul!(tmp_mat, bmat, du1)
-    xi_s .= .-tmp_mat
-    mul!(tmp_mat, cmat, u1)
-    xi_s .-= tmp_mat
-    return xi_s
 end

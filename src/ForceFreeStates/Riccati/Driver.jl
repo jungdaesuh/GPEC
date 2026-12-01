@@ -13,41 +13,43 @@ function riccati_eulerlagrange_integration(
     ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium,
     mats::MatrixSplines, intr::ForceFreeStatesInternal
 )
-    odet = _initialize_parallel_odet(ctrl, equil, mats, intr)
-    chunks = balance_integration_chunks(chunk_el_integration_bounds(odet, ctrl, intr; bidirectional=true), ctrl, intr)
-    bases = asymptotic_bases(chunks, ctrl, equil, mats, intr)
-    if intr.verbose
-        @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" equil.profiles.q_spline(odet.psifac)))"
-        @info "   Riccati FM: $(length(chunks)) chunks over $(Threads.nthreads()) thread$(Threads.nthreads() == 1 ? "" : "s")"
-    end
-
-    rtol = ctrl.algorithm.eulerlagrange_tolerance
-    propagators = chunk_propagators(chunks, bases, rtol, equil, mats, ModeIndices(intr))
-    odet.total_steps += sum(p -> length(p.psi) - 1, propagators)
-    columns = _assemble_propagators_serially!(odet, propagators, chunks, ctrl, equil, intr)
-
-    if scan_edge_dW!(odet, ctrl, equil, mats, intr)
-        # The edge moved in: shorten the chunk list and multiply the propagators again over the new domain.
-        rebuild = truncate_chunks!(chunks, intr.psilim, intr.msing)
-        resize!(propagators, length(chunks))
-        if rebuild !== nothing
-            start = propagator_start(chunks, rebuild, bases, intr.numpert_total)
-            propagators[rebuild] = chunk_propagator(chunks[rebuild], start, rtol, equil, mats, ModeIndices(intr))
+    return Utilities.with_blas_threads(1) do
+        odet = _initialize_parallel_odet(ctrl, equil, mats, intr)
+        chunks = balance_integration_chunks(chunk_el_integration_bounds(odet, ctrl, intr; bidirectional=true), ctrl, intr)
+        bases = asymptotic_bases(chunks, ctrl, equil, mats, intr)
+        if intr.verbose
+            @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" equil.profiles.q_spline(odet.psifac)))"
+            @info "   Riccati FM: $(length(chunks)) chunks over $(Threads.nthreads()) thread$(Threads.nthreads() == 1 ? "" : "s")"
         end
-        fill!(odet.u, 0)
-        initialize_el_at_axis!(odet, ctrl, mats, equil.profiles, intr)
+
+        rtol = ctrl.algorithm.eulerlagrange_tolerance
+        propagators = chunk_propagators(chunks, bases, rtol, equil, mats, ModeIndices(intr))
+        odet.total_steps += sum(p -> length(p.psi) - 1, propagators)
         columns = _assemble_propagators_serially!(odet, propagators, chunks, ctrl, equil, intr)
-    end
-    compute_delta_prime_from_ca!(odet, intr, equil)
 
-    if intr.verbose
-        @info "Evaluating fixed-boundary stability criterion"
-    end
-    odet.nzero = evaluate_stability_criterion!(odet, equil.profiles)
-    restore_solution_columns!(odet, propagators, chunks, columns)
-    fill_crossings!(odet, bases, crossing_fill_fractions(ctrl), equil, intr)
+        if scan_edge_dW!(odet, ctrl, equil, mats, intr)
+            # The edge moved in: shorten the chunk list and multiply the propagators again over the new domain.
+            rebuild = truncate_chunks!(chunks, intr.psilim, intr.msing)
+            resize!(propagators, length(chunks))
+            if rebuild !== nothing
+                start = propagator_start(chunks, rebuild, bases, intr.numpert_total)
+                propagators[rebuild] = chunk_propagator(chunks[rebuild], start, rtol, equil, mats, ModeIndices(intr))
+            end
+            fill!(odet.u, 0)
+            initialize_el_at_axis!(odet, ctrl, mats, equil.profiles, intr)
+            columns = _assemble_propagators_serially!(odet, propagators, chunks, ctrl, equil, intr)
+        end
+        compute_delta_prime_from_ca!(odet, intr, equil)
 
-    return odet, (; propagators, chunks, columns, bases)
+        if intr.verbose
+            @info "Evaluating fixed-boundary stability criterion"
+        end
+        odet.nzero = evaluate_stability_criterion!(odet, equil.profiles)
+        restore_solution_columns!(odet, propagators, chunks, columns)
+        fill_crossings!(odet, bases, crossing_fill_fractions(ctrl), equil, intr)
+
+        return odet, (; propagators, chunks, columns, bases)
+    end
 end
 
 # OdeState at the axis start, with empty stores.
@@ -66,15 +68,11 @@ end
 function chunk_propagators(chunks::Vector{IntegrationChunk}, bases::AbstractDict, rtol::Float64,
     equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, modes::ModeIndices)
     propagators = Vector{ChunkPropagator}(undef, length(chunks))
-    nblas = BLAS.get_num_threads()
-    BLAS.set_num_threads(1)
-    try
+    Utilities.with_blas_threads(1) do
         # Chunks differ in cost, so each task takes the next one when it is free.
         Threads.@threads :greedy for i in eachindex(chunks)
             propagators[i] = chunk_propagator(chunks[i], propagator_start(chunks, i, bases, modes.numpert_total), rtol, equil, mats, modes)
         end
-    finally
-        BLAS.set_num_threads(nblas)
     end
     return propagators
 end
@@ -138,19 +136,16 @@ end
 function store_propagated!(u_store::Array{ComplexF64,4}, propagators::Vector{ChunkPropagator},
     coefficients::Vector{Matrix{ComplexF64}}, stored::Vector{Vector{Int}}, slots::Vector{Int}; reduce::Bool)
     N = size(u_store, 1)
-    nblas = BLAS.get_num_threads()
-    BLAS.set_num_threads(1)
-    try
+    Utilities.with_blas_threads(1) do
         Threads.@threads :greedy for i in eachindex(propagators)
             u = zeros(ComplexF64, N, N, 2)
+            U2_work = Matrix{ComplexF64}(undef, N, N)
             for (j, k) in enumerate(stored[i])
                 state_from_basis!(u, propagators[i].steps[k], coefficients[i])
-                reduce && renormalize_riccati_inplace!(u, N)
+                reduce && renormalize_riccati_inplace!(u, N, U2_work)
                 @views u_store[:, :, :, slots[i]+j] .= u
             end
         end
-    finally
-        BLAS.set_num_threads(nblas)
     end
 end
 

@@ -5,9 +5,11 @@
 
 Reduce the N × N × 2 state `u` = (U₁, U₂) in place to (S, I), S = U₁U₂⁻¹.
 """
-function renormalize_riccati_inplace!(u::Array{ComplexF64,3}, N::Int)
-    U2_copy = copy(@view u[:, :, 2])
-    rdiv!(@view(u[:, :, 1]), lu!(U2_copy))
+function renormalize_riccati_inplace!(u::Array{ComplexF64,3}, N::Int,
+    U2_work::Union{Nothing,Matrix{ComplexF64}}=nothing)
+    U2 = U2_work === nothing ? copy(@view u[:, :, 2]) : U2_work
+    U2_work === nothing || copyto!(U2, @view u[:, :, 2])
+    rdiv!(@view(u[:, :, 1]), lu!(U2))
     fill!(@view(u[:, :, 2]), 0)
     for i in 1:N
         u[i, i, 2] = 1
@@ -57,7 +59,11 @@ end
 Multiply `odet.u` by the chunk propagator `prop` [Glasser, Kolemen & Glasser 2018, Phys. Plasmas 25, 032507, Eq. 29].
 """
 function apply_propagator!(odet::OdeState, prop::ChunkPropagator)
-    state_from_basis!(odet.u, prop.u, [odet.u[:, :, 1]; odet.u[:, :, 2]])
+    N = size(odet.u, 1)
+    work = Matrix{ComplexF64}(undef, 2N, N)
+    @views work[1:N, :] .= odet.u[:, :, 1]
+    @views work[(N+1):(2N), :] .= odet.u[:, :, 2]
+    state_from_basis!(odet.u, prop.u, work)
 end
 
 """
@@ -68,7 +74,13 @@ Solve the chunk propagator `prop` against `odet.u`, which carries a state across
 """
 function apply_propagator_inverse!(odet::OdeState, prop::ChunkPropagator)
     N = size(odet.u, 1)
-    x = [prop.u[:, :, 1]; prop.u[:, :, 2]] \ [odet.u[:, :, 1]; odet.u[:, :, 2]]
-    odet.u[:, :, 1] .= x[1:N, :]
-    odet.u[:, :, 2] .= x[(N+1):(2N), :]
+    lhs = Matrix{ComplexF64}(undef, 2N, 2N)
+    rhs = Matrix{ComplexF64}(undef, 2N, N)
+    @views lhs[1:N, :] .= prop.u[:, :, 1]
+    @views lhs[(N+1):(2N), :] .= prop.u[:, :, 2]
+    @views rhs[1:N, :] .= odet.u[:, :, 1]
+    @views rhs[(N+1):(2N), :] .= odet.u[:, :, 2]
+    x = lhs \ rhs
+    odet.u[:, :, 1] .= view(x, 1:N, :)
+    odet.u[:, :, 2] .= view(x, (N+1):(2N), :)
 end

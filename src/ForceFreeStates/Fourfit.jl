@@ -105,10 +105,10 @@ and for the Galerkin/vacuum paths that are defined only in the ideal basis.
 end
 
 # Helper to create an empty complex series interpolant for default initialization
-function _empty_series_interp_complex(n_series::Int)
+function _empty_series_interp_complex(n_series::Int; kwargs...)
     xs = collect(range(0.0, 1.0; length=5))
     Y = zeros(ComplexF64, 5, n_series)
-    return cubic_interp(xs, Series(Y))
+    return cubic_interp(xs, Series(Y); kwargs...)
 end
 
 """
@@ -164,15 +164,11 @@ function make_metric(equil::Equilibrium.PlasmaEquilibrium, mpert::Int)
     metric.xs .= equil.rzphi_xs
     metric.ys .= equil.rzphi_ys .* 2π
 
-    # Temporary array for the covariant basis vectors over J
-    v = @MMatrix zeros(Float64, 3, 3)
-
     # --- Main computation loop over the (ψ, θ) grid ---
-    # Access grid point values and derivatives directly from interpolant storage
-    for ipsi in 1:mpsi
-        for jtheta in 1:mtheta
-            theta_norm = equil.rzphi_ys[jtheta] # θ is from 0 to 1
-
+    # jtheta outer / ipsi inner: both the nodal_derivs reads and metric.fs writes are stride-1.
+    for jtheta in 1:mtheta
+        theta_norm = equil.rzphi_ys[jtheta] # θ is from 0 to 1
+        for ipsi in 1:mpsi
             # Grid point values: nodal_derivs.partials[1,:,:] = f, [2,:,:] = ∂f/∂ψ, [3,:,:] = ∂f/∂θ
             r_coord_sq = equil.rzphi_rsquared.nodal_derivs.partials[1, ipsi, jtheta]
             eta_offset = equil.rzphi_offset.nodal_derivs.partials[1, ipsi, jtheta]
@@ -191,23 +187,21 @@ function make_metric(equil::Equilibrium.PlasmaEquilibrium, mpert::Int)
             fy2 = equil.rzphi_offset.nodal_derivs.partials[3, ipsi, jtheta]
             fy3 = equil.rzphi_nu.nodal_derivs.partials[3, ipsi, jtheta]
 
-            v[1, 1] = fx1 / (2.0 * rfac * jac)
-            v[1, 2] = fx2 * 2π * rfac / jac
-            v[1, 3] = fx3 * r_major / jac
-            v[2, 1] = fy1 / (2.0 * rfac * jac)
-            v[2, 2] = (1.0 + fy2) * 2π * rfac / jac
-            v[2, 3] = fy3 * r_major / jac
-            v[3, 3] = 2π * r_major / jac
+            v11 = fx1 / (2.0 * rfac * jac)
+            v12 = fx2 * 2π * rfac / jac
+            v13 = fx3 * r_major / jac
+            v21 = fy1 / (2.0 * rfac * jac)
+            v22 = (1.0 + fy2) * 2π * rfac / jac
+            v23 = fy3 * r_major / jac
+            v33 = 2π * r_major / jac
 
             # Store results
-            v1 = @view v[1, :]
-            v2 = @view v[2, :]
-            metric.fs[ipsi, jtheta, 1] = dot(v1, v1) * jac
-            metric.fs[ipsi, jtheta, 2] = dot(v2, v2) * jac
-            metric.fs[ipsi, jtheta, 3] = v[3, 3] * v[3, 3] * jac
-            metric.fs[ipsi, jtheta, 4] = v[2, 3] * v[3, 3] * jac
-            metric.fs[ipsi, jtheta, 5] = v[3, 3] * v[1, 3] * jac
-            metric.fs[ipsi, jtheta, 6] = dot(v1, v2) * jac
+            metric.fs[ipsi, jtheta, 1] = (v11 * v11 + v12 * v12 + v13 * v13) * jac
+            metric.fs[ipsi, jtheta, 2] = (v21 * v21 + v22 * v22 + v23 * v23) * jac
+            metric.fs[ipsi, jtheta, 3] = v33 * v33 * jac
+            metric.fs[ipsi, jtheta, 4] = v23 * v33 * jac
+            metric.fs[ipsi, jtheta, 5] = v33 * v13 * jac
+            metric.fs[ipsi, jtheta, 6] = (v11 * v21 + v12 * v22 + v13 * v23) * jac
             metric.fs[ipsi, jtheta, 7] = jac
             metric.fs[ipsi, jtheta, 8] = jac1
         end
@@ -245,16 +239,16 @@ function build_kinetic_metric_matrices(equil::Equilibrium.PlasmaEquilibrium,
     # Allocate fmodb grid: 8 quantities on (ψ,θ)
     fmodb_fs = zeros(Float64, mpsi, mtheta, 8)
 
-    # Temporary for the covariant basis vectors (Fortran style, WITHOUT /jac)
-    v = @MMatrix zeros(Float64, 3, 3)
     hint = Ref(1)
+    p1_vec = [equil.profiles.P_deriv(metric.xs[i]; hint=hint) for i in 1:mpsi]
 
-    for ipsi in 1:mpsi
-        psi = metric.xs[ipsi]
-        p1 = equil.profiles.P_deriv(psi; hint=hint)
-        q = equil.profiles.q_spline.y[ipsi]
+    # jtheta outer / ipsi inner keeps the nodal_derivs reads and fmodb_fs writes stride-1.
+    for jtheta in 1:mtheta
+        theta_norm = equil.rzphi_ys[jtheta]
+        for ipsi in 1:mpsi
+            p1 = p1_vec[ipsi]
+            q = equil.profiles.q_spline.y[ipsi]
 
-        for jtheta in 1:mtheta
             # Grid point values via nodal_derivs (same grid as make_metric)
             r_coord_sq = equil.rzphi_rsquared.nodal_derivs.partials[1, ipsi, jtheta]
             eta_offset = equil.rzphi_offset.nodal_derivs.partials[1, ipsi, jtheta]
@@ -262,7 +256,6 @@ function build_kinetic_metric_matrices(equil::Equilibrium.PlasmaEquilibrium,
             jac1 = equil.rzphi_jac.nodal_derivs.partials[2, ipsi, jtheta]
 
             rfac = sqrt(r_coord_sq)
-            theta_norm = equil.rzphi_ys[jtheta]
             eta = 2π * (theta_norm + eta_offset)
             rs = equil.ro + rfac * cos(eta)  # R coordinate
 
@@ -275,20 +268,20 @@ function build_kinetic_metric_matrices(equil::Equilibrium.PlasmaEquilibrium,
             fy3 = equil.rzphi_nu.nodal_derivs.partials[3, ipsi, jtheta]
 
             # Covariant basis vectors WITHOUT /jac (unlike make_metric)
-            v[1, 1] = fx1 / (2.0 * rfac)
-            v[1, 2] = fx2 * 2π * rfac
-            v[1, 3] = fx3 * rs
-            v[2, 1] = fy1 / (2.0 * rfac)
-            v[2, 2] = (1.0 + fy2) * 2π * rfac
-            v[2, 3] = fy3 * rs
-            v[3, 3] = 2π * rs
+            v11 = fx1 / (2.0 * rfac)
+            v12 = fx2 * 2π * rfac
+            v13 = fx3 * rs
+            v21 = fy1 / (2.0 * rfac)
+            v22 = (1.0 + fy2) * 2π * rfac
+            v23 = fy3 * rs
+            v33 = 2π * rs
 
             # Raw covariant metric g_ij
-            g12 = v[1, 1] * v[2, 1] + v[1, 2] * v[2, 2] + v[1, 3] * v[2, 3]
-            g13 = v[3, 3] * v[1, 3]
-            g22 = v[2, 1]^2 + v[2, 2]^2 + v[2, 3]^2
-            g23 = v[2, 3] * v[3, 3]
-            g33 = v[3, 3]^2
+            g12 = v11 * v21 + v12 * v22 + v13 * v23
+            g13 = v33 * v13
+            g22 = v21^2 + v22^2 + v23^2
+            g23 = v23 * v33
+            g33 = v33^2
 
             # B field and derivatives
             B = equil.eqfun_B.nodal_derivs.partials[1, ipsi, jtheta]
@@ -409,7 +402,11 @@ interpolant from `build_kinetic_metric_matrices`.
 """
 function kinetic_metric_block(itp, psi::Real, mpert::Int, k::Int)
     v = itp(psi)
-    return reshape(v[((k-1)*mpert^2+1):(k*mpert^2)], mpert, mpert)
+    n2 = mpert * mpert
+    if k == 1 && length(v) == n2
+        return reshape(v, mpert, mpert)
+    end
+    return reshape(v[((k-1)*n2+1):(k*n2)], mpert, mpert)
 end
 
 
@@ -443,24 +440,34 @@ Assemble the ideal-MHD stability matrices on every ψ surface of `metric` and fi
 (Glasser Phys. Plasmas 2016 112506 Appendix A). F̄ is stored as its lower Cholesky factor
 (F̄ = L·Lᴴ), since `sing_der!` only solves against it; see [`IdealMatrices`](@ref) for the fields.
 """
-function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal, metric::MetricData)
+function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal, metric::MetricData;
+    need_primitives::Bool=true, need_abc::Bool=true, need_f_gal::Bool=true)
 
     # --- Extract inputs ---
     profiles = equil.profiles
     mpsi = metric.mpsi
+    N = intr.numpert_total
+    N2 = N^2
 
-    # Flat storage for the spline fits; zeros (not undef) keeps the n≠n' blocks zero for multi-n
-    amats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    bmats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    cmats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    dmats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    emats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    hmats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    fmats_lower_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    fmats_prim_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)  # primitive F before Schur complement (for kinetic)
-    fmats_gal_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)   # reduced Hermitian F̄ (before Cholesky) for the Galerkin solver
-    gmats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
-    kmats_flat = zeros(ComplexF64, mpsi, intr.numpert_total^2)
+    # Flat storage for the spline fits; zeros (not undef) keeps the n≠n' blocks zero for multi-n.
+    # Matrices no production path reads are skipped and use a single N×N scratch per surface instead.
+    amats_flat = need_abc ? zeros(ComplexF64, mpsi, N2) : nothing
+    bmats_flat = need_abc ? zeros(ComplexF64, mpsi, N2) : nothing
+    cmats_flat = need_abc ? zeros(ComplexF64, mpsi, N2) : nothing
+    dmats_flat = need_primitives ? zeros(ComplexF64, mpsi, N2) : nothing
+    emats_flat = need_primitives ? zeros(ComplexF64, mpsi, N2) : nothing
+    hmats_flat = need_primitives ? zeros(ComplexF64, mpsi, N2) : nothing
+    fmats_lower_flat = zeros(ComplexF64, mpsi, N2)
+    fmats_prim_flat = need_primitives ? zeros(ComplexF64, mpsi, N2) : nothing  # primitive F before Schur complement (for kinetic)
+    fmats_gal_flat = need_f_gal ? zeros(ComplexF64, mpsi, N2) : nothing       # reduced Hermitian F̄ (before Cholesky) for the Galerkin solver
+    gmats_flat = zeros(ComplexF64, mpsi, N2)
+    kmats_flat = zeros(ComplexF64, mpsi, N2)
+    amat_buf = need_abc ? nothing : zeros(ComplexF64, N, N)
+    bmat_buf = need_abc ? nothing : zeros(ComplexF64, N, N)
+    cmat_buf = need_abc ? nothing : zeros(ComplexF64, N, N)
+    dmat_buf = need_primitives ? nothing : zeros(ComplexF64, N, N)
+    emat_buf = need_primitives ? nothing : zeros(ComplexF64, N, N)
+    hmat_buf = need_primitives ? nothing : zeros(ComplexF64, N, N)
     g11 = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
     g22 = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
     g33 = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
@@ -470,22 +477,25 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
     jmat = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
     jmat1 = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
     jmats_flat = zeros(ComplexF64, mpsi, 2 * intr.mpert - 1)
-    a_inv_dmat_temp = Matrix{ComplexF64}(undef, intr.numpert_total, intr.numpert_total)
-    a_inv_cmat_temp = Matrix{ComplexF64}(undef, intr.numpert_total, intr.numpert_total)
+    a_inv_dmat_temp = Matrix{ComplexF64}(undef, N, N)
+    a_inv_cmat_temp = Matrix{ComplexF64}(undef, N, N)
+    amat_work = Matrix{ComplexF64}(undef, N, N)
+    prod_tmp = Matrix{ComplexF64}(undef, N, N)
 
     imat = zeros(ComplexF64, 2 * intr.mpert - 1)
     imat[intr.mpert] = 1 + 0im
 
     hint = Ref(1)  # Linear search hint for sequential psi access
     for ipsi in 1:mpsi
-        # --- Create views for this surface ---
-        amats_flatview = @view amats_flat[ipsi, :]
-        bmats_flatview = @view bmats_flat[ipsi, :]
-        cmats_flatview = @view cmats_flat[ipsi, :]
-        dmats_flatview = @view dmats_flat[ipsi, :]
-        emats_flatview = @view emats_flat[ipsi, :]
-        hmats_flatview = @view hmats_flat[ipsi, :]
+        # --- Create views for this surface (or the shared scratch when the spline is skipped) ---
+        amats_flatview = need_abc ? @view(amats_flat[ipsi, :]) : vec(amat_buf)
+        bmats_flatview = need_abc ? @view(bmats_flat[ipsi, :]) : vec(bmat_buf)
+        cmats_flatview = need_abc ? @view(cmats_flat[ipsi, :]) : vec(cmat_buf)
+        dmats_flatview = need_primitives ? @view(dmats_flat[ipsi, :]) : vec(dmat_buf)
+        emats_flatview = need_primitives ? @view(emats_flat[ipsi, :]) : vec(emat_buf)
+        hmats_flatview = need_primitives ? @view(hmats_flat[ipsi, :]) : vec(hmat_buf)
         fmats_lower_flatview = @view fmats_lower_flat[ipsi, :]
+        fmats_prim_flatview = need_primitives ? @view(fmats_prim_flat[ipsi, :]) : nothing
         gmats_flatview = @view gmats_flat[ipsi, :]
         kmats_flatview = @view kmats_flat[ipsi, :]
         # --- Profiles ---
@@ -562,31 +572,38 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
         # Factorize and build composite matrices [Glasser Phys. Plasmas 2016 112506 Appendix A]
         # Nonsingular forms F̄ and K̄ with F = QF̄Qᴴ, K = QK̄ [Glasser Phys. Plasmas 2016 112506 eq. 29]
         # We multiply by Q (singfac = m - n*q) later when performing computations
-        amat = reshape(amats_flatview, intr.numpert_total, intr.numpert_total)
-        cmat = reshape(cmats_flatview, intr.numpert_total, intr.numpert_total)
-        dmat = reshape(dmats_flatview, intr.numpert_total, intr.numpert_total)
-        emat = reshape(emats_flatview, intr.numpert_total, intr.numpert_total)
-        hmat = reshape(hmats_flatview, intr.numpert_total, intr.numpert_total)
-        fmat = reshape(fmats_lower_flatview, intr.numpert_total, intr.numpert_total)
-        kmat = reshape(kmats_flatview, intr.numpert_total, intr.numpert_total)
-        gmat = reshape(gmats_flatview, intr.numpert_total, intr.numpert_total)
+        amat = reshape(amats_flatview, N, N)
+        cmat = reshape(cmats_flatview, N, N)
+        dmat = reshape(dmats_flatview, N, N)
+        emat = reshape(emats_flatview, N, N)
+        hmat = reshape(hmats_flatview, N, N)
+        fmat = reshape(fmats_lower_flatview, N, N)
+        kmat = reshape(kmats_flatview, N, N)
+        gmat = reshape(gmats_flatview, N, N)
 
         # Save primitive F for kinetic matrix construction (before Schur complement)
-        @views fmats_prim_flat[ipsi, :] .= fmats_lower_flatview
+        need_primitives && (@views fmats_prim_flat[ipsi, :] .= fmats_lower_flatview)
 
         # Schur complement reduction [Glasser Phys. Plasmas 2016 112506 eq. A5-A7]
-        amat_fact = cholesky(Hermitian(amat, :L))
+        copyto!(amat_work, amat)
+        amat_fact = cholesky!(Hermitian(amat_work, :L))
         ldiv!(a_inv_dmat_temp, amat_fact, dmat)         # A⁻¹D
         ldiv!(a_inv_cmat_temp, amat_fact, cmat)         # A⁻¹C
-        fmat .-= adjoint(dmat) * a_inv_dmat_temp        # F̃ = F - D†A⁻¹D
-        kmat .= emat .- (adjoint(kmat) * a_inv_cmat_temp)  # K̃ = E - K†A⁻¹C
-        gmat .= hmat .- (adjoint(cmat) * a_inv_cmat_temp)  # G̃ = H - C†A⁻¹C
+        mul!(prod_tmp, adjoint(dmat), a_inv_dmat_temp)
+        fmat .-= prod_tmp                               # F̃ = F - D†A⁻¹D
+        mul!(prod_tmp, adjoint(kmat), a_inv_cmat_temp)
+        kmat .= emat .- prod_tmp                        # K̃ = E - K†A⁻¹C
+        mul!(prod_tmp, adjoint(cmat), a_inv_cmat_temp)
+        gmat .= hmat .- prod_tmp                        # G̃ = H - C†A⁻¹C
 
         # Keep the full reduced F̄ before it is overwritten by its Cholesky factor below
-        @views fmats_gal_flat[ipsi, :] .= vec(fmat)
+        need_f_gal && (@views fmats_gal_flat[ipsi, :] .= vec(fmat))
 
-        # Store F̄ as its lower Cholesky factor; consumers only ever solve against F̄
-        fmat .= cholesky(Hermitian(fmat)).L
+        # Store F̄ as its lower Cholesky factor; zero the strict upper triangle so it equals `.L`
+        cholesky!(Hermitian(fmat, :L))
+        @inbounds for j in 1:N, i in 1:(j-1)
+            fmat[i, j] = 0
+        end
     end
 
     # Complex series interpolants over the core-capped knot grid
@@ -595,19 +612,27 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
     mxs = metric.xs[keep]
     length(mxs) < length(metric.xs) &&
         @info "EL coefficient-spline grid: $(length(metric.xs)) -> $(length(mxs)) knots after core density cap"
+    keep_all = length(keep) == mpsi
+    # One tiny shared placeholder for every skipped spline, so IdealMatrices keeps a single concrete type.
+    empty_spline = _empty_series_interp_complex(1; itp_opts...)
+    function fit(flat)
+        flat === nothing && return empty_spline
+        return keep_all ? cubic_interp(metric.xs, Series(flat); itp_opts...) :
+                          cubic_interp(mxs, Series(@view(flat[keep, :])); itp_opts...)
+    end
     ideal = IdealMatrices(;
-        A_spline=cubic_interp(mxs, Series(amats_flat[keep, :]); itp_opts...),
-        B_spline=cubic_interp(mxs, Series(bmats_flat[keep, :]); itp_opts...),
-        C_spline=cubic_interp(mxs, Series(cmats_flat[keep, :]); itp_opts...),
-        D_spline_prim=cubic_interp(mxs, Series(dmats_flat[keep, :]); itp_opts...),
-        E_spline_prim=cubic_interp(mxs, Series(emats_flat[keep, :]); itp_opts...),
-        H_spline=cubic_interp(mxs, Series(hmats_flat[keep, :]); itp_opts...),
-        F_spline_lower=cubic_interp(mxs, Series(fmats_lower_flat[keep, :]); itp_opts...),
-        F_spline_prim=cubic_interp(mxs, Series(fmats_prim_flat[keep, :]); itp_opts...),
-        F_spline_gal=cubic_interp(mxs, Series(fmats_gal_flat[keep, :]); itp_opts...),
-        G_spline=cubic_interp(mxs, Series(gmats_flat[keep, :]); itp_opts...),
-        K_spline=cubic_interp(mxs, Series(kmats_flat[keep, :]); itp_opts...),
+        A_spline=fit(amats_flat),
+        B_spline=fit(bmats_flat),
+        C_spline=fit(cmats_flat),
+        D_spline_prim=fit(dmats_flat),
+        E_spline_prim=fit(emats_flat),
+        H_spline=fit(hmats_flat),
+        F_spline_lower=fit(fmats_lower_flat),
+        F_spline_prim=fit(fmats_prim_flat),
+        F_spline_gal=fit(fmats_gal_flat),
+        G_spline=fit(gmats_flat),
+        K_spline=fit(kmats_flat),
         # Jacobian Fourier band ψ-spline, used for the power normalization in Free.jl
-        J_spline=cubic_interp(mxs, Series(jmats_flat[keep, :]); itp_opts...))
+        J_spline=fit(jmats_flat))
     return MatrixSplines(; ideal)
 end

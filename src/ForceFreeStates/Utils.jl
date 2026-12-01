@@ -11,14 +11,17 @@ function resize_storage!(odet::OdeState)
     u_new = Array{ComplexF64,4}(undef, odet.numpert_total, odet.numpert_total, 2, newlen)
     psi_new = Vector{Float64}(undef, newlen)
     q_new = Vector{Float64}(undef, newlen)
+    crit_new = Vector{Float64}(undef, newlen)
 
-    u_new[:, :, :, 1:odet.step] = odet.u_store[:, :, :, 1:odet.step]
-    psi_new[1:odet.step] = odet.psi_store[1:odet.step]
-    q_new[1:odet.step] = odet.q_store[1:odet.step]
+    @views u_new[:, :, :, 1:odet.step] .= odet.u_store[:, :, :, 1:odet.step]
+    @views psi_new[1:odet.step] .= odet.psi_store[1:odet.step]
+    @views q_new[1:odet.step] .= odet.q_store[1:odet.step]
+    @views crit_new[1:odet.step] .= odet.crit_store[1:odet.step]
 
     odet.u_store = u_new
     odet.psi_store = psi_new
     odet.q_store = q_new
+    odet.crit_store = crit_new
 end
 
 """
@@ -30,6 +33,7 @@ alone: they are either empty (filled later by `materialize_derivative_stores!`) 
 function trim_storage!(odet::OdeState)
     resize!(odet.psi_store, odet.step)
     resize!(odet.q_store, odet.step)
+    resize!(odet.crit_store, odet.step)
     odet.u_store = odet.u_store[:, :, :, 1:odet.step]
 end
 
@@ -49,7 +53,10 @@ function truncate_integration!(odet::OdeState, intr::ForceFreeStatesInternal, eq
     intr.psilim, intr.qlim = odet.psifac, odet.q
     intr.q1lim = equil.profiles.q_deriv(intr.psilim)
     keep = remove_singular_surfs!(intr)
-    odet.ca_l, odet.ca_r = odet.ca_l[:, :, :, keep], odet.ca_r[:, :, :, keep]
+    # Kinetic runs and msing == 0 leave ca_l/ca_r empty; otherwise slice to surviving indices.
+    if !isempty(odet.ca_l)
+        odet.ca_l, odet.ca_r = odet.ca_l[:, :, :, keep], odet.ca_r[:, :, :, keep]
+    end
     return odet
 end
 
@@ -91,25 +98,27 @@ function materialize_derivative_stores!(
     mats::Union{MatrixSplines,Nothing},
     intr::ModeSpace
 )
-    odet.du_store_populated && return true
-    (isnothing(mats) || odet.step == 0 || isempty(odet.u_store)) && return false
+    return Utilities.with_blas_threads(1) do
+        odet.du_store_populated && return true
+        (isnothing(mats) || odet.step == 0 || isempty(odet.u_store)) && return false
 
-    kinetic = mats.kinetic !== nothing
-    nstep = min(odet.step, size(odet.u_store, 4))
-    npert = odet.numpert_total
-    odet.du_store = Array{ComplexF64}(undef, npert, npert, nstep)
-    odet.xi_s_store = Array{ComplexF64}(undef, npert, npert, nstep)
+        kinetic = mats.kinetic !== nothing
+        nstep = min(odet.step, size(odet.u_store, 4))
+        npert = odet.numpert_total
+        odet.du_store = Array{ComplexF64}(undef, npert, npert, nstep)
+        odet.xi_s_store = Array{ComplexF64}(undef, npert, npert, nstep)
 
-    du = zeros(ComplexF64, npert, npert, 2)
-    u = zeros(ComplexF64, npert, npert, 2)
-    @views for istep in 1:nstep
-        u .= odet.u_store[:, :, :, istep]
-        odet.q = el_derivatives!(du, u, kinetic, equil, mats, intr, odet.psi_store[istep], odet.spline_hint, odet.mats_hint)
-        odet.du_store[:, :, istep] .= du[:, :, 1]
-        compute_node_xi_s!(odet.xi_s_store[:, :, istep], du[:, :, 1], u[:, :, 1], mats, odet.psi_store[istep];
-            kinetic=kinetic, hint=odet.mats_hint)
+        du = zeros(ComplexF64, npert, npert, 2)
+        u = zeros(ComplexF64, npert, npert, 2)
+        @views for istep in 1:nstep
+            u .= odet.u_store[:, :, :, istep]
+            odet.q = el_derivatives!(du, u, kinetic, equil, mats, intr, odet.psi_store[istep], odet.spline_hint, odet.mats_hint)
+            odet.du_store[:, :, istep] .= du[:, :, 1]
+            compute_node_xi_s!(odet.xi_s_store[:, :, istep], du[:, :, 1], u[:, :, 1], mats, odet.psi_store[istep];
+                kinetic=kinetic, hint=odet.mats_hint)
+        end
+
+        odet.du_store_populated = true
+        return true
     end
-
-    odet.du_store_populated = true
-    return true
 end

@@ -274,7 +274,11 @@ function prepare_force_free_states!(
         @info "Computing F, G, and K matrices"
     end
 
-    mats = build_matrix_splines(equil, intr, metric)
+    # Only build the splines some production path actually reads.
+    # A/B/C are kept for all algorithms because Matching (`compute_node_xi_s!`) and FieldReconstruction read them.
+    need_primitives = (ctrl.kinetic !== nothing) || ctrl.write_el_matrices
+    mats = build_matrix_splines(equil, intr, metric;
+        need_primitives, need_abc=true, need_f_gal=false)
 
     km = nothing
     if ctrl.kinetic isa KineticMatrices
@@ -288,7 +292,22 @@ function prepare_force_free_states!(
         calculated_cb, axis_psi_c = kinetic_model_source(ctrl.kinetic, equil, intr)
         km = evaluate_kinetic_matrices(ctrl, equil, mats, intr, metric; calculated_source=calculated_cb, axis_validity_psi_c=axis_psi_c)
     end
-    km === nothing || (mats = build_kinetic_matrix_splines(mats, equil, intr, metric, km, ctrl.kinetic_factor))
+    if km !== nothing
+        mats = build_kinetic_matrix_splines(mats, equil, intr, metric, km, ctrl.kinetic_factor)
+        if !ctrl.write_el_matrices
+            # The primitive splines were only needed for the kinetic reduction; release them now.
+            # A/B/C stay because FieldReconstruction.jl may still read them.
+            ideal = mats.ideal
+            empty_spline = _empty_series_interp_complex(1; extrap=ExtendExtrap())
+            mats = MatrixSplines(; ideal=IdealMatrices(;
+                A_spline=ideal.A_spline, B_spline=ideal.B_spline, C_spline=ideal.C_spline,
+                D_spline_prim=empty_spline, E_spline_prim=empty_spline, H_spline=empty_spline,
+                F_spline_lower=ideal.F_spline_lower, F_spline_prim=empty_spline,
+                F_spline_gal=ideal.F_spline_gal, K_spline=ideal.K_spline,
+                G_spline=ideal.G_spline, J_spline=ideal.J_spline),
+                kinetic=mats.kinetic, _hint=mats._hint)
+        end
+    end
 
     # Kinetically displaced singular surfaces (zeros of det(F̄)) for ODE crossings; singfac_min == 0 keeps a single chunk.
     if ctrl.kinetic !== nothing && ctrl.singfac_min > 0
