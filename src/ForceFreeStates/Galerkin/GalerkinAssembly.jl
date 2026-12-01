@@ -469,6 +469,19 @@ end
     reji, imji = real(a_ji), imag(a_ji)
     reii, imii = real(a_ii), imag(a_ii)
     rejj, imjj = real(a_jj), imag(a_jj)
+    # Normal-scale fast path: any NaN/Inf fails `s_all_hi <= 1e50`, falling through to slow path.
+    s_all_hi = max(abs(reij), abs(imij), abs(reji), abs(imji),
+        abs(reii), abs(imii), abs(rejj), abs(imjj))
+    s_diag_lo = min(max(abs(reii), abs(imii)), max(abs(rejj), abs(imjj)))
+    if s_diag_lo >= 1e-50 && s_all_hi <= 1e50
+        dr = reij - reji
+        di = imij + imji
+        d2 = dr * dr + di * di
+        d2 == 0.0 && return true
+        n1_sq = reii * reii + imii * imii
+        n2_sq = rejj * rejj + imjj * imjj
+        return d2 <= 1e-20 * sqrt(n1_sq * n2_sq)
+    end
     (isfinite(reij) && isfinite(imij) && isfinite(reji) && isfinite(imji) &&
      isfinite(reii) && isfinite(imii) && isfinite(rejj) && isfinite(imjj)) || return false
     sr = max(abs(reij), abs(reji))
