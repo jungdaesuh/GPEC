@@ -19,6 +19,8 @@ For trapped particles (λ > B₀/Bmax): single bounce contribution
     PitchGARParams
 
 Parameters for the GAR pitch-angle integrand; `fbnce(λ)` returns [ωb, ωd, f₁, f₂, ...].
+`nutype_id`/`f0type_id` are resolved once per pitch integration, and `esegbuf`/`pts_buf` are
+per-call reusable energy-integral workspaces (never shared across threads).
 """
 struct PitchGARParams{F}
     wn::Float64        # density gradient diamagnetic drift frequency
@@ -32,8 +34,8 @@ struct PitchGARParams{F}
     n::Int             # toroidal mode number
     psi::Float64       # normalized flux
     method::String     # method label
-    nutype::String     # collision operator type
-    f0type::String     # distribution function type
+    nutype_id::Int     # collision operator type code (see `_NUTYPE_IDS`)
+    f0type_id::Int     # distribution function type code (see `_F0TYPE_IDS`)
     nufac::Float64     # collisionality scaling factor
     qt::Bool           # heat flux flag
     energy_atol::Float64
@@ -45,7 +47,59 @@ struct PitchGARParams{F}
     fbnce_hint::Base.RefValue{Int}  # sticky bracket-search hint for fbnce(λ)
     fvals::Vector{ComplexF64}    # reusable buffer for the in-place fbnce(fvals, λ) evaluation; must be complex — the wt-path fbnce carries complex op_wmats data
     esegbuf::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}  # reusable energy-integral QuadGK segment buffer
+    pts_buf::Vector{Float64}     # reusable energy breakpoint buffer (length MAX_ENERGY_BREAKS)
 end
+
+# Callable structs keep the QuadGK kernels free of capturing boxes / allocations.
+struct PitchKernelScalar{P}
+    p::P
+end
+
+struct PitchKernelVector{P}
+    p::P
+end
+
+struct PitchKernelWT{P}
+    p::P
+end
+
+@inline function _pitch_energy_integral(lambda::Float64, wb::Float64, wd::Float64,
+    p::PitchGARParams)
+    is_circulating = lambda <= p.bobmax
+    leff = is_circulating ? Float64(p.ell) + p.n * p.q : Float64(p.ell)
+    nueff = is_circulating ? p.nuk : p.nuk / (2 * p.epsr)
+
+    if is_circulating
+        pk_co = EnergyKernelParams(p.wn, p.wt, p.we, wd, wb, nueff, leff, p.n,
+            p.nufac, p.qt, p.nutype_id, p.f0type_id)
+        pk_counter = EnergyKernelParams(p.wn, p.wt, p.we, wd, -wb, nueff, leff, p.n,
+            p.nufac, p.qt, p.nutype_id, p.f0type_id)
+        return _integrate_energy_fast(pk_co, p.energy_atol, p.energy_rtol, p.esegbuf, p.pts_buf) +
+               _integrate_energy_fast(pk_counter, p.energy_atol, p.energy_rtol, p.esegbuf, p.pts_buf)
+    end
+
+    pk = EnergyKernelParams(p.wn, p.wt, p.we, wd, wb, nueff, leff, p.n,
+        p.nufac, p.qt, p.nutype_id, p.f0type_id)
+    return _integrate_energy_fast(pk, p.energy_atol, p.energy_rtol, p.esegbuf, p.pts_buf)
+end
+
+@inline function _pitch_gar_scalar_value(lambda::Float64, p::PitchGARParams)
+    p.fbnce(p.fvals, lambda; hint=p.fbnce_hint)
+    wb = real(p.fvals[1])
+    wd = real(p.fvals[2])
+    xint = _pitch_energy_integral(lambda, wb, wd, p)
+    xint_decomposed = complex(p.rex * real(xint), p.imx * imag(xint))
+    return p.fvals[3] * xint_decomposed
+end
+
+@inline (f::PitchKernelScalar)(lambda::Float64)::ComplexF64 =
+    _pitch_gar_scalar_value(lambda, f.p)
+
+@inline (f::PitchKernelVector)(out::Vector{ComplexF64}, lambda::Float64) =
+    _pitch_gar_kernel_quadgk!(out, lambda, f.p)
+
+@inline (f::PitchKernelWT)(out::Vector{ComplexF64}, lambda::Float64) =
+    _pitch_gar_kernel_quadgk_wt!(out, lambda, f.p)
 
 
 """
@@ -54,7 +108,8 @@ end
 
 Integrate the kinetic resonance operator over pitch angle λ using adaptive
 Gauss-Kronrod quadrature. Uses `QuadGK.quadgk!` with an in-place ComplexF64
-kernel buffer.
+kernel buffer; for `nqty == 1` it uses scalar `quadgk` with a reusable scalar
+segment buffer instead.
 
 The fbnce interpolant returns [ωb, ωd, f₁, f₂, ...] at each λ, where:
 
@@ -82,11 +137,12 @@ function integrate_pitch_gar_quadgk(
 )
     params = PitchGARParams(
         wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
-        nutype, f0type, nufac, qt,
+        _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
         energy_atol, energy_rtol,
         rex, imx, nqty, fbnce, Ref(1),
         Vector{ComplexF64}(undef, 2 + nqty),
-        QuadGK.alloc_segbuf(Float64, ComplexF64, Float64))
+        QuadGK.alloc_segbuf(Float64, ComplexF64, Float64),
+        Vector{Float64}(undef, MAX_ENERGY_BREAKS))
 
     lambda_min = first(fbnce.cache.x)
     lambda_max = last(fbnce.cache.x)
@@ -94,12 +150,29 @@ function integrate_pitch_gar_quadgk(
     # Split domain at trapped/passing boundary so Gauss-Kronrod resolves
     # the kink in leff = ell + n*q (circulating) → ell (trapped).
     bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
+    if nqty == 1
+        kernel = PitchKernelScalar(params)
+        psegbuf = QuadGK.alloc_segbuf(Float64, ComplexF64, Float64)
+        I, E = if lambda_min < bobmax_clip < lambda_max
+            quadgk(kernel, lambda_min, bobmax_clip, lambda_max;
+                atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
+        else
+            quadgk(kernel, lambda_min, lambda_max;
+                atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
+        end
+        check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
+        return ComplexF64[I]
+    end
+
     buf = zeros(ComplexF64, nqty)
-    kernel! = (out, λ) -> _pitch_gar_kernel_quadgk!(out, λ, params)
+    kernel! = PitchKernelVector(params)
+    psegbuf = QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64)
     I, E = if lambda_min < bobmax_clip < lambda_max
-        quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max; atol=pitch_atol, rtol=pitch_rtol)
+        quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
     else
-        quadgk!(kernel!, buf, lambda_min, lambda_max; atol=pitch_atol, rtol=pitch_rtol)
+        quadgk!(kernel!, buf, lambda_min, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
     end
     check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
     return copy(I)
@@ -114,38 +187,13 @@ for i in 1..nqty. QuadGK natively handles ComplexF64.
 """
 function _pitch_gar_kernel_quadgk!(out::Vector{ComplexF64}, lambda, p::PitchGARParams)
     p.fbnce(p.fvals, lambda; hint=p.fbnce_hint)
-    fvals = p.fvals
-    wb = real(fvals[1])
-    wd = real(fvals[2])
-
-    is_circulating = lambda <= p.bobmax
-    leff = is_circulating ? Float64(p.ell) + p.n * p.q : Float64(p.ell)
-    nueff = is_circulating ? p.nuk : p.nuk / (2 * p.epsr)
-
-    if is_circulating
-        xint_co = integrate_energy(p.wn, p.wt, p.we, wd, wb, nueff,
-            p.ell, leff, p.n, p.psi, lambda, p.method;
-            nutype=p.nutype, f0type=p.f0type,
-            nufac=p.nufac, qt=p.qt,
-            atol=p.energy_atol, rtol=p.energy_rtol, segbuf=p.esegbuf)
-        xint_counter = integrate_energy(p.wn, p.wt, p.we, wd, -wb, nueff,
-            p.ell, leff, p.n, p.psi, lambda, p.method;
-            nutype=p.nutype, f0type=p.f0type,
-            nufac=p.nufac, qt=p.qt,
-            atol=p.energy_atol, rtol=p.energy_rtol, segbuf=p.esegbuf)
-        xint = xint_co + xint_counter
-    else
-        xint = integrate_energy(p.wn, p.wt, p.we, wd, wb, nueff,
-            p.ell, leff, p.n, p.psi, lambda, p.method;
-            nutype=p.nutype, f0type=p.f0type,
-            nufac=p.nufac, qt=p.qt,
-            atol=p.energy_atol, rtol=p.energy_rtol, segbuf=p.esegbuf)
-    end
-
+    wb = real(p.fvals[1])
+    wd = real(p.fvals[2])
+    xint = _pitch_energy_integral(lambda, wb, wd, p)
     xint_decomposed = complex(p.rex * real(xint), p.imx * imag(xint))
 
     @inbounds for i in 1:p.nqty
-        out[i] = fvals[i+2] * xint_decomposed
+        out[i] = p.fvals[i+2] * xint_decomposed
     end
     return nothing
 end
@@ -174,22 +222,26 @@ function integrate_pitch_gar_quadgk_wt(
     # rex/imx unused in the dual kernel; carry 1.0 placeholders for the struct.
     params = PitchGARParams(
         wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
-        nutype, f0type, nufac, qt,
+        _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
         energy_atol, energy_rtol,
         1.0, 1.0, nqty, fbnce, Ref(1),
         Vector{ComplexF64}(undef, 2 + nqty),
-        QuadGK.alloc_segbuf(Float64, ComplexF64, Float64))
+        QuadGK.alloc_segbuf(Float64, ComplexF64, Float64),
+        Vector{Float64}(undef, MAX_ENERGY_BREAKS))
 
     lambda_min = first(fbnce.cache.x)
     lambda_max = last(fbnce.cache.x)
 
     bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
     buf = zeros(ComplexF64, 2 * nqty)
-    kernel! = (out, λ) -> _pitch_gar_kernel_quadgk_wt!(out, λ, params)
+    kernel! = PitchKernelWT(params)
+    psegbuf = QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64)
     I, E = if lambda_min < bobmax_clip < lambda_max
-        quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max; atol=pitch_atol, rtol=pitch_rtol)
+        quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
     else
-        quadgk!(kernel!, buf, lambda_min, lambda_max; atol=pitch_atol, rtol=pitch_rtol)
+        quadgk!(kernel!, buf, lambda_min, lambda_max;
+            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
     end
     check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
     return copy(I)
@@ -207,40 +259,16 @@ One energy integration per λ; both halves share it.
 """
 function _pitch_gar_kernel_quadgk_wt!(out::Vector{ComplexF64}, lambda, p::PitchGARParams)
     p.fbnce(p.fvals, lambda; hint=p.fbnce_hint)
-    fvals = p.fvals
-    wb = real(fvals[1])
-    wd = real(fvals[2])
-
-    is_circulating = lambda <= p.bobmax
-    leff = is_circulating ? Float64(p.ell) + p.n * p.q : Float64(p.ell)
-    nueff = is_circulating ? p.nuk : p.nuk / (2 * p.epsr)
-
-    if is_circulating
-        xint_co = integrate_energy(p.wn, p.wt, p.we, wd, wb, nueff,
-            p.ell, leff, p.n, p.psi, lambda, p.method;
-            nutype=p.nutype, f0type=p.f0type,
-            nufac=p.nufac, qt=p.qt,
-            atol=p.energy_atol, rtol=p.energy_rtol, segbuf=p.esegbuf)
-        xint_counter = integrate_energy(p.wn, p.wt, p.we, wd, -wb, nueff,
-            p.ell, leff, p.n, p.psi, lambda, p.method;
-            nutype=p.nutype, f0type=p.f0type,
-            nufac=p.nufac, qt=p.qt,
-            atol=p.energy_atol, rtol=p.energy_rtol, segbuf=p.esegbuf)
-        xint = xint_co + xint_counter
-    else
-        xint = integrate_energy(p.wn, p.wt, p.we, wd, wb, nueff,
-            p.ell, leff, p.n, p.psi, lambda, p.method;
-            nutype=p.nutype, f0type=p.f0type,
-            nufac=p.nufac, qt=p.qt,
-            atol=p.energy_atol, rtol=p.energy_rtol, segbuf=p.esegbuf)
-    end
+    wb = real(p.fvals[1])
+    wd = real(p.fvals[2])
+    xint = _pitch_energy_integral(lambda, wb, wd, p)
 
     xint_w = complex(0.0, imag(xint))   # fwmm: rex=0, imx=1
     xint_t = complex(real(xint), 0.0)   # ftmm: rex=1, imx=0
 
     nq = p.nqty
     @inbounds for i in 1:nq
-        f = fvals[i+2]
+        f = p.fvals[i+2]
         out[i] = f * xint_w
         out[i+nq] = f * xint_t
     end

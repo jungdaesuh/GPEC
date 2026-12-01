@@ -32,14 +32,56 @@ end
 const _NUTYPE_IDS = Dict("zero" => 1, "small" => 2, "krook" => 3, "harmonic" => 4)
 const _F0TYPE_IDS = Dict("maxwellian" => 1, "park" => 2, "cgl" => 3)
 
+@inline function _nutype_id(s::String)::Int
+    id = get(_NUTYPE_IDS, s, 0)
+    id == 0 && error("nutype must be zero, small, krook, or harmonic")
+    return id
+end
+
+@inline function _f0type_id(s::String)::Int
+    id = get(_F0TYPE_IDS, s, 0)
+    id == 0 && error("f0type must be maxwellian, park, or cgl")
+    return id
+end
+
 function EnergyParams(wn, wt, we, wd, wb, nuk, leff, n, nutype::String, f0type::String, nufac, qt)
-    haskey(_NUTYPE_IDS, nutype) || error("nutype must be zero, small, krook, or harmonic")
-    haskey(_F0TYPE_IDS, f0type) || error("f0type must be maxwellian, park, or cgl")
-    return EnergyParams(wn, wt, we, wd, wb, nuk, leff, n, nutype, f0type, nufac, qt, _NUTYPE_IDS[nutype], _F0TYPE_IDS[f0type])
+    return EnergyParams(wn, wt, we, wd, wb, nuk, leff, n, nutype, f0type, nufac, qt,
+        _nutype_id(nutype), _f0type_id(f0type))
 end
 
 """
-    _energy_collision_frequency(x::Float64, p::EnergyParams) → Float64
+    EnergyKernelParams
+
+Internal `isbits` mirror of [`EnergyParams`] carrying only primitive fields.  It is constructed
+once per pitch integration (not per λ), so the hot energy integral performs no `String` dispatch
+or `Dict` lookup and allocates nothing.
+"""
+struct EnergyKernelParams
+    wn::Float64
+    wt::Float64
+    we::Float64
+    wd::Float64
+    wb::Float64
+    nuk::Float64
+    leff::Float64
+    n::Int
+    nufac::Float64
+    qt::Bool
+    nutype_id::Int
+    f0type_id::Int
+end
+
+@inline EnergyKernelParams(p::EnergyKernelParams) = p
+@inline EnergyKernelParams(p::EnergyParams) = EnergyKernelParams(
+    p.wn, p.wt, p.we, p.wd, p.wb, p.nuk, p.leff, p.n, p.nufac, p.qt,
+    p.nutype_id, p.f0type_id)
+
+const _AnyEnergyParams = Union{EnergyParams,EnergyKernelParams}
+
+@assert isbitstype(EnergyKernelParams)
+
+"""
+    _energy_collision_frequency(x::Float64, p::_AnyEnergyParams) → Float64
 
 Collision frequency ν(x) at normalized energy x = E/T.
 
@@ -48,7 +90,7 @@ Collision frequency ν(x) at normalized energy x = E/T.
   - `"krook"`: unmodified Krook operator
   - `"harmonic"`: (1 + (l/2)²) * krook * x^(-3/2)
 """
-@inline function _energy_collision_frequency(x::Float64, p::EnergyParams)::Float64
+@inline function _energy_collision_frequency(x::Float64, p::_AnyEnergyParams)::Float64
     id = p.nutype_id
     nux = if id == 1
         0.0
@@ -62,8 +104,23 @@ Collision frequency ν(x) at normalized energy x = E/T.
     return p.nufac * nux
 end
 
+# Same as `_energy_collision_frequency`, but in u = √x so the harmonic operator needs no sqrt.
+@inline function _energy_collision_frequency_u(u::Float64, x::Float64, p::_AnyEnergyParams)::Float64
+    id = p.nutype_id
+    nux = if id == 1
+        0.0
+    elseif id == 2
+        1e-5 * abs(p.we)
+    elseif id == 3
+        p.nuk
+    else
+        u <= 0.0 ? floatmax(Float64) : p.nuk * (1 + 0.25 * p.leff^2) / (x * u)
+    end
+    return p.nufac * nux
+end
+
 """
-    _energy_numerator(x::Float64, p::EnergyParams) → ComplexF64
+    _energy_numerator(x::Float64, p::_AnyEnergyParams) → ComplexF64
 
 Numerator N(x) of the energy integrand, **without** the resonance denominator
 and **without** the Maxwellian weight exp(-x). The physical x-space integrand is
@@ -71,7 +128,7 @@ N(x)·exp(-x)/denom(x); the residue at a pole uses N(x_res)·exp(-x_res).
 
 For CGL there is no resonance denominator: N_cgl = x^2.5 / (i·n).
 """
-@inline function _energy_numerator(x::Float64, p::EnergyParams)::ComplexF64
+@inline function _energy_numerator(x::Float64, p::_AnyEnergyParams)::ComplexF64
     x25 = x * x * sqrt(x)   # x^2.5
     id = p.f0type_id
     fx = if id == 1
@@ -88,13 +145,13 @@ For CGL there is no resonance denominator: N_cgl = x^2.5 / (i·n).
 end
 
 """
-    _energy_numerator_deriv(x::Float64, p::EnergyParams) → ComplexF64
+    _energy_numerator_deriv(x::Float64, p::_AnyEnergyParams) → ComplexF64
 
 x-derivative dN/dx of `_energy_numerator`, used for the analytic regular-part
 limit at a real-axis (ν=0) resonance pole. CGL is excluded — the real-pole path
 never carries a CGL numerator (CGL has no pole).
 """
-@inline function _energy_numerator_deriv(x::Float64, p::EnergyParams)::ComplexF64
+@inline function _energy_numerator_deriv(x::Float64, p::_AnyEnergyParams)::ComplexF64
     sx = sqrt(x)
     x15 = x * sx            # x^1.5
     x25 = x * x15           # x^2.5
@@ -112,14 +169,48 @@ never carries a CGL numerator (CGL has no pole).
     return p.qt ? dn * (x - 2.5) + nn : dn   # d/dx[N·(x-2.5)] = N′·(x-2.5) + N
 end
 
+# Fast division by real denominator components (a + i b) uses a single reciprocal of
+# `a² + b²`, provably exact whenever every nonzero operand lies in `[1e-70, 1e70]`:
+# then `d2 ∈ [1e-140, 2e140]` and all products stay strictly normal, so no component can
+# overflow, underflow or go subnormal. Anything outside that band (worst cases included)
+# falls straight through to Julia's native complex division. An exact zero denominator
+# returns a non-finite value so the caller's regular-part limit branch fires.
+const _FAST_DIV_LO = 1e-70
+const _FAST_DIV_HI = 1e70
+@inline _in_safe_div_range(x::Float64) = (x == 0.0) || (_FAST_DIV_LO <= abs(x) <= _FAST_DIV_HI)
+
+@inline function _fast_real_div_complex(num_re::Float64, a::Float64, b::Float64)::ComplexF64
+    if a == 0.0 && b == 0.0
+        return ComplexF64(num_re / 0.0, 0.0)
+    end
+    if _in_safe_div_range(a) && _in_safe_div_range(b) && _in_safe_div_range(num_re)
+        inv_d2 = num_re / (a * a + b * b)
+        return ComplexF64(a * inv_d2, -b * inv_d2)
+    end
+    return ComplexF64(num_re, 0.0) / complex(a, b)
+end
+
+@inline function _fast_complex_div(c::ComplexF64, a::Float64, b::Float64)::ComplexF64
+    if a == 0.0 && b == 0.0
+        return ComplexF64(NaN, NaN)
+    end
+    cr = real(c)
+    ci = imag(c)
+    if _in_safe_div_range(a) && _in_safe_div_range(b) && _in_safe_div_range(cr) && _in_safe_div_range(ci)
+        inv_d2 = 1.0 / (a * a + b * b)
+        return ComplexF64((cr * a + ci * b) * inv_d2, (ci * a - cr * b) * inv_d2)
+    end
+    return c / complex(a, b)
+end
+
 """
-    _energy_integrand_real(x::Float64, p::EnergyParams) → ComplexF64
+    _energy_integrand_real(x::Float64, p::_AnyEnergyParams) → ComplexF64
 
 Physical energy integrand in x-space, N(x)·exp(-x)/denom(x), evaluated on the
 real axis. Used both by the production integral (`integrate_energy` via
 `_integrate_energy_resonant`) and for diagnostics (`evaluate_energy_integrand`).
 """
-@inline function _energy_integrand_real(x::Float64, p::EnergyParams)::ComplexF64
+@inline function _energy_integrand_real(x::Float64, p::_AnyEnergyParams)::ComplexF64
     sqx = sqrt(x)
     nux = _energy_collision_frequency(x, p)
     # Resonance denominator: i*(l_eff*wb*sqrt(x) + n*(we + wd*x)) - nu
@@ -133,6 +224,30 @@ real axis. Used both by the production integral (`integrate_energy` via
     return _energy_numerator(x, p) * emx / denom
 end
 
+# Direct evaluation in u = √x: x = u² and sqx = u, so the QuadGK hot loop has no sqrt(x)
+# calls.  The maxwellian/park resonance denominator is divided with `_fast_real_div_complex`.
+@inline function _energy_integrand_real_u(u::Float64, p::_AnyEnergyParams)::ComplexF64
+    x = u * u
+    emx = exp(-x)
+    x25 = x * x * u
+    if p.f0type_id == 3
+        fx = complex(0.0, -x25 * emx / p.n)
+        return p.qt ? (x - 2.5) * fx : fx
+    end
+    num_re = if p.f0type_id == 1
+        (p.we + p.wn + p.wt * (x - 1.5)) * x25
+    else
+        (p.we + p.wn + p.wt * 2) * x25
+    end
+    if p.qt
+        num_re *= (x - 2.5)
+    end
+    num_re *= emx
+    nux = _energy_collision_frequency_u(u, x, p)
+    omega = p.leff * p.wb * u + p.n * (p.we + p.wd * x)
+    return _fast_real_div_complex(num_re, -nux, omega)
+end
+
 """
     energy_integrand_scalar(x::Float64, p::EnergyParams) → ComplexF64
 
@@ -140,6 +255,40 @@ Evaluate the physical energy integrand N(x)·exp(-x)/denom(x) at normalized
 energy x = E/T. Implements [Logan, Park, et al., Phys. Plasmas, 2013] Eq. (8).
 """
 energy_integrand_scalar(x::Float64, p::EnergyParams)::ComplexF64 = _energy_integrand_real(x, p)
+
+"""
+    _find_resonance_energies_2(leff, wb, n, we, wd) → (nroots, r1, r2)
+
+Zero-allocation core of [`find_resonance_energies`](@ref): the positive real roots
+x = s² of the quadratic n·wd·s² + leff·wb·s + n·we = 0, with unused roots set to 0.0.
+"""
+@inline function _find_resonance_energies_2(leff::Float64, wb::Float64, n::Int,
+    we::Float64, wd::Float64)::Tuple{Int,Float64,Float64}
+    a = n * wd
+    b = leff * wb
+    c = n * we
+    if abs(a) < SINGULAR_EPS
+        # Linear case: b·s + c = 0
+        abs(b) < SINGULAR_EPS && return (0, 0.0, 0.0)
+        s = -c / b
+        s > 0.0 && return (1, s^2, 0.0)
+        return (0, 0.0, 0.0)
+    end
+    disc = b^2 - 4 * a * c
+    disc < 0.0 && return (0, 0.0, 0.0)
+    sd = sqrt(disc)
+    s1 = (-b + sd) / (2 * a)
+    s2 = (-b - sd) / (2 * a)
+    if s1 > 0.0
+        if s2 > 0.0
+            return (2, s1^2, s2^2)
+        end
+        return (1, s1^2, 0.0)
+    elseif s2 > 0.0
+        return (1, s2^2, 0.0)
+    end
+    return (0, 0.0, 0.0)
+end
 
 """
     find_resonance_energies(leff, wb, n, we, wd) → Vector{Float64}
@@ -153,23 +302,10 @@ x = s² values for the positive real roots (the locations of the resonance
 poles of the energy integrand).
 """
 function find_resonance_energies(leff::Float64, wb::Float64, n::Int, we::Float64, wd::Float64)::Vector{Float64}
-    a = n * wd
-    b = leff * wb
-    c = n * we
+    nroots, r1, r2 = _find_resonance_energies_2(leff, wb, n, we, wd)
     roots = Float64[]
-    if abs(a) < SINGULAR_EPS
-        # Linear case: b·s + c = 0
-        abs(b) < SINGULAR_EPS && return roots
-        s = -c / b
-        s > 0.0 && push!(roots, s^2)
-    else
-        disc = b^2 - 4 * a * c
-        disc < 0.0 && return roots
-        sd = sqrt(disc)
-        for s in ((-b + sd) / (2 * a), (-b - sd) / (2 * a))
-            s > 0.0 && push!(roots, s^2)
-        end
-    end
+    nroots >= 1 && push!(roots, r1)
+    nroots >= 2 && push!(roots, r2)
     return roots
 end
 
@@ -185,38 +321,40 @@ const NARROW_POLE_XMAX = 25.0
 const MAX_ENERGY_BREAKS = 12
 
 """
-    _quadgk_breaks(f, pts, atol, rtol, segbuf) → (I, E)
+    _quadgk_breaks(f, pts, npts, atol, rtol, segbuf) → (I, E)
 
-`quadgk(f, pts...)` for a runtime-length sorted breakpoint vector of 2 to `MAX_ENERGY_BREAKS`
-points, dispatched on the length so each call is a constant-arity splat (a Vector splat is
-type-unstable in the hot loop).
+`quadgk(f, pts...)` for the first `npts` entries of a sorted breakpoint buffer (2 to
+`MAX_ENERGY_BREAKS`), dispatched on the count so each call is a constant-arity splat
+(a Vector splat is type-unstable in the hot loop).
 """
-function _quadgk_breaks(f, pts::Vector{Float64}, atol::Float64, rtol::Float64, segbuf)
-    n = length(pts)
-    @inbounds if n == 2
+function _quadgk_breaks(f, pts::Vector{Float64}, npts::Int, atol::Float64, rtol::Float64, segbuf)
+    @inbounds if npts == 2
         quadgk(f, pts[1], pts[2]; atol, rtol, segbuf)
-    elseif n == 3
+    elseif npts == 3
         quadgk(f, pts[1], pts[2], pts[3]; atol, rtol, segbuf)
-    elseif n == 4
+    elseif npts == 4
         quadgk(f, pts[1], pts[2], pts[3], pts[4]; atol, rtol, segbuf)
-    elseif n == 5
+    elseif npts == 5
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5]; atol, rtol, segbuf)
-    elseif n == 6
+    elseif npts == 6
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6]; atol, rtol, segbuf)
-    elseif n == 7
+    elseif npts == 7
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7]; atol, rtol, segbuf)
-    elseif n == 8
+    elseif npts == 8
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8]; atol, rtol, segbuf)
-    elseif n == 9
+    elseif npts == 9
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9]; atol, rtol, segbuf)
-    elseif n == 10
+    elseif npts == 10
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9], pts[10]; atol, rtol, segbuf)
-    elseif n == 11
+    elseif npts == 11
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9], pts[10], pts[11]; atol, rtol, segbuf)
     else
         quadgk(f, pts[1], pts[2], pts[3], pts[4], pts[5], pts[6], pts[7], pts[8], pts[9], pts[10], pts[11], pts[12]; atol, rtol, segbuf)
     end
 end
+
+_quadgk_breaks(f, pts::Vector{Float64}, atol::Float64, rtol::Float64, segbuf) =
+    _quadgk_breaks(f, pts, length(pts), atol, rtol, segbuf)
 
 """
     _real_pole_regular_part(xr, p, leff, wb, n, wd) → ComplexF64
@@ -229,7 +367,7 @@ Writing `h(x) = N(x)·exp(-x)`, the limit is
 `[h′(x_res) − h(x_res)·Ω″/(2Ω′)] / (i·Ω′)`, with `h′ = (N′ − N)·exp(-x)`,
 `Ω′ = leff·wb/(2√x) + n·wd`, `Ω″ = −leff·wb/(4·x^{3/2})`.
 """
-@inline function _real_pole_regular_part(xr::Float64, p::EnergyParams, leff::Float64,
+@inline function _real_pole_regular_part(xr::Float64, p::_AnyEnergyParams, leff::Float64,
     wb::Float64, n::Int, wd::Float64)::ComplexF64
     sx = sqrt(xr)
     op = leff * wb / (2.0 * sx) + n * wd          # Ω′(x_res)
@@ -239,50 +377,93 @@ Writing `h(x) = N(x)·exp(-x)`, the limit is
     return exp(-xr) * ((dn - nn) - nn * opp / (2.0 * op)) / (im * op)
 end
 
-# Real x-space integrand minus the pole parts; a named function keeps allocation out of the QuadGK loop.
-@inline function _resonant_integrand(x::Float64, p::EnergyParams,
-    residues::Vector{ComplexF64}, x_poles::Vector{ComplexF64}, npole::Int,
-    leff::Float64, wb::Float64, n::Int, wd::Float64)::ComplexF64
-    val = _energy_integrand_real(x, p)
-    @inbounds for k in 1:npole
-        val -= residues[k] / (x - x_poles[k])
+"""
+    ResonantIntegrandU
+
+`isbits` callable for the pole-subtracted energy integrand in u = √x.  Keeping the poles and
+residues in fixed fields (rather than vectors) makes the QuadGK hot loop allocation-free.
+"""
+struct ResonantIntegrandU
+    p::EnergyKernelParams
+    npole::Int
+    xp1::ComplexF64
+    xp2::ComplexF64
+    r1::ComplexF64
+    r2::ComplexF64
+end
+
+@assert isbitstype(ResonantIntegrandU)
+
+@inline function (f::ResonantIntegrandU)(u::Float64)::ComplexF64
+    x = u * u
+    val = _energy_integrand_real_u(u, f.p)
+    if f.npole >= 1
+        val -= _fast_complex_div(f.r1, x - real(f.xp1), -imag(f.xp1))
+    end
+    if f.npole == 2
+        val -= _fast_complex_div(f.r2, x - real(f.xp2), -imag(f.xp2))
     end
     # At a ν=0 pole Ω rounds to 0 and the physical term is 0/0; substitute the nearest
-    # pole's analytic regular-part limit, keeping the other (finite) pole subtractions.
+    # pole's analytic regular-part limit, keeping the other (finite) pole subtraction.
     if !isfinite(val)
-        k = 1
-        @inbounds for j in 2:npole
-            abs(x - real(x_poles[j])) < abs(x - real(x_poles[k])) && (k = j)
-        end
-        val = _real_pole_regular_part(real(x_poles[k]), p, leff, wb, n, wd)
-        @inbounds for j in 1:npole
-            j == k && continue
-            val -= residues[j] / (x - x_poles[j])
+        if f.npole == 2 && abs(x - real(f.xp2)) < abs(x - real(f.xp1))
+            val = _real_pole_regular_part(real(f.xp2), f.p, f.p.leff, f.p.wb, f.p.n, f.p.wd)
+            val -= _fast_complex_div(f.r1, x - real(f.xp1), -imag(f.xp1))
+        else
+            val = _real_pole_regular_part(real(f.xp1), f.p, f.p.leff, f.p.wb, f.p.n, f.p.wd)
+            if f.npole == 2
+                val -= _fast_complex_div(f.r2, x - real(f.xp2), -imag(f.xp2))
+            end
         end
     end
-    return val
+    return 2.0 * u * val
 end
 
 """
-    _integrate_energy_resonant(p, leff, wb, n, we, wd, atol, rtol, segbuf=nothing) → ComplexF64
+    CGLIntegrandX
 
-Energy integral over real `x ∈ [0, X_ENERGY_MAX]`, as in Fortran PENTRC (energy.f90). Each resonance pole
-`x_pole = x_res − i·ν/Ω′` is removed by principal value + residue (Sokhotski-Plemelj) and the smooth remainder is
-integrated in `u = √x`. The collisionless case is the exact ν→0⁺ limit: the signed zero of `−pole_offset` carries its
-causal branch and the analytic regular-part limit its on-axis `0/0`. Poles narrower than `NARROW_POLE_FRACTION` of
-their position get extra breakpoints at ±2 and ±10 widths.
+`isbits` callable for the direct x-space CGL integrand (no resonance denominator or pole).
 """
-function _integrate_energy_resonant(p::EnergyParams, leff::Float64, wb::Float64,
-    n::Int, we::Float64, wd::Float64,
-    atol::Float64, rtol::Float64, segbuf=nothing)::ComplexF64
-    x_res_list = find_resonance_energies(leff, wb, n, we, wd)   # ≤ 2 roots of a quadratic in √x
-    x_poles = ComplexF64[]
-    residues = ComplexF64[]
-    sizehint!(x_poles, length(x_res_list))
-    sizehint!(residues, length(x_res_list))
-    pole_contribution = ComplexF64(0.0)
+struct CGLIntegrandX
+    p::EnergyKernelParams
+end
 
-    for xr in x_res_list
+@assert isbitstype(CGLIntegrandX)
+
+@inline (f::CGLIntegrandX)(x::Float64)::ComplexF64 = _energy_integrand_real(x, f.p)
+
+"""
+    _integrate_energy_fast(p::EnergyKernelParams, atol, rtol, segbuf, pts_buf) → ComplexF64
+
+Zero-allocation energy integral used by the pitch kernel.  All parameters are primitive
+(`isbits`), and `pts_buf` is a caller-owned length-`MAX_ENERGY_BREAKS` breakpoint workspace,
+so repeated λ evaluations allocate nothing.
+"""
+function _integrate_energy_fast(p::EnergyKernelParams, atol::Float64, rtol::Float64,
+    segbuf=nothing, pts_buf=nothing)::ComplexF64
+    # CGL has no resonance denominator and no pole — integrate the physical
+    # x-space integrand directly over the half line (QuadGK maps [0,∞) itself).
+    if p.f0type_id == 3
+        val, err = quadgk(CGLIntegrandX(p), 0.0, Inf; atol=atol, rtol=rtol, segbuf=segbuf)
+        check_inner_quadrature(val, err, atol, rtol, "CGL energy")
+        return val
+    end
+
+    leff = p.leff
+    wb = p.wb
+    n = p.n
+    we = p.we
+    wd = p.wd
+    nroots, rx1, rx2 = _find_resonance_energies_2(leff, wb, n, we, wd)
+    pole_contribution = ComplexF64(0.0)
+    npole = 0
+    xp1 = ComplexF64(0.0)
+    xp2 = ComplexF64(0.0)
+    r1 = ComplexF64(0.0)
+    r2 = ComplexF64(0.0)
+
+    for k in 1:nroots
+        xr = k == 1 ? rx1 : rx2
         # Poles beyond X_ENERGY_MAX (exp(-xr) negligible) lie outside the domain — drop them.
         (xr <= 0.0 || xr >= X_ENERGY_MAX) && continue
         # Ω′(x_res) = d/dx[leff·wb·√x + n·(we + wd·x)]
@@ -297,43 +478,86 @@ function _integrate_energy_resonant(p::EnergyParams, leff::Float64, wb::Float64,
         R = _energy_numerator(xr, p) * exp(-xr) / (im * omega_prime)
         # Add-back ∫₀^xmax R/(x - x_pole) dx = R·[log(xmax - x_pole) - log(-x_pole)].
         pole_contribution += R * (log(X_ENERGY_MAX - x_pole) - log(-x_pole))
-        push!(x_poles, x_pole)
-        push!(residues, R)
+        if npole == 0
+            npole = 1
+            xp1 = x_pole
+            r1 = R
+        else
+            npole = 2
+            xp2 = x_pole
+            r2 = R
+        end
     end
 
-    npole = length(residues)
-
     # Physical integrand N(x)·exp(-x)/(i·Ω) minus the subtracted pole parts, in u = √x.
-    integrand_u = u -> 2u * _resonant_integrand(u * u, p, residues, x_poles, npole, leff, wb, n, wd)
+    f = ResonantIntegrandU(p, npole, xp1, xp2, r1, r2)
     u_max = sqrt(X_ENERGY_MAX)
 
     if npole == 0
-        val, err = quadgk(integrand_u, 0.0, u_max; atol=atol, rtol=rtol, segbuf=segbuf)
+        val, err = quadgk(f, 0.0, u_max; atol=atol, rtol=rtol, segbuf=segbuf)
         check_inner_quadrature(val, err, atol, rtol, "energy")
         return val
     end
 
     # Breakpoints: each pole's real part, plus ±2 and ±10 widths around a narrow pole, in u.
-    pts = Vector{Float64}(undef, 0)
-    sizehint!(pts, MAX_ENERGY_BREAKS)
-    push!(pts, 0.0)
-    push!(pts, u_max)
-    for xp in x_poles
-        xr = real(xp)
-        push!(pts, sqrt(xr))
-        w = abs(imag(xp))
-        if 0 < w < NARROW_POLE_FRACTION * xr && xr < NARROW_POLE_XMAX
-            for d in (-10w, -2w, 2w, 10w)
-                xb = xr + d
-                0.0 < xb < X_ENERGY_MAX && push!(pts, sqrt(xb))
+    pts = pts_buf === nothing ? Vector{Float64}(undef, MAX_ENERGY_BREAKS) : pts_buf
+    npts = 0
+    @inbounds begin
+        npts += 1; pts[npts] = 0.0
+        npts += 1; pts[npts] = u_max
+        for k in 1:npole
+            xp = k == 1 ? xp1 : xp2
+            xr = real(xp)
+            npts += 1; pts[npts] = sqrt(xr)
+            w = abs(imag(xp))
+            if 0 < w < NARROW_POLE_FRACTION * xr && xr < NARROW_POLE_XMAX
+                for d in (-10w, -2w, 2w, 10w)
+                    xb = xr + d
+                    if 0.0 < xb < X_ENERGY_MAX
+                        npts += 1; pts[npts] = sqrt(xb)
+                    end
+                end
             end
         end
+        # Inline insertion sort (npts ≤ MAX_ENERGY_BREAKS) and in-place dedup: no allocations.
+        for i in 2:npts
+            v = pts[i]
+            j = i - 1
+            while j >= 1 && pts[j] > v
+                pts[j+1] = pts[j]
+                j -= 1
+            end
+            pts[j+1] = v
+        end
+        m = 0
+        for i in 1:npts
+            if m == 0 || pts[i] != pts[m]
+                m += 1
+                pts[m] = pts[i]
+            end
+        end
+        npts = m
     end
-    sort!(pts)
-    unique!(pts)
-    smooth_val, err = _quadgk_breaks(integrand_u, pts, atol, rtol, segbuf)
+    smooth_val, err = _quadgk_breaks(f, pts, npts, atol, rtol, segbuf)
     check_inner_quadrature(smooth_val, err, atol, rtol, "energy")
     return smooth_val + pole_contribution
+end
+
+"""
+    _integrate_energy_resonant(p, leff, wb, n, we, wd, atol, rtol, segbuf=nothing, pts_buf=nothing) → ComplexF64
+
+Energy integral over real `x ∈ [0, X_ENERGY_MAX]`, as in Fortran PENTRC (energy.f90). Each resonance pole
+`x_pole = x_res − i·ν/Ω′` is removed by principal value + residue (Sokhotski-Plemelj) and the smooth remainder is
+integrated in `u = √x`. The collisionless case is the exact ν→0⁺ limit: the signed zero of `−pole_offset` carries its
+causal branch and the analytic regular-part limit its on-axis `0/0`. Poles narrower than `NARROW_POLE_FRACTION` of
+their position get extra breakpoints at ±2 and ±10 widths.
+"""
+function _integrate_energy_resonant(p::_AnyEnergyParams, leff::Float64, wb::Float64,
+    n::Int, we::Float64, wd::Float64,
+    atol::Float64, rtol::Float64, segbuf=nothing, pts_buf=nothing)::ComplexF64
+    pk = EnergyKernelParams(p.wn, p.wt, we, wd, wb, p.nuk, leff, n,
+        p.nufac, p.qt, p.nutype_id, p.f0type_id)
+    return _integrate_energy_fast(pk, atol, rtol, segbuf, pts_buf)
 end
 
 """
@@ -357,16 +581,8 @@ function integrate_energy(wn::Float64, wt::Float64, we::Float64, wd::Float64,
     p = EnergyParams(wn, wt, we, wd, wb, nuk, leff, n,
         nutype, f0type, nufac, qt)
 
-    # CGL has no resonance denominator and no pole — integrate the physical
-    # x-space integrand directly over the half line (QuadGK maps [0,∞) itself).
-    if f0type == "cgl"
-        val, err = quadgk(x -> _energy_integrand_real(x, p), 0.0, Inf; atol=atol, rtol=rtol, segbuf=segbuf)
-        check_inner_quadrature(val, err, atol, rtol, "CGL energy")
-        return val
-    end
-
     # One resonant path for any collisionality: pole x_pole = x_res - i·ν/Ω′ (real for ν≡0).
-    return _integrate_energy_resonant(p, leff, wb, n, we, wd, atol, rtol, segbuf)
+    return _integrate_energy_fast(EnergyKernelParams(p), atol, rtol, segbuf, nothing)
 end
 
 """
