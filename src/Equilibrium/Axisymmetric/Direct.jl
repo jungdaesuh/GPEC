@@ -457,7 +457,8 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
     # Save each step before refinement, as the Fortran does
     callback = DiscreteCallback((u, t, i) -> true, refine_affect!; save_positions=(true, false))
 
-    prob = ODEProblem{true}(direct_fieldline_der!, u0, (0.0, 2π), params)
+    prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+        direct_fieldline_der!, u0, (0.0, 2π), params)
     # Dense output so the surface can be sampled at prescribed SFL angles between solver steps.
     rtol = equil_config.flux_surface_rtol
     sol = solve(prob, Vern9(); callback=callback, reltol=rtol, abstol=equil_abstol(rtol), dt=2π / 200, adaptive=true, dense=true)

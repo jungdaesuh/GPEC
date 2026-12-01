@@ -34,6 +34,20 @@ function propagator_start(chunks::Vector{IntegrationChunk}, i::Int, bases::Abstr
 end
 
 """
+    _riccati_chunk_der!(du, u, p, psi)
+
+Top-level typed right-hand side of the ideal EL ODE for a chunk propagator. Keeping it out of the solve closure
+lets `FullSpecialize` generate a direct call instead of a `FunctionWrappers` indirection.
+"""
+function _riccati_chunk_der!(du::Array{ComplexF64,3}, u::Array{ComplexF64,3},
+    p::Tuple{Equilibrium.PlasmaEquilibrium,MatrixSplines,ModeIndices,Base.RefValue{Int},Base.RefValue{Int}},
+    psi::Float64)
+    equil, mats, modes, spline_hint, mats_hint = p
+    el_derivatives!(du, u, false, equil, mats, modes, psi, spline_hint, mats_hint)
+    return nothing
+end
+
+"""
     chunk_propagator(chunk, u0, rtol, equil, mats, modes) -> ChunkPropagator
 
 Integrate the ideal EL ODE over `chunk` from the start basis `u0` at relative tolerance `rtol`, keeping every
@@ -44,12 +58,10 @@ function chunk_propagator(chunk::IntegrationChunk, u0::Array{ComplexF64,3}, rtol
     # A zero-width chunk only carries its start basis.
     chunk.psi_start == chunk.psi_end && return ChunkPropagator(copy(u0), [chunk.psi_start], [copy(u0)])
     tspan = chunk.direction == 1 ? (chunk.psi_start, chunk.psi_end) : (chunk.psi_end, chunk.psi_start)
-    spline_hint, mats_hint = Ref(1), Ref(1)
-    function derivative!(du, u, _, psi)
-        el_derivatives!(du, u, false, equil, mats, modes, psi, spline_hint, mats_hint)
-        return nothing
-    end
-    sol = solve_el(ODEProblem(derivative!, copy(u0), tspan), rtol; save_everystep=true)
+    params = (equil, mats, modes, Ref(1), Ref(1))
+    prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+        _riccati_chunk_der!, copy(u0), tspan, params)
+    sol = solve_el(prob, rtol; save_everystep=true)
     return ChunkPropagator(sol.u[end], sol.t, sol.u)
 end
 
@@ -58,9 +70,9 @@ end
 
 Multiply `odet.u` by the chunk propagator `prop` [Glasser, Kolemen & Glasser 2018, Phys. Plasmas 25, 032507, Eq. 29].
 """
-function apply_propagator!(odet::OdeState, prop::ChunkPropagator)
+@with_pool pool function apply_propagator!(odet::OdeState, prop::ChunkPropagator)
     N = size(odet.u, 1)
-    work = Matrix{ComplexF64}(undef, 2N, N)
+    work = acquire!(pool, ComplexF64, 2N, N)
     @views work[1:N, :] .= odet.u[:, :, 1]
     @views work[(N+1):(2N), :] .= odet.u[:, :, 2]
     state_from_basis!(odet.u, prop.u, work)
@@ -72,15 +84,27 @@ end
 Solve the chunk propagator `prop` against `odet.u`, which carries a state across a backward chunk
 [Glasser, Kolemen & Glasser 2018, Phys. Plasmas 25, 032507, Eq. 33].
 """
-function apply_propagator_inverse!(odet::OdeState, prop::ChunkPropagator)
+@with_pool pool function apply_propagator_inverse!(odet::OdeState, prop::ChunkPropagator)
     N = size(odet.u, 1)
-    lhs = Matrix{ComplexF64}(undef, 2N, 2N)
-    rhs = Matrix{ComplexF64}(undef, 2N, N)
+    lhs = acquire!(pool, ComplexF64, 2N, 2N)
+    rhs = acquire!(pool, ComplexF64, 2N, N)
     @views lhs[1:N, :] .= prop.u[:, :, 1]
     @views lhs[(N+1):(2N), :] .= prop.u[:, :, 2]
     @views rhs[1:N, :] .= odet.u[:, :, 1]
     @views rhs[(N+1):(2N), :] .= odet.u[:, :, 2]
-    x = lhs \ rhs
-    odet.u[:, :, 1] .= view(x, 1:N, :)
-    odet.u[:, :, 2] .= view(x, (N+1):(2N), :)
+    Utilities.with_blas_threads(1) do
+        # `lhs \ rhs` reaches `Diagonal` before `istril`/`istriu`; keep the same dispatch order so a diagonal
+        # propagator inverts via `Diagonal` exactly as the baseline `lhs \ rhs` did.
+        if isdiag(lhs)
+            ldiv!(Diagonal(lhs), rhs)
+        elseif istril(lhs)
+            ldiv!(LowerTriangular(lhs), rhs)
+        elseif istriu(lhs)
+            ldiv!(UpperTriangular(lhs), rhs)
+        else
+            ldiv!(lu!(lhs), rhs)
+        end
+    end
+    @views odet.u[:, :, 1] .= rhs[1:N, :]
+    @views odet.u[:, :, 2] .= rhs[(N+1):(2N), :]
 end

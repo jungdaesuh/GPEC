@@ -750,7 +750,8 @@ function integrate_el_region!(
     end
 
     cb = DiscreteCallback((u, t, integrator) -> true, segment_callback!)
-    prob = ODEProblem(sing_der!, odet.u, (chunk.psi_start, chunk.psi_end), (ctrl, equil, mats, intr, odet, chunk))
+    prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+        sing_der!, odet.u, (chunk.psi_start, chunk.psi_end), (ctrl, equil, mats, intr, odet, chunk))
     rtol = ctrl.algorithm.eulerlagrange_tolerance
     sol = solve_el(prob, rtol; callback=cb)
 
