@@ -328,18 +328,39 @@ end
 
 # FFTW plan creation is not thread-safe, so cache one real plan pair per transform length
 # under a lock. Executing a cached plan via `mul!` with per-call buffers is thread-safe.
+# The cache is FIFO-bounded: `_BALLOONING_FFT_PLAN_ORDER` tracks insertion order and the
+# oldest plans are evicted once `MAX_FFT_PLAN_CACHE` is reached (bounded memory under the
+# arbitrary transform sizes of a scan). `empty!`/`clear!` on the cache stay safe: the order
+# vector is only consulted under the lock and stale keys are skipped while evicting.
+const MAX_FFT_PLAN_CACHE = 32
 const _BALLOONING_FFT_PLAN_LOCK = ReentrantLock()
 const _BALLOONING_FFT_PLAN_CACHE = Dict{Int, Any}()
+const _BALLOONING_FFT_PLAN_ORDER = Int[]
 
 function _ballooning_fft_plans(n::Int)
     lock(_BALLOONING_FFT_PLAN_LOCK)
     try
-        return get!(_BALLOONING_FFT_PLAN_CACHE, n) do
-            (
-                FFTW.plan_rfft(Vector{Float64}(undef, n)),
-                FFTW.plan_irfft(Vector{ComplexF64}(undef, n ÷ 2 + 1), n)
-            )
+        cached = get(_BALLOONING_FFT_PLAN_CACHE, n, nothing)
+        cached === nothing || return cached
+
+        plans = (
+            FFTW.plan_rfft(Vector{Float64}(undef, n)),
+            FFTW.plan_irfft(Vector{ComplexF64}(undef, n ÷ 2 + 1), n)
+        )
+        # An external `empty!` leaves stale keys in the order queue: prune them before appending.
+        filter!(k -> haskey(_BALLOONING_FFT_PLAN_CACHE, k), _BALLOONING_FFT_PLAN_ORDER)
+        _BALLOONING_FFT_PLAN_CACHE[n] = plans
+        push!(_BALLOONING_FFT_PLAN_ORDER, n)
+
+        # FIFO eviction of the oldest entries; drop order entries whose cache key is gone.
+        while length(_BALLOONING_FFT_PLAN_CACHE) > MAX_FFT_PLAN_CACHE
+            if isempty(_BALLOONING_FFT_PLAN_ORDER)
+                delete!(_BALLOONING_FFT_PLAN_CACHE, first(keys(_BALLOONING_FFT_PLAN_CACHE)))
+            else
+                delete!(_BALLOONING_FFT_PLAN_CACHE, popfirst!(_BALLOONING_FFT_PLAN_ORDER))
+            end
         end
+        return plans
     finally
         unlock(_BALLOONING_FFT_PLAN_LOCK)
     end

@@ -118,4 +118,219 @@ using TOML
         rm(joinpath(ex6, "gpec.h5"); force=true)
         true
     end
+
+    # Surrogate-campaign API: in-memory runs (write_output=false) and reuse of the equilibrium and
+    # local-stability results across toroidal-mode sweeps, with the two-pass grid freshness guard.
+    @testset "write_output=false is zero-disk and matches the written run" begin
+        mktempdir() do dir
+            cp(joinpath(ex1, "gpec.toml"), joinpath(dir, "gpec.toml"))
+            @test !isfile(joinpath(dir, "gpec.h5"))
+            quiet = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([dir]; write_output=false)
+            end
+            @test !isfile(joinpath(dir, "gpec.h5"))
+            @test quiet.ffs !== nothing
+            @test quiet.local_stability !== nothing
+            GeneralizedPerturbedEquilibrium.main([dir])
+            @test isfile(joinpath(dir, "gpec.h5"))
+            et = h5open(h -> read(h["ForceFreeStates/FreeBoundaryStability/eigenmode_energies"])[1],
+                joinpath(dir, "gpec.h5"), "r")
+            @test et == quiet.ffs.free_boundary.et[1]
+        end
+    end
+
+    @testset "fixed-grid equil + local_stability reuse is exact" begin
+        mktempdir() do dir
+            cp(joinpath(ex1, "gpec.toml"), joinpath(dir, "gpec.toml"))
+            first = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([dir]; write_output=false)
+            end
+            second = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([dir]; write_output=false,
+                    equil=first.equil, local_stability=first.local_stability)
+            end
+            # A fixed grid keeps the supplied equilibrium object, so the supplied local stability is valid.
+            @test second.equil === first.equil
+            @test second.local_stability === first.local_stability
+            @test second.ffs.free_boundary.et[1] == first.ffs.free_boundary.et[1]
+            @test !isfile(joinpath(dir, "gpec.h5"))
+        end
+    end
+
+    @testset "two-pass re-form recomputes a supplied local_stability" begin
+        mktempdir() do dir
+            deck = TOML.parsefile(joinpath(ex1, "gpec.toml"))
+            eq = deck["Equilibrium"]
+            eq["grid_type"] = "auto"
+            eq["mpsi"] = 0
+            eq["psi_accuracy"] = 0.05
+            eq["mtheta"] = 64
+            for key in ("mr", "mz", "ma")
+                deck["Solovev"][key] = 32
+            end
+            deck["LocalStability"]["alpha_boundary_scan"] = false
+            deck["Ballooning"]["n_scan"] = 4
+            open(io -> TOML.print(io, deck), joinpath(dir, "gpec.toml"), "w")
+            first = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([dir]; write_output=false)
+            end
+            stale = first.local_stability
+            @test stale !== nothing
+            second = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([dir]; write_output=false,
+                    equil=first.equil, local_stability=stale)
+            end
+            # The two-pass solve re-forms onto a new equilibrium object, so the supplied result is stale.
+            @test second.ffs.equil !== first.equil
+            @test second.local_stability !== stale
+            @test second.local_stability.psi == second.equil.profiles.xs
+        end
+    end
+
+    # A supplied local-stability result is reused only when it was solved on this exact equilibrium
+    # with this deck's problem/algorithm settings.
+    @testset "local_stability reuse requires a matching equilibrium and settings" begin
+        mktempdir() do base_dir
+            cp(joinpath(ex1, "gpec.toml"), joinpath(base_dir, "gpec.toml"))
+            base = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([base_dir]; write_output=false)
+            end
+            stale = base.local_stability
+            @test stale !== nothing
+
+            # A different equilibrium with the same fixed grid: old checks only asked `ffs.equil === equil`.
+            mktempdir() do other_dir
+                deck = TOML.parsefile(joinpath(ex1, "gpec.toml"))
+                deck["Solovev"]["q0"] = 2.1
+                open(io -> TOML.print(io, deck), joinpath(other_dir, "gpec.toml"), "w")
+                other = redirect_stdio(stdout=devnull, stderr=devnull) do
+                    GeneralizedPerturbedEquilibrium.main([other_dir]; write_output=false, local_stability=stale)
+                end
+                @test other.ffs.equil === other.equil
+                @test other.local_stability !== stale
+                @test other.local_stability.problem.equil === other.equil
+                @test other.local_stability.psi == other.equil.profiles.xs
+                @test !isfile(joinpath(other_dir, "gpec.h5"))
+            end
+
+            # The same equilibrium but a changed alpha_boundary_scan must recompute for the new deck.
+            changed = TOML.parsefile(joinpath(base_dir, "gpec.toml"))
+            changed["LocalStability"]["alpha_boundary_scan"] = false
+            open(io -> TOML.print(io, changed), joinpath(base_dir, "gpec.toml"), "w")
+            recomputed = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([base_dir]; write_output=false,
+                    equil=base.equil, local_stability=stale)
+            end
+            @test recomputed.equil === base.equil
+            @test recomputed.local_stability !== stale
+            @test recomputed.local_stability.problem.alpha_boundary_scan == false
+            @test isempty(recomputed.local_stability.ballooning_psi)
+            @test recomputed.ffs.free_boundary.et[1] == base.ffs.free_boundary.et[1]
+            @test !isfile(joinpath(base_dir, "gpec.h5"))
+        end
+    end
+
+    @testset "a deck without [LocalStability] never returns a supplied result" begin
+        mktempdir() do dir
+            deck = TOML.parsefile(joinpath(ex1, "gpec.toml"))
+            open(io -> TOML.print(io, deck), joinpath(dir, "gpec.toml"), "w")
+            with_ls = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([dir]; write_output=false)
+            end
+            stale = with_ls.local_stability
+            @test stale !== nothing
+
+            delete!(deck, "LocalStability")
+            delete!(deck, "Ballooning")
+            open(io -> TOML.print(io, deck), joinpath(dir, "gpec.toml"), "w")
+            without_ls = redirect_stdio(stdout=devnull, stderr=devnull) do
+                GeneralizedPerturbedEquilibrium.main([dir]; write_output=false,
+                    equil=with_ls.equil, local_stability=stale)
+            end
+            @test without_ls.local_stability === nothing
+            @test without_ls.ffs !== nothing
+            @test !isfile(joinpath(dir, "gpec.h5"))
+        end
+    end
+
+    @testset "h5 replay with write_output=false leaves --output-dir empty" begin
+        template_dir = joinpath(@__DIR__, "test_data", "regression_tj_ideal_example")
+        mktempdir() do source_dir
+            cp(joinpath(template_dir, "gpec.toml"), joinpath(source_dir, "gpec.toml"))
+            cp(joinpath(@__DIR__, "..", "examples", "TJ_ideal_example", "forcing.dat"), joinpath(source_dir, "forcing.dat"))
+            cp(joinpath(@__DIR__, "..", "examples", "TJ_kinetic_NTV_example", "kinetic.dat"), joinpath(source_dir, "kinetic.dat"))
+            deck = TOML.parsefile(joinpath(source_dir, "gpec.toml"))
+            deck["Equilibrium"]["kinetic_file"] = "kinetic.dat"
+            deck["ForcingTerms"] = Dict{String,Any}("forcing_data_file" => "forcing.dat", "forcing_data_format" => "ascii")
+            deck["PerturbedEquilibrium"] = Dict{String,Any}("compute_singular_coupling" => true)
+            open(io -> TOML.print(io, deck), joinpath(source_dir, "gpec.toml"), "w")
+
+            @info "Generating a gpec.h5 snapshot with forcing and kinetic side files"
+            GeneralizedPerturbedEquilibrium.main([source_dir])
+            source_h5 = joinpath(source_dir, "gpec.h5")
+            @test isfile(source_h5)
+            h5open(source_h5, "r") do h5
+                @test haskey(h5, "Input/RawInputs/ForcingTerms")
+                @test haskey(h5, "Input/RawInputs/Kinetic")
+            end
+
+            mktempdir() do empty_dir
+                replay = redirect_stdio(stdout=devnull, stderr=devnull) do
+                    GeneralizedPerturbedEquilibrium.main([source_h5, "--output-dir", empty_dir]; write_output=false)
+                end
+                @test replay.ffs !== nothing
+                @test replay.pe !== nothing
+                @test isempty(readdir(empty_dir))
+            end
+
+            # An absolute --output-name must not let a side file escape into that directory either.
+            mktempdir() do empty_dir
+                replay = redirect_stdio(stdout=devnull, stderr=devnull) do
+                    GeneralizedPerturbedEquilibrium.main([source_h5, "--output-dir", empty_dir,
+                        "--output-name", joinpath(empty_dir, "replay.h5")]; write_output=false)
+                end
+                @test replay.ffs !== nothing
+                @test replay.pe !== nothing
+                @test isempty(readdir(empty_dir))
+            end
+
+            # A relative override resolves against --output-dir, not the temporary side-file directory.
+            mktempdir() do root
+                out_dir = joinpath(root, "out")
+                mkpath(out_dir)
+                cp(joinpath(@__DIR__, "..", "examples", "TJ_ideal_example", "forcing.dat"),
+                    joinpath(root, "forcing_relative.dat"))
+                replay = redirect_stdio(stdout=devnull, stderr=devnull) do
+                    GeneralizedPerturbedEquilibrium.main([source_h5, "--output-dir", out_dir,
+                        "--override", "ForcingTerms.forcing_data_file=\"../forcing_relative.dat\"",
+                        "--override", "ForcingTerms.forcing_data_format=\"ascii\""]; write_output=false)
+                end
+                @test replay.ffs !== nothing
+                @test replay.pe !== nothing
+                @test isempty(readdir(out_dir))
+            end
+
+            # All four side-file suffixes, including tolerance and wall, stay inside side_file_dir
+            # even for an absolute output name; without it they stay relative to output_dir.
+            @testset "_replay_side_target scopes side files correctly" begin
+                mktempdir() do side_dir
+                    out_dir = joinpath(side_dir, "out")
+                    output_name = joinpath(out_dir, "nested", "replay.h5")
+                    for suffix in values(GeneralizedPerturbedEquilibrium._RERUN_SIDE_FILES)
+                        dest, deck_val = GeneralizedPerturbedEquilibrium._replay_side_target(
+                            out_dir, side_dir, output_name, suffix)
+                        @test dirname(dest) == side_dir
+                        @test deck_val == dest
+                        @test isabspath(deck_val)
+                        @test basename(dest) == "replay" * suffix
+
+                        dest, deck_val = GeneralizedPerturbedEquilibrium._replay_side_target(
+                            out_dir, nothing, "replay.h5", suffix)
+                        @test dest == joinpath(out_dir, "replay" * suffix)
+                        @test deck_val == "replay" * suffix
+                    end
+                end
+            end
+        end
+    end
 end

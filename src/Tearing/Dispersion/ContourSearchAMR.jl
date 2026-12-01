@@ -55,6 +55,8 @@ AMRResult(cells::Vector{AMRCell}, Q::Vector{ComplexF64}, Δ::Vector{ComplexF64})
     return Δ
 end
 
+import ..Utilities
+
 # Evaluate `f` at every uncached point of `qs` (threaded when `parallel` and several threads exist),
 # then fill `cache` serially to avoid Dict races. `f` must be thread-safe.
 function _bulk_eval_into_cache!(cache::Dict{ComplexF64,ComplexF64}, f,
@@ -74,14 +76,10 @@ function _bulk_eval_into_cache!(cache::Dict{ComplexF64,ComplexF64}, f,
     if parallel && Threads.nthreads() > 1
         # Pin BLAS to one thread: concurrent multithreaded `det()` reductions are not reproducible
         # and can flip the extracted root between near-degenerate solutions.
-        _blas0 = BLAS.get_num_threads()
-        BLAS.set_num_threads(1)
-        try
+        Utilities.with_blas_threads(1) do
             Threads.@threads for k in eachindex(new_qs)
                 new_vals[k] = ComplexF64(f(new_qs[k]))
             end
-        finally
-            BLAS.set_num_threads(_blas0)
         end
     else
         @inbounds for k in eachindex(new_qs)

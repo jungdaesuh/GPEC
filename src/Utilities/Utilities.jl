@@ -21,24 +21,59 @@ module Utilities
 
 using LinearAlgebra: BLAS
 
+# Process-wide BLAS thread guard: `_BLAS_ACTIVE_CAPS` is the multiset of the caps of every
+# active `with_blas_threads` call, and `_BLAS_SAVED_ORIG` the count to restore when it drains.
+const _BLAS_THREAD_LOCK = ReentrantLock()
+const _BLAS_ACTIVE_CAPS = Int[]
+const _BLAS_SAVED_ORIG = Ref{Int}(0)
+
 """
     with_blas_threads(f, n::Int=1)
 
-Execute `f()` with `LinearAlgebra.BLAS` configured to `n` threads, restoring the
+Execute `f()` with `LinearAlgebra.BLAS` configured to at most `n` threads, restoring the
 previous BLAS thread count on normal return or exception. Skips calling
-`BLAS.set_num_threads` when the current thread count already equals `n`.
+`BLAS.set_num_threads` when the current thread count already equals the target.
+
+Nested and concurrent calls share one process-wide guard: the active caps form a multiset and
+the BLAS thread count is the minimum of them, so every task sees at most its own `n` threads
+(`NoOversubscription`) and the count returns to the entry value when the last call leaves
+(`ExactRestore`). `f()` always runs outside the lock.
 """
 function with_blas_threads(f::F, n::Int=1) where {F}
     n >= 1 || throw(ArgumentError("BLAS thread count must be >= 1, got $n"))
-    old = BLAS.get_num_threads()
-    if old == n
-        return f()
+    Base.cconvert(Cint, n) # throws InexactError (e.g. typemax(Int)) before mutating state
+    lock(_BLAS_THREAD_LOCK)
+    try
+        # First active request records the count to restore; nested/concurrent entries only add a cap.
+        was_empty = isempty(_BLAS_ACTIVE_CAPS)
+        orig = was_empty ? BLAS.get_num_threads() : _BLAS_SAVED_ORIG[]
+        target = was_empty ? n : min(minimum(_BLAS_ACTIVE_CAPS), n)
+        # Apply the thread count first: a failed set leaves the guard state untouched.
+        BLAS.get_num_threads() != target && BLAS.set_num_threads(target)
+        was_empty && (_BLAS_SAVED_ORIG[] = orig)
+        push!(_BLAS_ACTIVE_CAPS, n)
+    finally
+        unlock(_BLAS_THREAD_LOCK)
     end
-    BLAS.set_num_threads(n)
     try
         return f()
     finally
-        BLAS.set_num_threads(old)
+        lock(_BLAS_THREAD_LOCK)
+        try
+            # Remove exactly one matching cap (the last, keeping the vector small and in place).
+            idx = 0
+            @inbounds for i in length(_BLAS_ACTIVE_CAPS):-1:1
+                if _BLAS_ACTIVE_CAPS[i] == n
+                    idx = i
+                    break
+                end
+            end
+            idx != 0 && deleteat!(_BLAS_ACTIVE_CAPS, idx)
+            target = isempty(_BLAS_ACTIVE_CAPS) ? _BLAS_SAVED_ORIG[] : minimum(_BLAS_ACTIVE_CAPS)
+            BLAS.get_num_threads() != target && BLAS.set_num_threads(target)
+        finally
+            unlock(_BLAS_THREAD_LOCK)
+        end
     end
 end
 export with_blas_threads

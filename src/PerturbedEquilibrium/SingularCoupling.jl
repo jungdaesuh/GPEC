@@ -309,9 +309,7 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
     nstep = solution.step
     # ξ′ evaluation preference: the ideal EL relation, or the interpolated stored RHS for kinetic runs.
     use_el = mats.kinetic === nothing
-    _blas_nthreads = BLAS.get_num_threads()
-    BLAS.set_num_threads(1)
-    try
+    Utilities.with_blas_threads(1) do
         Threads.@threads :static for row in 1:length(resonant_pairs)
             (s, nn) = resonant_pairs[row]
             sing_surf = ffs.surfaces[s]
@@ -401,8 +399,6 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
                 @info "Row $row: q=$(@sprintf("%.3f", sing_surf.q)), ψ=$(@sprintf("%.3f", sing_surf.psifac)), m=$m_res, n=$nn, Δ'(diag)=$(@sprintf("%.3e", dp_diag))"
             end
         end
-    finally
-        BLAS.set_num_threads(_blas_nthreads)
     end
 
     # Conform the stored matrices to b̃ space, C̃ = C·R with R = S·A (Pharr 2026); `coupling_flux` keeps the flux-space

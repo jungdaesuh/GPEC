@@ -119,4 +119,166 @@
             BLAS.set_num_threads(orig)
         end
     end
+
+    @testset "with_blas_threads concurrent NoOversubscription and ExactRestore" begin
+        with_blas_threads = GeneralizedPerturbedEquilibrium.Utilities.with_blas_threads
+        orig = BLAS.get_num_threads()
+        try
+            BLAS.set_num_threads(orig == 1 ? 2 : orig)
+            saved = BLAS.get_num_threads()
+
+            # Overlapping tasks with different caps: each must observe at most its own cap, so the
+            # shared BLAS count is the minimum of the active caps, and the final exit restores `saved`.
+            violated = Threads.Atomic{Bool}(false)
+            @sync for k in 1:8
+                Threads.@spawn begin
+                    cap = isodd(k) ? 1 : 2
+                    with_blas_threads(cap) do
+                        BLAS.get_num_threads() <= cap || (violated[] = true)
+                        sleep(0.01)
+                        BLAS.get_num_threads() <= cap || (violated[] = true)
+                    end
+                end
+            end
+            @test !violated[]
+            @test BLAS.get_num_threads() == saved
+
+            # Exception exits also decrement and restore while overlapping.
+            failures = Threads.Atomic{Int}(0)
+            oversub = Threads.Atomic{Bool}(false)
+            @sync for _ in 1:4
+                Threads.@spawn begin
+                    try
+                        with_blas_threads(1) do
+                            BLAS.get_num_threads() <= 1 || (oversub[] = true)
+                            sleep(0.01)
+                            error("intentional concurrent failure")
+                        end
+                    catch err
+                        err isa ErrorException && Threads.atomic_add!(failures, 1)
+                    end
+                end
+            end
+            @test failures[] == 4
+            @test !oversub[]
+            @test BLAS.get_num_threads() == saved
+
+            # Nested caps: the inner call tightens to its cap, the outer cap returns on its exit.
+            BLAS.set_num_threads(2)
+            outer_seen = Ref(0)
+            inner_seen = Ref(0)
+            after_seen = Ref(0)
+            with_blas_threads(2) do
+                outer_seen[] = BLAS.get_num_threads()
+                with_blas_threads(1) do
+                    inner_seen[] = BLAS.get_num_threads()
+                end
+                after_seen[] = BLAS.get_num_threads()
+            end
+            @test outer_seen[] == 2
+            @test inner_seen[] == 1
+            @test after_seen[] == 2
+            @test BLAS.get_num_threads() == 2
+        finally
+            BLAS.set_num_threads(orig)
+        end
+    end
+
+    @testset "with_blas_threads rejects unrepresentable caps before mutating state" begin
+        U = GeneralizedPerturbedEquilibrium.Utilities
+        with_blas_threads = U.with_blas_threads
+        orig = BLAS.get_num_threads()
+        try
+            BLAS.set_num_threads(orig == 1 ? 2 : orig)
+            saved = BLAS.get_num_threads()
+            @test_throws InexactError with_blas_threads(identity, typemax(Int))
+            @test BLAS.get_num_threads() == saved
+            @test isempty(U._BLAS_ACTIVE_CAPS)
+
+            # A later call still works from a clean guard: it caps, runs, and restores the entry count.
+            seen = Ref(0)
+            val = with_blas_threads(1) do
+                seen[] = BLAS.get_num_threads()
+                :ok
+            end
+            @test val === :ok
+            @test seen[] == 1
+            @test BLAS.get_num_threads() == saved
+            @test isempty(U._BLAS_ACTIVE_CAPS)
+        finally
+            BLAS.set_num_threads(orig)
+        end
+    end
+
+    @testset "threaded brute_force_scan respects concurrent and nested BLAS caps" begin
+        U = GeneralizedPerturbedEquilibrium.Utilities
+        scan = GeneralizedPerturbedEquilibrium.Tearing.brute_force_scan
+        orig = BLAS.get_num_threads()
+        try
+            BLAS.set_num_threads(orig == 1 ? 2 : orig)
+            saved = BLAS.get_num_threads()
+
+            # Overlapping scans under an outer cap must all see the scan's one-thread floor.
+            observed = Threads.Atomic{Int}(0)
+            residual(q) = begin
+                Threads.atomic_max!(observed, BLAS.get_num_threads())
+                sleep(0.002)
+                q * q - 1
+            end
+            oversub = Threads.Atomic{Bool}(false)
+            @sync for _ in 1:4
+                Threads.@spawn U.with_blas_threads(saved) do
+                    scan(residual, (-2.0, 2.0), (-2.0, 2.0); nre=7, nim=7, threaded=true)
+                    BLAS.get_num_threads() <= saved || (oversub[] = true)
+                end
+            end
+            @test observed[] == 1
+            @test !oversub[]
+            @test BLAS.get_num_threads() == saved
+
+            # Nesting the scan under an explicit one-thread cap restores that cap on exit.
+            U.with_blas_threads(1) do
+                scan(residual, (-2.0, 2.0), (-2.0, 2.0); nre=5, nim=5, threaded=true)
+                @test BLAS.get_num_threads() == 1
+            end
+            @test BLAS.get_num_threads() == saved
+        finally
+            BLAS.set_num_threads(orig)
+        end
+    end
+
+    @testset "ballooning FFT plan cache prunes stale FIFO entries after empty!" begin
+        LS = GeneralizedPerturbedEquilibrium.LocalStability
+        maxcache = LS.MAX_FFT_PLAN_CACHE
+        cache = LS._BALLOONING_FFT_PLAN_CACHE
+        order = LS._BALLOONING_FFT_PLAN_ORDER
+        try
+            lock(LS._BALLOONING_FFT_PLAN_LOCK) do
+                empty!(cache)
+                empty!(order)
+            end
+            for n in 100:(100 + maxcache - 1)
+                LS._ballooning_fft_plans(n)
+            end
+            @test length(cache) == maxcache
+            @test length(order) == maxcache
+
+            # An external empty! leaves every old key in the order queue; the next insertion prunes them.
+            empty!(cache)
+            @test isempty(cache)
+            @test length(order) == maxcache
+            first_new = 500
+            for n in first_new:(first_new + maxcache + 2)
+                LS._ballooning_fft_plans(n)
+            end
+            @test length(order) == length(cache) <= maxcache
+            @test Set(order) == Set(keys(cache))
+            @test order == collect((first_new + 3):(first_new + maxcache + 2))
+        finally
+            lock(LS._BALLOONING_FFT_PLAN_LOCK) do
+                empty!(cache)
+                empty!(order)
+            end
+        end
+    end
 end

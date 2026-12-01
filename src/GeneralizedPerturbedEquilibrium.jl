@@ -92,12 +92,25 @@ using .ForceFreeStates: ForceBalanceProblem, kinetic_matrices, _prepare_solve, m
 include("Deck.jl")
 include("Display.jl")
 
-function main(args::Vector{String}=String[]; dd::Union{IMASdd.dd,Nothing}=nothing)
+function main(args::Vector{String}=String[]; dd::Union{IMASdd.dd,Nothing}=nothing,
+              write_output::Bool=true,
+              equil::Union{Nothing,Equilibrium.PlasmaEquilibrium}=nothing,
+              local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing)
     # Every input source builds a ready `(inputs, eq_config, additional_input)` and hands it to
     # `main_from_inputs`: a gpec.toml working directory, an IMAS `dd`, or a gpec.h5 snapshot.
     if !isempty(args) && endswith(lowercase(args[1]), ".h5")
-        inputs, eq_config, additional_input, path, git_version, preloaded_coils = build_inputs_from_h5(args)
-        return main_from_inputs(inputs, eq_config, additional_input, path, git_version; preloaded_coil_sets=preloaded_coils)
+        if write_output
+            inputs, eq_config, additional_input, path, git_version, preloaded_coils = build_inputs_from_h5(args)
+            return main_from_inputs(inputs, eq_config, additional_input, path, git_version;
+                preloaded_coil_sets=preloaded_coils, write_output, equil, local_stability)
+        else
+            return mktempdir() do tmpdir
+                inputs, eq_config, additional_input, path, git_version, preloaded_coils =
+                    build_inputs_from_h5(args; side_file_dir=tmpdir)
+                return main_from_inputs(inputs, eq_config, additional_input, path, git_version;
+                    preloaded_coil_sets=preloaded_coils, write_output, equil, local_stability)
+            end
+        end
     end
 
     path = length(args) >= 1 ? args[1] : "./"
@@ -108,7 +121,8 @@ function main(args::Vector{String}=String[]; dd::Union{IMASdd.dd,Nothing}=nothin
     @info "\n$_BANNER\n  GPEC - Generalized Perturbed Equilibrium Code  [$git_version]\n$_BANNER"
 
     inputs, eq_config, additional_input = build_inputs_from_toml(path; dd=dd)
-    return main_from_inputs(inputs, eq_config, additional_input, path, git_version)
+    return main_from_inputs(inputs, eq_config, additional_input, path, git_version;
+        write_output, equil, local_stability)
 end
 
 """
@@ -134,7 +148,8 @@ end
 
 """
     main_from_inputs(inputs, eq_config, additional_input, path, git_version;
-                     preloaded_coil_sets=nothing)
+                     preloaded_coil_sets=nothing, write_output=true, equil=nothing,
+                     local_stability=nothing)
 
 Run the pipeline every input source (`build_inputs_from_*`) funnels into. `additional_input` is forwarded
 to `PlasmaEquilibrium`: a prebuilt `DirectRunInput`/`InverseRunInput` (rerun), an analytic `*Config` or
@@ -145,6 +160,17 @@ the result into the one `[Run] output_file`; a deck without `[ForceFreeStates]` 
 equilibrium and writes nothing. The raw forcing file contents are captured in
 `Input/RawInputs/ForcingTerms/`, and `preloaded_coil_sets` lets the rerun path inject the coil
 geometry stored in `Input/RawInputs/Coils/`.
+
+`write_output=false` skips every HDF5 write (the output file is never created or touched) and
+returns the same named tuple, for surrogate campaigns that only consume the results in memory.
+
+`equil` reuses an already-built equilibrium instead of constructing one; its stage is recorded
+with `0.0` s. `local_stability` is reused only when the force-free-states solve kept that exact
+equilibrium object (`ffs.equil === equil`) and the supplied problem and algorithm still match the
+deck (`problem.equil === equil`, `theta_k`, `alpha_boundary_scan`, and `Ballooning` settings);
+otherwise it is recomputed on `ffs.equil`. A deck without `[LocalStability]`, or without
+`[ForceFreeStates]`, returns `local_stability = nothing` so no stale result leaks into the tuple
+or the output file.
 
 Returns `(; equil, local_stability, ffs, match, resp, pe, kinetic, error_fields, tearing)`, each
 `nothing` when its section is absent. `equil` is the equilibrium the stages used (the solve's, on
@@ -157,17 +183,27 @@ function main_from_inputs(
     additional_input,
     path::String,
     git_version::String;
-    preloaded_coil_sets::Union{Nothing,Vector{ForcingTerms.CoilSet}}=nothing
+    preloaded_coil_sets::Union{Nothing,Vector{ForcingTerms.CoilSet}}=nothing,
+    write_output::Bool=true,
+    equil::Union{Nothing,Equilibrium.PlasmaEquilibrium}=nothing,
+    local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing
 )
     total_start = time()
     # Per-stage wall-clock seconds, written to Info/Runtimes at the end of the run.
     runtimes = Vector{Pair{String,Float64}}()
     deck = parse_deck(inputs, path)
     (; output_file, verbose) = deck.run
-    local_stability = ffs = match = resp = pe = kinetic = error_fields = tearing = nothing
+    ffs = match = resp = pe = kinetic = error_fields = tearing = nothing
 
-    equil = _timed_stage(runtimes, "equilibrium", "Equilibrium") do
-        Equilibrium.PlasmaEquilibrium(eq_config, additional_input)
+    # A caller may hand in a built equilibrium (a fixed-grid campaign); its stage costs nothing here.
+    supplied_equil = equil
+    equil = if supplied_equil === nothing
+        _timed_stage(runtimes, "equilibrium", "Equilibrium") do
+            Equilibrium.PlasmaEquilibrium(eq_config, additional_input)
+        end
+    else
+        push!(runtimes, "equilibrium" => 0.0)
+        supplied_equil
     end
     # The KineticForces stage needs the NTV view; stop before any solve rather than after the perturbed equilibrium.
     deck.kinetic_forces !== nothing && equil.kinetic !== nothing && !Equilibrium.has_ntv_fields(equil.kinetic) &&
@@ -178,11 +214,25 @@ function main_from_inputs(
             solve(ForceBalanceProblem(equil; deck.force_balance.keywords...), deck.force_balance.algorithm; verbose)
         end
         # Every later stage, local stability included, sees the equilibrium the solve formed (re-formed on the two-pass grid).
+        # A supplied local stability is only valid if it was solved on this exact equilibrium with this deck's settings.
+        kept_equil = ffs.equil === equil
         equil = ffs.equil
         if deck.local_stability !== nothing
-            local_stability = _timed_stage(runtimes, "local_stability", "Local Stability") do
-                solve(LocalStabilityProblem(equil; deck.local_stability.problem...), deck.local_stability.algorithm; verbose)
+            expected_ls_prob = LocalStabilityProblem(equil; deck.local_stability.problem...)
+            reuse_local_stability = local_stability !== nothing && kept_equil &&
+                local_stability.problem.equil === equil &&
+                isequal(local_stability.problem.theta_k, expected_ls_prob.theta_k) &&
+                local_stability.problem.alpha_boundary_scan == expected_ls_prob.alpha_boundary_scan &&
+                isequal(local_stability.algorithm, deck.local_stability.algorithm)
+            if reuse_local_stability
+                push!(runtimes, "local_stability" => 0.0)
+            else
+                local_stability = _timed_stage(runtimes, "local_stability", "Local Stability") do
+                    solve(expected_ls_prob, deck.local_stability.algorithm; verbose)
+                end
             end
+        else
+            local_stability = nothing
         end
         if deck.match !== nothing
             ffs = _timed_stage(runtimes, "match", "Match") do
@@ -190,10 +240,15 @@ function main_from_inputs(
             end
             match = ffs.match
         end
-        h5open(output_file, "w") do target
-            save_to_hdf5(target, ffs; git_version, local_stability)
+        if write_output
+            h5open(output_file, "w") do target
+                save_to_hdf5(target, ffs; git_version, local_stability)
+            end
+            @info "Results written to $output_file"
         end
-        @info "Results written to $output_file"
+    else
+        # No solve means no valid local-stability result for this deck; never leak a supplied one.
+        local_stability = nothing
     end
 
     if deck.perturbed_equilibrium !== nothing
@@ -204,7 +259,7 @@ function main_from_inputs(
                 coil_sets=preloaded_coil_sets, verbose, deck.perturbed_equilibrium.drive...)
         end
         resp = pe.response
-        save_to_hdf5(output_file, pe)
+        write_output && save_to_hdf5(output_file, pe)
     end
 
     # Without [PerturbedEquilibrium], [KineticForces] only sets the kinetic source of the force-free-states solve.
@@ -212,7 +267,7 @@ function main_from_inputs(
         kinetic = _timed_stage(runtimes, "kinetic_forces", "KineticForces") do
             kinetic_torque(pe, deck.kinetic_forces; verbose)
         end
-        save_to_hdf5(output_file, kinetic)
+        write_output && save_to_hdf5(output_file, kinetic)
     end
 
     if deck.error_fields !== nothing
@@ -222,19 +277,19 @@ function main_from_inputs(
             ErrorFields.error_fields(resp, pe.coil_sets, ForcingTerms.CoilConfig(deck.forcing); ef.ctrl, ef.tolerances, ef.monte_carlo,
                 scenario, ef.risk, ef.ntv, kinetic=something(deck.kinetic_forces, KineticForcesControl()), pe.regularization_width, verbose)
         end
-        save_to_hdf5(output_file, error_fields)
+        write_output && save_to_hdf5(output_file, error_fields)
     end
 
     if deck.tearing !== nothing
         tearing = _timed_stage(runtimes, "tearing", "Tearing") do
             solve(TearingProblem(ffs; deck.tearing.problem...), deck.tearing.model; config=deck.tearing.config)
         end
-        save_to_hdf5(output_file, tearing)
+        write_output && save_to_hdf5(output_file, tearing)
     end
 
     total_dt = time() - total_start
     push!(runtimes, "total" => total_dt)
-    ffs === nothing || _write_runtimes!(output_file, runtimes)
+    write_output && ffs !== nothing && _write_runtimes!(output_file, runtimes)
     @info "\n$_BANNER\n  GPEC completed successfully in $(@sprintf("%.3f", total_dt)) s\n$_BANNER"
 
     return (; equil, local_stability, ffs, match, resp, pe, kinetic, error_fields, tearing)

@@ -1,4 +1,5 @@
 # Regular-grid Q-plane scan of a complex residual; `find_growth_rates` extracts roots from the result.
+import ..Utilities
 
 """
     ScanResult
@@ -57,16 +58,12 @@ function brute_force_scan(f, Q_re_range::NTuple{2,<:Real},
     if threaded
         # Pin BLAS to one thread: concurrent multithreaded `det()` reductions are not reproducible
         # and can flip the extracted root run-to-run.
-        _blas0 = BLAS.get_num_threads()
-        BLAS.set_num_threads(1)
-        try
+        Utilities.with_blas_threads(1) do
             Threads.@threads for j in 1:nim
                 for i in 1:nre
                     Δ[i, j] = f(Q[i, j])
                 end
             end
-        finally
-            BLAS.set_num_threads(_blas0)
         end
     else
         for j in 1:nim, i in 1:nre
