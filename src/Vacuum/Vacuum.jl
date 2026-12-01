@@ -8,6 +8,7 @@ using SparseArrays
 using AdaptiveArrayPools
 
 import ..Equilibrium
+import ..Utilities
 using ..Utilities.FourierTransforms: FourierTransform, compute_fourier_coefficients
 
 include("Utilities.jl")
@@ -530,10 +531,12 @@ function compute_vacuum_response!(
     threaded::Bool=true,
     wall_cache::Union{Nothing,_WallMatrixCache}=nothing
 )
-    if inputs.nzeta == 1
-        _compute_vacuum_response_2d!(vac_data, inputs, wall_settings; compute_Iv, threaded, wall_cache)
-    else
-        _compute_vacuum_response_3d!(vac_data, inputs, wall_settings; compute_Iv)
+    Utilities.with_blas_threads(1) do
+        if inputs.nzeta == 1
+            _compute_vacuum_response_2d!(vac_data, inputs, wall_settings; compute_Iv, threaded, wall_cache)
+        else
+            _compute_vacuum_response_3d!(vac_data, inputs, wall_settings; compute_Iv)
+        end
     end
 end
 end

@@ -263,8 +263,10 @@
             @test length(cache) == maxcache
             @test length(order) == maxcache
 
-            # An external empty! leaves every old key in the order queue; the next insertion prunes them.
-            empty!(cache)
+            # Removing cached keys leaves stale entries in _BALLOONING_FFT_PLAN_ORDER; the next insertion prunes them.
+            lock(LS._BALLOONING_FFT_PLAN_LOCK) do
+                empty!(cache)
+            end
             @test isempty(cache)
             @test length(order) == maxcache
             first_new = 500
