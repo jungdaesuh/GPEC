@@ -177,13 +177,16 @@ end
 # returns a non-finite value so the caller's regular-part limit branch fires.
 const _FAST_DIV_LO = 1e-70
 const _FAST_DIV_HI = 1e70
-@inline _in_safe_div_range(x::Float64) = (x == 0.0) || (_FAST_DIV_LO <= abs(x) <= _FAST_DIV_HI)
+@inline function _in_safe_div_range(x::Float64)::Bool
+    ax = abs(x)
+    return (ax == 0.0) | ((_FAST_DIV_LO <= ax) & (ax <= _FAST_DIV_HI))
+end
 
 @inline function _fast_real_div_complex(num_re::Float64, a::Float64, b::Float64)::ComplexF64
-    if a == 0.0 && b == 0.0
+    if (a == 0.0) & (b == 0.0)
         return ComplexF64(num_re / 0.0, 0.0)
     end
-    if _in_safe_div_range(a) && _in_safe_div_range(b) && _in_safe_div_range(num_re)
+    if _in_safe_div_range(a) & _in_safe_div_range(b) & _in_safe_div_range(num_re)
         inv_d2 = num_re / (a * a + b * b)
         return ComplexF64(a * inv_d2, -b * inv_d2)
     end
@@ -191,12 +194,12 @@ const _FAST_DIV_HI = 1e70
 end
 
 @inline function _fast_complex_div(c::ComplexF64, a::Float64, b::Float64)::ComplexF64
-    if a == 0.0 && b == 0.0
+    if (a == 0.0) & (b == 0.0)
         return ComplexF64(NaN, NaN)
     end
     cr = real(c)
     ci = imag(c)
-    if _in_safe_div_range(a) && _in_safe_div_range(b) && _in_safe_div_range(cr) && _in_safe_div_range(ci)
+    if _in_safe_div_range(a) & _in_safe_div_range(b) & _in_safe_div_range(cr) & _in_safe_div_range(ci)
         inv_d2 = 1.0 / (a * a + b * b)
         return ComplexF64((cr * a + ci * b) * inv_d2, (ci * a - cr * b) * inv_d2)
     end

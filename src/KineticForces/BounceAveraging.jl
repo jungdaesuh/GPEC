@@ -1174,11 +1174,14 @@ function _bounce_samples!(
             if contig_mfac
                 m0 = mfac[1]
                 step = cispi(2.0 * θ)
-                e = ComplexF64(1.0)  # dead init: mi == 1 reanchors below
-                @inbounds for mi in 1:mpert
-                    e = ((mi - 1) & 15) == 0 ? cispi(2.0 * (m0 + mi - 1) * θ) : e * step
-                    dbob += dbob_m_f[mi] * e
-                    divx += divx_m_f[mi] * e
+                @inbounds for b in 1:16:mpert
+                    e = cispi(2.0 * (m0 + b - 1) * θ)
+                    hi = min(b + 15, mpert)
+                    for mi in b:hi
+                        dbob += dbob_m_f[mi] * e
+                        divx += divx_m_f[mi] * e
+                        e *= step
+                    end
                 end
             else
                 @inbounds for mi in 1:mpert
@@ -1296,18 +1299,25 @@ function _bounce_samples!(
         if contig_mfac
             m0 = mfac[1]
             step = cispi(2.0 * θ)
-            e = ComplexF64(1.0)  # dead init: mi == 1 reanchors below
             if has_perturbation
-                @inbounds for mi in 1:mpert
-                    e = ((mi - 1) & 15) == 0 ? cispi(2.0 * (m0 + mi - 1) * θ) : e * step
-                    expm[mi] = e
-                    dbob += dbob_m_f[mi] * e
-                    divx += divx_m_f[mi] * e
+                @inbounds for b in 1:16:mpert
+                    e = cispi(2.0 * (m0 + b - 1) * θ)
+                    hi = min(b + 15, mpert)
+                    for mi in b:hi
+                        expm[mi] = e
+                        dbob += dbob_m_f[mi] * e
+                        divx += divx_m_f[mi] * e
+                        e *= step
+                    end
                 end
             else
-                @inbounds for mi in 1:mpert
-                    e = ((mi - 1) & 15) == 0 ? cispi(2.0 * (m0 + mi - 1) * θ) : e * step
-                    expm[mi] = e
+                @inbounds for b in 1:16:mpert
+                    e = cispi(2.0 * (m0 + b - 1) * θ)
+                    hi = min(b + 15, mpert)
+                    for mi in b:hi
+                        expm[mi] = e
+                        e *= step
+                    end
                 end
             end
         else
@@ -1379,21 +1389,28 @@ function _bounce_harmonic_tail(
     ntheta = length(fsi_wb)
 
     # ptot_i = pl_i + (1-σ)/pl_i with |pl_i| = 1, so 1/pl_i = conj(pl_i).
-    # Overwrite pl in place: it is not needed in its raw form again.
-    pl_denom = (2 - sigma) * total_wb
-    pl = scr.pl  # per-surface scratch; fully overwritten
-    @inbounds for i in 1:ntheta
-        p = cis(-twopi * lnq * fsi_wb[i] / pl_denom)
-        pl[i] = sigma == 1 ? p :
-                (sigma == 0 ? ComplexF64(2.0 * real(p), 0.0) : p + (1 - sigma) * conj(p))
+    arg_scale = -twopi * lnq / ((2 - sigma) * total_wb)
+    bj_integral = ComplexF64(0.0)
+    if sigma == 0
+        re = 0.0
+        im_acc = 0.0
+        @inbounds for i in 1:ntheta
+            w_c = scr.int_w[i] * cos(arg_scale * fsi_wb[i])
+            jv = jvtheta[i]
+            re += w_c * real(jv)
+            im_acc -= w_c * imag(jv)
+        end
+        bj_integral = ComplexF64(2.0 * re, 2.0 * im_acc)
+    elseif sigma == 1
+        @inbounds for i in 1:ntheta
+            bj_integral += scr.int_w[i] * (conj(jvtheta[i]) * cis(arg_scale * fsi_wb[i]))
+        end
+    else
+        @inbounds for i in 1:ntheta
+            p = cis(arg_scale * fsi_wb[i])
+            bj_integral += scr.int_w[i] * (conj(jvtheta[i]) * (p + (1 - sigma) * conj(p)))
+        end
     end
-
-    # Action bounce integral (exact-cubic quadrature, as for the totals above).
-    bj_samples = scr.bj_samples
-    @inbounds for i in 1:ntheta
-        bj_samples[i] = conj(jvtheta[i]) * pl[i]
-    end
-    bj_integral = dot(scr.int_w, bj_samples)
 
     # |δJ|² — division by 2 corrects the quadratic form
     dJdJ_val = wbbar * abs(bj_integral)^2 / 2.0 / ro^2
@@ -1413,11 +1430,21 @@ function _bounce_harmonic_tail(
     # ptot_i = pl_i + (1-σ)/pl_i with |pl_i| = 1, so 1/pl_i = conj(pl_i).
     # Overwrite pl in place: it is not needed in its raw form again.
     pl_denom = (2 - sigma) * total_wb
+    arg_scale = -twopi * lnq / pl_denom
     pl = scr.pl  # per-surface scratch; fully overwritten
-    @inbounds for i in 1:ntheta
-        p = cis(-twopi * lnq * fsi_wb[i] / pl_denom)
-        pl[i] = sigma == 1 ? p :
-                (sigma == 0 ? ComplexF64(2.0 * real(p), 0.0) : p + (1 - sigma) * conj(p))
+    if sigma == 0
+        @inbounds for i in 1:ntheta
+            pl[i] = ComplexF64(2.0 * cos(arg_scale * fsi_wb[i]), 0.0)
+        end
+    elseif sigma == 1
+        @inbounds for i in 1:ntheta
+            pl[i] = cis(arg_scale * fsi_wb[i])
+        end
+    else
+        @inbounds for i in 1:ntheta
+            p = cis(arg_scale * fsi_wb[i])
+            pl[i] = p + (1 - sigma) * conj(p)
+        end
     end
 
     # Action bounce integral (exact-cubic quadrature, as for the totals above).

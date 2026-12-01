@@ -5,6 +5,8 @@
 # decaying exponential pair, then the Galerkin.jl Hermite assembly solves [0, s_m] with
 # v(s_m) = Us + Δ·Ub + c₁E₁ + c₂E₂. Method and rationale: docs/src/inner_layer.md.
 
+import ...Utilities
+
 """
     ode_matrix([CT,] p::ToroidalLayerParameters, Q, x) -> SMatrix{6,6,CT}
 
@@ -337,18 +339,27 @@ function solve_ray(params::ToroidalLayerParameters, Q::ComplexF64;
 
     # s_m: where every exponential family has decayed 45 e-folds from the origin, from the local spectrum.
     # When s_m ≳ S (small |Q|) the series data are applied at S directly.
+    eθ = cis(θ)
     s_m = let acc = 0.0, sprev = 0.0, out = Sv
-        for sk in exp10.(range(-2, log10(Sv); length=400))
-            gdec = Inf
-            for λ in eigvals(Matrix(cis(θ) * ode_matrix(params, Q, cis(θ) * sk)))
-                g = -real(λ)                    # backward-growth = forward-decay rate
-                g > 10.0 / sk && (gdec = min(gdec, g))
-            end
-            isfinite(gdec) && (acc += gdec * (sk - sprev))
-            sprev = sk
-            if acc >= 45.0
-                out = sk
-                break
+        A_work = Matrix{ComplexF64}(undef, 6, 6)
+        Utilities.with_blas_threads(1) do
+            for t in range(-2.0, log10(Sv); length=400)
+                sk = exp10(t)
+                gdec = Inf
+                M = eθ * ode_matrix(params, Q, eθ * sk)
+                @inbounds for j in 1:6, i in 1:6
+                    A_work[i, j] = M[i, j]
+                end
+                for λ in eigvals!(A_work)
+                    g = -real(λ)                # backward-growth = forward-decay rate
+                    g > 10.0 / sk && (gdec = min(gdec, g))
+                end
+                isfinite(gdec) && (acc += gdec * (sk - sprev))
+                sprev = sk
+                if acc >= 45.0
+                    out = sk
+                    break
+                end
             end
         end
         sm_fac * max(out, 2.0)
@@ -356,7 +367,7 @@ function solve_ray(params::ToroidalLayerParameters, Q::ComplexF64;
 
     local Us, Ub, E, bc_cond, Sbvp
     if s_m < 0.98 * Sv
-        UsS, UbS = handoff === nothing ? _power_states(cache, cis(θ) * Sv) : handoff
+        UsS, UbS = handoff === nothing ? _power_states(cache, eθ * Sv) : handoff
         Us, Ub, E = march_boundary(params, Q, θ, Sv, s_m, UsS, UbS;
             rtol=march_rtol, growth=growth, seed=seed,
             ztrk=ztrk, purge_budget=purge_budget, dp_res=dp_res)
