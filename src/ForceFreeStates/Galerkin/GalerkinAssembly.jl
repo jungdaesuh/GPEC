@@ -29,6 +29,8 @@
 
 @inline sing_get_ua_gal!(out, g::GalSingAsymp, z::Float64) =
     z >= 0 ? sing_get_ua_res!(out, g.right, z) : sing_get_ua_res!(out, g.left, -z)
+@inline sing_get_ua_gal_cut!(out, g::GalSingAsymp, z::Float64) =
+    z >= 0 ? sing_get_ua_res_cut!(out, g.right, z) : sing_get_ua_res_cut!(out, g.left, -z)
 @inline function sing_get_dua_gal!(out, g::GalSingAsymp, z::Float64)
     if z >= 0
         sing_get_dua_res!(out, g.right, z)
@@ -51,18 +53,28 @@ Optional `*buf` matrices are filled and returned instead of allocating. Port of 
 """
 function gal_get_fkg(mats::MatrixSplines, intr::ForceFreeStatesInternal, x::Float64, q::Float64;
     Fbuf::Union{Nothing,Matrix{ComplexF64}}=nothing, Kbuf::Union{Nothing,Matrix{ComplexF64}}=nothing,
-    Gbuf::Union{Nothing,Matrix{ComplexF64}}=nothing)
+    Gbuf::Union{Nothing,Matrix{ComplexF64}}=nothing, sf_buf::Union{Nothing,Vector{Float64}}=nothing,
+    hint::Base.RefValue{Int}=mats._hint)
     N = intr.numpert_total
-    sf = vec((intr.mlow:intr.mhigh) .- q .* (intr.nlow:intr.nhigh)')
+    nm = intr.mhigh - intr.mlow + 1
+    nn = intr.nhigh - intr.nlow + 1
+    sf = sf_buf === nothing ? Vector{Float64}(undef, N) : sf_buf
+    @inbounds for j in 1:nn
+        nq = q * (intr.nlow + j - 1)
+        base = (j - 1) * nm
+        for i in 1:nm
+            sf[base + i] = (intr.mlow + i - 1) - nq
+        end
+    end
 
     F = Fbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Fbuf
     K = Kbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Kbuf
     G = Gbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Gbuf
     # Reuse G as factor scratch before evaluating Ḡ.
-    mats.ideal.F_spline_lower(vec(G), x; hint=mats._hint)
+    mats.ideal.F_spline_lower(vec(G), x; hint=hint)
     mul!(F, LowerTriangular(G), adjoint(LowerTriangular(G)))
-    mats.ideal.K_spline(vec(K), x; hint=mats._hint)
-    mats.ideal.G_spline(vec(G), x; hint=mats._hint)
+    mats.ideal.K_spline(vec(K), x; hint=hint)
+    mats.ideal.G_spline(vec(G), x; hint=hint)
 
     # scale F̄→F=Q F̄ Qᴴ and K̄→K=Q K̄ in place (Q = diag(sf))
     @inbounds for j in 1:N, i in 1:N
@@ -72,44 +84,89 @@ function gal_get_fkg(mats::MatrixSplines, intr::ForceFreeStatesInternal, x::Floa
     return F, K, G
 end
 
-"""
-    gal_gauss_quad!(cell, mats, profiles, intr, nodes, weights, swap_edge)
+# Per-interval cache of F/K/G at the right endpoint of the previous cell. Gauss-Lobatto nodes include
+# -1 and +1 exactly, so adjacent cells share that endpoint and its gal_get_fkg evaluation.
+mutable struct GalFGKCache
+    x::Float64
+    valid::Bool
+    F::Matrix{ComplexF64}
+    K::Matrix{ComplexF64}
+    G::Matrix{ComplexF64}
+    Kadj::Matrix{ComplexF64}
+end
 
-Accumulate the nonresonant Hermite stiffness block `cell.mat` by Gauss-Lobatto quadrature. Port of
+function GalFGKCache(N::Int)
+    return GalFGKCache(0.0, false, Matrix{ComplexF64}(undef, N, N), Matrix{ComplexF64}(undef, N, N),
+        Matrix{ComplexF64}(undef, N, N), Matrix{ComplexF64}(undef, N, N))
+end
+
+"""
+    gal_gauss_quad!(cell, mats, profiles, intr, nodes, weights, swap_edge; cell_mat=cell.mat, ...)
+
+Accumulate the nonresonant Hermite stiffness block `cell_mat` by Gauss-Lobatto quadrature. Port of
 `gal_gauss_quad` (gal.f). When `swap_edge` (the final cell of the last interval), the
 right-node value/slope DOFs (Fortran pb(2)↔pb(3)) are swapped so the edge-value DOF lands at index 3,
-matching the free-boundary BC (gal.f).
+matching the free-boundary BC (gal.f). Optional hoisted `Fbuf`/`Kbuf`/`Gbuf`/`sf_buf`, the per-interval
+`qhint`/`hint` and a `GalFGKCache` make the streamed assembly allocation-free; the cached right endpoint
+skips the duplicated `gal_get_fkg` at the left node of the next cell.
 """
 function gal_gauss_quad!(cell::GalCell, mats::MatrixSplines, profiles, intr::ForceFreeStatesInternal,
-    nodes::Vector{Float64}, weights::Vector{Float64}, swap_edge::Bool)
+    nodes::Vector{Float64}, weights::Vector{Float64}, swap_edge::Bool;
+    cell_mat::Array{ComplexF64,4}=cell.mat,
+    Fbuf::Union{Nothing,Matrix{ComplexF64}}=nothing, Kbuf::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    Gbuf::Union{Nothing,Matrix{ComplexF64}}=nothing, sf_buf::Union{Nothing,Vector{Float64}}=nothing,
+    qhint::Base.RefValue{Int}=Ref(1), hint::Base.RefValue{Int}=mats._hint,
+    cache::Union{Nothing,GalFGKCache}=nothing)
 
     N = intr.numpert_total
     np = GAL_NP
-    fill!(cell.mat, 0)
+    fill!(cell_mat, 0)
     x1, x2 = cell.x
     x0c = (x2 + x1) / 2
     dxc = (x2 - x1) / 2
-    qhint = Ref(1)
-    Fbuf = Matrix{ComplexF64}(undef, N, N)
-    Kbuf = Matrix{ComplexF64}(undef, N, N)
-    Gbuf = Matrix{ComplexF64}(undef, N, N)
+    Fbuf = Fbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Fbuf
+    Kbuf = Kbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Kbuf
+    Gbuf = Gbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Gbuf
+    sf_buf = sf_buf === nothing ? Vector{Float64}(undef, N) : sf_buf
+    Kadj = cache === nothing ? Matrix{ComplexF64}(undef, N, N) : cache.Kadj
 
     @inbounds for iq in eachindex(nodes)
         x = x0c + dxc * nodes[iq]
         w = dxc * weights[iq]
-        q = profiles.q_spline(x; hint=qhint)
-        F, K, G = gal_get_fkg(mats, intr, x, q; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf)
+        cached = cache !== nothing && cache.valid && nodes[iq] == -1.0 && cache.x == x
+        local F, K, G
+        if cached
+            F, K, G = cache.F, cache.K, cache.G
+        else
+            q = profiles.q_spline(x; hint=qhint)
+            F, K, G = gal_get_fkg(mats, intr, x, q; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf,
+                sf_buf=sf_buf, hint=hint)
+        end
         pbt, qbt = hermite_basis(x, x1, x2)
         # swap the right-node value/slope DOFs (Fortran pb(2)↔pb(3)) for the free-boundary edge
         pb = swap_edge ? (pbt[1], pbt[2], pbt[4], pbt[3]) : pbt
         qb = swap_edge ? (qbt[1], qbt[2], qbt[4], qbt[3]) : qbt
-        for ip in 0:np, ipert in 1:N, jp in 0:np, jpert in 1:N
-            cell.mat[ipert, jpert, ip+1, jp+1] +=
-                w * (
-                    F[ipert, jpert] * qb[ip+1] * qb[jp+1] +
-                    K[ipert, jpert] * qb[ip+1] * pb[jp+1] +
-                    conj(K[jpert, ipert]) * pb[ip+1] * qb[jp+1] +
-                    G[ipert, jpert] * pb[ip+1] * pb[jp+1])
+        # Transpose the conjugate once per node: every subsequent read is stride-1 in ipert.
+        for jpert in 1:N, ipert in 1:N
+            Kadj[ipert, jpert] = conj(K[jpert, ipert])
+        end
+        for jp in 0:np, ip in 0:np
+            w_ff = w * qb[ip+1] * qb[jp+1]
+            w_kp = w * qb[ip+1] * pb[jp+1]
+            w_kc = w * pb[ip+1] * qb[jp+1]
+            w_gg = w * pb[ip+1] * pb[jp+1]
+            for jpert in 1:N, ipert in 1:N
+                cell_mat[ipert, jpert, ip+1, jp+1] +=
+                    F[ipert, jpert] * w_ff + K[ipert, jpert] * w_kp +
+                    Kadj[ipert, jpert] * w_kc + G[ipert, jpert] * w_gg
+            end
+        end
+        if cache !== nothing && nodes[iq] == 1.0
+            copyto!(cache.F, F)
+            copyto!(cache.K, K)
+            copyto!(cache.G, G)
+            cache.x = x
+            cache.valid = true
         end
     end
     return cell
@@ -129,16 +186,20 @@ for `ext` cells the small solution (column 2) also forms the resonant coupling `
 """
 function gal_extension!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles,
     intr::ForceFreeStatesInternal, asymps::Vector{GalSingAsymp}, sings::Vector{SingType},
-    nn::Int, nodes::Vector{Float64}, weights::Vector{Float64})
+    nn::Int, nodes::Vector{Float64}, weights::Vector{Float64};
+    mat::Array{ComplexF64,4}=cell.mat,
+    Fbuf::Union{Nothing,Matrix{ComplexF64}}=nothing, Kbuf::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    Gbuf::Union{Nothing,Matrix{ComplexF64}}=nothing, sf_buf::Union{Nothing,Vector{Float64}}=nothing,
+    qhint::Base.RefValue{Int}=Ref(1), hint::Base.RefValue{Int}=mats._hint)
 
     N = intr.numpert_total
     np = GAL_NP
     x1, x2 = cell.x
-    qhint = Ref(1)
     # Reused F/K/G buffers for gal_get_fkg (each call's result is consumed before the next).
-    Fbuf = Matrix{ComplexF64}(undef, N, N)
-    Kbuf = Matrix{ComplexF64}(undef, N, N)
-    Gbuf = Matrix{ComplexF64}(undef, N, N)
+    Fbuf = Fbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Fbuf
+    Kbuf = Kbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Kbuf
+    Gbuf = Gbuf === nothing ? Matrix{ComplexF64}(undef, N, N) : Gbuf
+    sf_buf = sf_buf === nothing ? Vector{Float64}(undef, N) : sf_buf
 
     jsing = _cell_jsing(cell, ising)
     asymp = asymps[jsing]
@@ -175,8 +236,8 @@ function gal_extension!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles
         u = uab[:, 2, 1]      # small solution
         du = duab[:, 2, 1]
         for ipert in 1:N
-            @views cell.emat .+= cell.mat[:, ipert, :, jp+1] .* u[ipert] .+
-                                 cell.mat[:, ipert, :, jp+2] .* du[ipert]
+            @views cell.emat .+= mat[:, ipert, :, jp+1] .* u[ipert] .+
+                                 mat[:, ipert, :, jp+2] .* du[ipert]
         end
         for ipert in 1:N
             cell.ediag += conj(u[ipert]) * cell.emat[ipert, jp+1] +
@@ -184,7 +245,8 @@ function gal_extension!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles
         end
         # surface term at xb
         qb = profiles.q_spline(xb; hint=qhint)
-        Fb, Kb, _ = gal_get_fkg(mats, intr, xb, qb; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf)
+        Fb, Kb, _ = gal_get_fkg(mats, intr, xb, qb; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf,
+            sf_buf=sf_buf, hint=hint)
         pbt, _ = hermite_basis(xb, x1, x2)
         Fdu_Ku = Fb * du .+ Kb * u
         for ip in 0:np
@@ -208,7 +270,8 @@ function gal_extension!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles
             x = x0c + dxc * nodes[iq]
             w = dxc * weights[iq]
             q = profiles.q_spline(x; hint=qhint)
-            F, K, G = gal_get_fkg(mats, intr, x, q; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf)
+            F, K, G = gal_get_fkg(mats, intr, x, q; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf,
+                sf_buf=sf_buf, hint=hint)
             pbt, qbt = hermite_basis(x, x1, x2)
             uax = ua_at(x)
             ub = uax[:, 1, 1]
@@ -227,16 +290,17 @@ function gal_extension!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles
         end
     elseif cell.etype == GCT_EXT2
         for ipert in 1:N
-            @views cell.rhs .-= w1 .* (cell.mat[:, ipert, :, 0+1] .* ua1[ipert] .+
-                                       cell.mat[:, ipert, :, 1+1] .* du1[ipert])
-            @views cell.rhs .-= w2 .* (cell.mat[:, ipert, :, 2+1] .* ua2[ipert] .+
-                                       cell.mat[:, ipert, :, 3+1] .* du2[ipert])
+            @views cell.rhs .-= w1 .* (mat[:, ipert, :, 0+1] .* ua1[ipert] .+
+                                       mat[:, ipert, :, 1+1] .* du1[ipert])
+            @views cell.rhs .-= w2 .* (mat[:, ipert, :, 2+1] .* ua2[ipert] .+
+                                       mat[:, ipert, :, 3+1] .* du2[ipert])
         end
     end
 
     # --- surface terms (always; gal.f) ---
     q_l = profiles.q_spline(x1; hint=qhint)
-    Fl, Kl, _ = gal_get_fkg(mats, intr, x1, q_l; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf)
+    Fl, Kl, _ = gal_get_fkg(mats, intr, x1, q_l; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf,
+        sf_buf=sf_buf, hint=hint)
     pbt, _ = hermite_basis(x1, x1, x2)
     surf_l = Fl * du1 .+ Kl * ua1
     for ip in 0:np
@@ -247,7 +311,8 @@ function gal_extension!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles
     end
 
     q_r = profiles.q_spline(x2; hint=qhint)
-    Fr, Kr, _ = gal_get_fkg(mats, intr, x2, q_r; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf)
+    Fr, Kr, _ = gal_get_fkg(mats, intr, x2, q_r; Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf,
+        sf_buf=sf_buf, hint=hint)
     pbt, _ = hermite_basis(x2, x1, x2)
     surf_r = Fr * du2 .+ Kr * ua2
     for ip in 0:np
@@ -341,10 +406,219 @@ function gal_resonant!(cell::GalCell, ising::Int, mats::MatrixSplines, profiles,
 end
 
 """
+    gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+                       M, sol, fixed, cell_mat, full) -> ok
+
+Streamed replacement for `gal_make_arrays!`: build one cell at a time in the shared `cell_mat` scratch,
+apply the resonant/extension and boundary terms, then scatter directly into either the compact lower
+Hermitian band `M` (`full=false`, `kl+1 × ndim`) or the full LAPACK band (`full=true`, `3kl+1 × ndim`)
+and the RHS `sol`. `ok` is `false` when a cell block is nonfinite or (for two free DOFs) not Hermitian,
+or when a compact fixed-column coupling cannot be represented. No per-cell stiffness matrices are stored.
+"""
+function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
+    intr::ForceFreeStatesInternal, asymps::Vector{GalSingAsymp}, sings::Vector{SingType},
+    nn::Int, wv_edge::Union{Nothing,Matrix{ComplexF64}}, M::Matrix{ComplexF64},
+    sol::Matrix{ComplexF64}, fixed::BitVector, cell_mat::Array{ComplexF64,4}, full::Bool)
+
+    mpert = intr.numpert_total
+    np = ws.np
+    msing = length(ws.intvl) - 1
+    profiles = equil.profiles
+    ncoil = ws.nsol - 2 * msing
+    offset = full ? ws.kl + ws.ku + 1 : 1
+    nodes, weights = gausslobatto(ws.nq + 1)
+
+    fill!(M, 0)
+    fill!(sol, 0)
+
+    fixed_cols = findall(fixed)
+    fidx = zeros(Int, ws.ndim)
+    for (k, c) in enumerate(fixed_cols)
+        fidx[c] = k
+    end
+    # Free-row couplings to fixed (Dirichlet) columns, for the nonzero rpec edge values.
+    bcoup = zeros(ComplexF64, ws.ndim, length(fixed_cols))
+    ok = Ref(true)
+
+    Fbuf = Matrix{ComplexF64}(undef, mpert, mpert)
+    Kbuf = Matrix{ComplexF64}(undef, mpert, mpert)
+    Gbuf = Matrix{ComplexF64}(undef, mpert, mpert)
+    sf_buf = Vector{Float64}(undef, mpert)
+    cache = GalFGKCache(mpert)
+    isol = 0
+
+    for ising in 0:msing
+        qhint = Ref(1)
+        mhint = Ref(1)
+        cache.valid = false
+        for (ix, cell) in enumerate(ws.intvl[ising+1].cells)
+            swap_edge = (ising == msing && ix == ws.nx)
+            gal_gauss_quad!(cell, mats, profiles, intr, nodes, weights, swap_edge;
+                cell_mat=cell_mat, Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf, sf_buf=sf_buf,
+                qhint=qhint, hint=mhint, cache=cache)
+            if cell.etype == GCT_RES
+                gal_resonant!(cell, ising, mats, profiles, intr, asymps, sings, nn,
+                    ctrl.algorithm.tol, ctrl.algorithm.gnstep, intr.verbose)
+            elseif cell.etype == GCT_EXT || cell.etype == GCT_EXT1 || cell.etype == GCT_EXT2
+                gal_extension!(cell, ising, mats, profiles, intr, asymps, sings, nn, nodes, weights;
+                    mat=cell_mat, Fbuf=Fbuf, Kbuf=Kbuf, Gbuf=Gbuf, sf_buf=sf_buf,
+                    qhint=qhint, hint=mhint)
+            end
+
+            # Boundary conditions on the boundary cells, exactly as gal_set_boundary! did on cell.mat.
+            if ising == 0 && ix == 1
+                cell_mat[:, :, 1, :] .= 0
+                for idx in 1:mpert
+                    cell_mat[idx, idx, 1, 1] = 1
+                end
+            end
+            if ising == msing && ix == ws.nx
+                if ncoil > 0 || wv_edge === nothing
+                    cell_mat[:, :, 4, :] .= 0
+                    for idx in 1:mpert
+                        cell_mat[idx, idx, 4, 4] = 1
+                    end
+                elseif wv_edge !== nothing
+                    @views cell_mat[:, :, 4, 4] .+= wv_edge
+                end
+            end
+
+            res = cell.etype == GCT_RES || cell.etype == GCT_EXT
+
+            if !full
+                # Finite/Hermitian validation on the streamed block (fixed rows are not checked, as in
+                # gal_cholesky_solve!, because their columns carry the Dirichlet couplings).
+                @inbounds for jp in 0:np, ip in 0:np
+                    for jpert in 1:mpert, ipert in 1:mpert
+                        isfinite(cell_mat[ipert, jpert, ip+1, jp+1]) || (ok[] = false)
+                    end
+                end
+                if res
+                    isfinite(cell.ediag) || (ok[] = false)
+                    for v in cell.emat
+                        isfinite(v) || (ok[] = false)
+                    end
+                end
+                @inbounds for jp in 0:np, ip in 0:np, jpert in 1:mpert, ipert in 1:mpert
+                    ii = cell.map[ipert, ip+1]
+                    jj = cell.map[jpert, jp+1]
+                    (ii > jj && !fixed[ii] && !fixed[jj]) || continue
+                    dif = abs(cell_mat[ipert, jpert, ip+1, jp+1] -
+                              conj(cell_mat[jpert, ipert, jp+1, ip+1]))
+                    tol = 1e-10 * sqrt(abs(cell_mat[ipert, ipert, ip+1, ip+1])) *
+                          sqrt(abs(cell_mat[jpert, jpert, jp+1, jp+1]))
+                    dif <= tol || (ok[] = false)
+                end
+            end
+
+            if full
+                @inbounds for ip in 0:np, ipert in 1:mpert
+                    i = cell.map[ipert, ip+1]
+                    for jp in 0:np, jpert in 1:mpert
+                        j = cell.map[jpert, jp+1]
+                        M[offset+i-j, j] += cell_mat[ipert, jpert, ip+1, jp+1]
+                    end
+                    if res
+                        j = cell.emap
+                        e = cell.emat[ipert, ip+1]
+                        M[offset+i-j, j] += e
+                        M[offset+j-i, i] += conj(e)
+                    end
+                end
+                res && (M[offset, cell.emap] += cell.ediag)
+            else
+                for jp in 0:np, ip in 0:np, jpert in 1:mpert, ipert in 1:mpert
+                    ii = cell.map[ipert, ip+1]
+                    jj = cell.map[jpert, jp+1]
+                    v = cell_mat[ipert, jpert, ip+1, jp+1]
+                    if fixed[ii]
+                        continue
+                    elseif fixed[jj]
+                        bcoup[ii, fidx[jj]] += v
+                    elseif ii >= jj
+                        ii - jj <= ws.kl ||
+                            error("gal_stream_arrays!: compact band overflow i-j=$(ii-jj) > kl=$(ws.kl)")
+                        M[1+ii-jj, jj] += v
+                    end
+                end
+                if res
+                    for ip in 0:np, ipert in 1:mpert
+                        i = cell.map[ipert, ip+1]
+                        j = cell.emap
+                        e = cell.emat[ipert, ip+1]
+                        if !fixed[i]
+                            if !fixed[j]
+                                if i > j
+                                    i - j <= ws.kl ||
+                                        error("gal_stream_arrays!: compact band overflow i-j=$(i-j) > kl=$(ws.kl)")
+                                    M[1+i-j, j] += e
+                                elseif i < j
+                                    j - i <= ws.kl ||
+                                        error("gal_stream_arrays!: compact band overflow j-i=$(j-i) > kl=$(ws.kl)")
+                                    M[1+j-i, i] += conj(e)
+                                else
+                                    M[1, i] += e + conj(e)
+                                end
+                            else
+                                bcoup[i, fidx[j]] += e
+                            end
+                        elseif !fixed[j]
+                            bcoup[j, fidx[i]] += conj(e)
+                        end
+                    end
+                    fixed[cell.emap] || (M[1, cell.emap] += cell.ediag)
+                end
+            end
+
+            # RHS scatter, with the same isol counter as gal_assemble_rhs!.
+            cell.etype == GCT_NONE && continue
+            if cell.etype == GCT_EXT2 && cell.extra == GAL_SIDE_LEFT
+                isol += 1
+            elseif cell.etype == GCT_RES && cell.extra == GAL_SIDE_RIGHT
+                isol += 1
+            end
+            @inbounds for ip in 0:np, ipert in 1:mpert
+                sol[cell.map[ipert, ip+1], isol] += cell.rhs[ipert, ip+1]
+            end
+            if cell.etype == GCT_EXT || cell.etype == GCT_RES
+                sol[cell.emap, isol] += cell.erhs
+            end
+        end
+    end
+
+    # rpec coil unit sources: identity edge rows, RHS = 1 at the edge-value DOF.
+    if ncoil > 0
+        edge_map = ws.intvl[msing+1].cells[ws.nx].map
+        for ipert in 1:mpert
+            sol[edge_map[ipert, 4], 2*msing+ipert] = 1
+        end
+    end
+
+    if !full
+        # Dirichlet-column elimination for nonzero prescribed values (rpec edge), matching
+        # gal_cholesky_solve!: sol[free] -= A[free, fixed] · sol[fixed].
+        for (k, c) in enumerate(fixed_cols)
+            @inbounds for r in 1:ws.ndim
+                a = bcoup[r, k]
+                iszero(a) && continue
+                for col in 1:size(sol, 2)
+                    sol[r, col] -= a * sol[c, col]
+                end
+            end
+        end
+        for c in fixed_cols
+            M[1, c] = 1
+        end
+    end
+    return ok[]
+end
+
+"""
     gal_assemble_mat!(ws, mpert)
 
 Scatter every cell's `mat`/`emat`/`ediag` into the full-band global matrix `ws.mat`
-(`offset = kl+ku+1`). Port of `gal_assemble_mat` (gal.f).
+(`offset = kl+ku+1`). Port of `gal_assemble_mat` (gal.f); kept for the full-band fallback and direct
+callers, while `gal_stream_arrays!` is the allocation-free assembly used by `galerkin_solve`.
 """
 function gal_assemble_mat!(ws::GalWorkspace, mpert::Int)
     np = ws.np

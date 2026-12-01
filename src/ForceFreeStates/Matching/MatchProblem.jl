@@ -107,6 +107,12 @@ end
 
 # Inner-layer Δ per surface, the matching system, then the matched outer and inner profiles.
 function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel)
+    return Utilities.with_blas_threads(1) do
+        _compute_match_impl(prob, model)
+    end
+end
+
+function _compute_match_impl(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel)
     ffs = prob.ffs
     dp = ffs.delta_prime
     sings = ffs.surfaces
@@ -143,8 +149,10 @@ function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel
         inner_beven = Vector{Vector{ComplexF64}}(undef, msing) # b^ψ from Ψ₊, odd
         InnerLayer.check_layer_inputs(model, msing)
         inner_params = [InnerLayer.layer_parameters(model, sings[i], equil; eta=prob.eta[i], rho=prob.rho[i], gamma=prob.gamma, ising=i) for i in 1:msing]
-        profiles = true
-        for i in 1:msing
+        # Each surface's inner-layer solve is independent; keep the "has real profiles" flag per
+        # surface (a shared Bool would race across threads).
+        has_profile = fill(true, msing)
+        Threads.@threads :greedy for i in 1:msing
             params = inner_params[i]
             γ = 2π * im * nn * prob.rotation[i]    # forced eigenvalue, f in Hz
             rpec_eig[i] = γ
@@ -159,7 +167,7 @@ function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel
             pen[i, 2] = scale * profΨ[1, 2] * resc   # odd parity
             # A backend returning only layer-center values (real-ψ profiles not requested) skips the inner profiles.
             if length(xg) == 1
-                profiles = false
+                has_profile[i] = false
                 continue
             end
             xvar = xg .* inner.dψdx                  # X → ψ distance
@@ -169,6 +177,7 @@ function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel
             inner_bodd[i] = (scale * resc) .* vcat(reverse(profΨ[:, 2]), profΨ[:, 2])
             inner_beven[i] = (scale * resc) .* vcat(reverse(.-profΨ[:, 1]), profΨ[:, 1])
         end
+        profiles = all(has_profile)
 
         cout, cin, residual = _match_system(dp.raw, dp.coil, deltar)
 

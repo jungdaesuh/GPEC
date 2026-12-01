@@ -8,9 +8,9 @@
 """
     gal_make_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge)
 
-Assemble the global banded matrix and RHS. For each cell: Gauss-Lobatto Hermite stiffness
-(`gal_gauss_quad!`), then the resonant (`gal_resonant!`) or extension (`gal_extension!`) contributions;
-then the boundary conditions and the scatter into `ws.mat`/`ws.rhs`. Port of `gal_make_arrays`.
+Assemble the global banded matrix and RHS through the streamed cell-by-cell assembly
+(`gal_stream_arrays!`), into `ws.mat`/`ws.rhs`. Kept as the public entry point; `galerkin_solve` uses
+the compact lower-band path directly. Port of `gal_make_arrays`.
 """
 function gal_make_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
     intr::ForceFreeStatesInternal, asymps::Vector{GalSingAsymp}, sings::Vector{SingType},
@@ -18,24 +18,22 @@ function gal_make_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equil,
 
     mpert = intr.numpert_total
     msing = length(ws.intvl) - 1
-    profiles = equil.profiles
-    nodes, weights = gausslobatto(ws.nq + 1)
-
-    for ising in 0:msing
-        for (ix, cell) in enumerate(ws.intvl[ising+1].cells)
-            swap_edge = (ising == msing && ix == ws.nx)
-            gal_gauss_quad!(cell, mats, profiles, intr, nodes, weights, swap_edge)
-            if cell.etype == GCT_RES
-                gal_resonant!(cell, ising, mats, profiles, intr, asymps, sings, nn, ctrl.algorithm.tol, ctrl.algorithm.gnstep, intr.verbose)
-            elseif cell.etype == GCT_EXT || cell.etype == GCT_EXT1 || cell.etype == GCT_EXT2
-                gal_extension!(cell, ising, mats, profiles, intr, asymps, sings, nn, nodes, weights)
-            end
+    ncoil = ws.nsol - 2 * msing
+    full = size(ws.mat, 1) != ws.kl + 1
+    fixed = falses(ws.ndim)
+    axis_map = ws.intvl[1].cells[1].map
+    for ipert in 1:mpert
+        fixed[axis_map[ipert, 1]] = true
+    end
+    if ncoil > 0 || wv_edge === nothing
+        edge_map = ws.intvl[msing+1].cells[ws.nx].map
+        for ipert in 1:mpert
+            fixed[edge_map[ipert, 4]] = true
         end
     end
-
-    gal_set_boundary!(ws, mpert, wv_edge)
-    gal_assemble_mat!(ws, mpert)
-    gal_assemble_rhs!(ws, mpert)
+    cell_mat = Array{ComplexF64}(undef, mpert, mpert, ws.np + 1, ws.np + 1)
+    gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+        ws.mat, ws.rhs, fixed, cell_mat, full)
     return ws
 end
 
@@ -62,6 +60,15 @@ and two `nothing`s.
 cut solution, for a later `MatchProblem`'s composite inner profiles.
 """
 function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
+    intr::ForceFreeStatesInternal; wv=nothing, cut_solution::Bool=false)
+    # BLAS is only used in the final banded factorization/solve; run it with one thread and restore
+    # the caller's setting even if the solve throws.
+    return Utilities.with_blas_threads(1) do
+        _galerkin_solve(ctrl, equil, mats, intr; wv, cut_solution)
+    end
+end
+
+function _galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
     intr::ForceFreeStatesInternal; wv=nothing, cut_solution::Bool=false)
 
     intr.npert == 1 || error("galerkin_solve: only single-n (npert == 1) is supported")
@@ -105,19 +112,15 @@ function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines
     # the edge value DOF in one poloidal mode; the recorded plasma response is the coil block of Δ_gw.
     ncoil = ctrl.algorithm.rpec_flag ? mpert : 0
     nsol = 2 * msing + ncoil
-    intvl = [GalInterval(zeros(Float64, nx + 1), zeros(Float64, nx + 1), [GalCell(mpert) for _ in 1:nx])
-             for _ in 0:msing]
-    ws = GalWorkspace("auto", nx, ctrl.algorithm.nq, np, 0, kl, ku, ldab, nsol,
+    intvl = [GalInterval(zeros(Float64, nx + 1), zeros(Float64, nx + 1),
+                 [GalCell(mpert; alloc_mat=false) for _ in 1:nx]) for _ in 0:msing]
+    ws = GalWorkspace("auto", nx, ctrl.algorithm.nq, np, 0, kl, ku, kl + 1, nsol,
         intvl, Matrix{ComplexF64}(undef, 0, 0), Matrix{ComplexF64}(undef, 0, 0), Matrix{ComplexF64}(undef, 0, 0))
 
     for ising in 0:msing
         gal_make_grid!(ws.intvl[ising+1], ising, msing, sings, nn, psilow, psihigh, ctrl)
     end
     gal_make_map!(ws, mpert)
-
-    ws.mat = zeros(ComplexF64, ldab, ws.ndim)
-    ws.rhs = zeros(ComplexF64, ws.ndim, nsol)
-    ws.sol = zeros(ComplexF64, ws.ndim, nsol)
 
     # Free-boundary edge term wvac·psio² (wv is already singfac-scaled at qlim in free_run).
     # rpec passes wv_edge=nothing; gal_set_boundary! then applies the identity edge AND injects the coil
@@ -127,11 +130,47 @@ function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines
         wv_edge = Matrix{ComplexF64}(wv .* equil.psio^2)
     end
 
-    gal_make_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge)
+    # Dirichlet DOFs (identity rows): axis, plus the edge when rpec or fixed-boundary. Free-boundary
+    # edge DOFs remain unknowns (the vacuum block is added to their diagonal).
+    fixed = falses(ws.ndim)
+    axis_map = ws.intvl[1].cells[1].map
+    for ipert in 1:mpert
+        fixed[axis_map[ipert, 1]] = true
+    end
+    if ncoil > 0 || wv_edge === nothing
+        edge_map = ws.intvl[msing+1].cells[ws.nx].map
+        for ipert in 1:mpert
+            fixed[edge_map[ipert, 4]] = true
+        end
+    end
+
+    # Single RHS/solution buffer and the compact lower Hermitian band (ldab = kl + 1).
+    ws.sol = zeros(ComplexF64, ws.ndim, nsol)
+    ws.rhs = ws.sol
+    ws.mat = zeros(ComplexF64, kl + 1, ws.ndim)
+    cell_mat = Array{ComplexF64}(undef, mpert, mpert, np + 1, np + 1)
+
+    ok = gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+        ws.mat, ws.sol, fixed, cell_mat, false)
+    if ok && gal_zpbtrf!(ws.mat, ws.kl)
+        gal_zpbtrs!(ws.mat, ws.kl, ws.sol)
+        ws.solver = "cholesky"
+    else
+        @info "Galerkin off-diagonal entries are not Hermitian or the real-diagonal system is not positive definite; solving by LU"
+        # Rare pathological fallback: reassemble the full band and solve exactly as gal_banded_solve! would.
+        ws.ldab = ldab
+        ws.mat = zeros(ComplexF64, ldab, ws.ndim)
+        fill!(ws.sol, 0)
+        gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+            ws.mat, ws.sol, fixed, cell_mat, true)
+        gal_scaled_lu_solve!(ws.mat, ws.sol, ws.kl, ws.ku)
+        ws.solver = "LU"
+    end
+    ws.rhs = ws.sol
 
     if intr.verbose
-        offdbg = ws.kl + ws.ku + 1
-        @info "Galerkin assembly: ndim=$(ws.ndim) nsol=$nsol kl=$(ws.kl) ldab=$(ws.ldab) |rhs|=$(norm(ws.rhs))"
+        offdbg = ws.solver == "cholesky" ? 1 : ws.kl + ws.ku + 1
+        @info "Galerkin assembly: ndim=$(ws.ndim) nsol=$nsol kl=$(ws.kl) ldab=$(ws.ldab) |rhs|=$(norm(ws.sol))"
         for ising in 0:msing
             for cell in ws.intvl[ising+1].cells
                 if cell.etype == GCT_RES || cell.etype == GCT_EXT
@@ -140,10 +179,6 @@ function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines
             end
         end
     end
-
-    # --- banded solve (gal.f) ---
-    ws.sol .= ws.rhs
-    ws.solver = gal_banded_solve!(ws.mat, ws.sol, ws.kl, ws.ku, "auto")
     intr.verbose && @info "Galerkin banded solve: $(ws.solver)"
 
     # --- extract Δ′ from the small resonant coefficients (gal.f) ---
@@ -384,12 +419,37 @@ function gal_zpbtrf!(AB::Matrix{ComplexF64}, kd::Int)
     return info[] == 0
 end
 
-function gal_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
+# Direct LAPACK zpbtrs call on one contiguous block of RHS columns.
+function _gal_zpbtrs_lapack!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
     info = Ref{LinearAlgebra.BlasInt}()
     ccall((LinearAlgebra.BLAS.@blasfunc(zpbtrs_), LinearAlgebra.libblastrampoline), Cvoid,
         (Ref{UInt8}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Ptr{ComplexF64},
             Ref{LinearAlgebra.BlasInt}, Ptr{ComplexF64}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Clong),
-        'L', size(AB, 2), kd, size(B, 2), AB, max(1, stride(AB, 2)), B, max(1, stride(B, 2)), info, 1)
+        'L', size(AB, 2), kd, size(B, 2), AB, max(1, stride(AB, 2)), pointer(B), max(1, stride(B, 2)), info, 1)
     LAPACK.chklapackerror(info[])
     return B
+end
+
+"""
+    gal_zpbtrs!(AB, kd, B) -> B
+
+Solve the factored compact lower-band Hermitian system in place. Multiple RHS columns are independent:
+with more than one Julia thread they are split into contiguous column chunks and solved in parallel,
+while BLAS itself stays single-threaded so the two levels cannot oversubscribe.
+"""
+function gal_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
+    return Utilities.with_blas_threads(1) do
+        ncol = size(B, 2)
+        if B isa StridedMatrix{ComplexF64} && ncol > 1 && Threads.nthreads() > 1
+            nchunk = min(Threads.nthreads(), ncol)
+            Threads.@threads for t in 1:nchunk
+                c1 = div((t - 1) * ncol, nchunk) + 1
+                c2 = div(t * ncol, nchunk)
+                _gal_zpbtrs_lapack!(AB, kd, @view B[:, c1:c2])
+            end
+        else
+            _gal_zpbtrs_lapack!(AB, kd, B)
+        end
+        B
+    end
 end

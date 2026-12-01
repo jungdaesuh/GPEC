@@ -50,15 +50,18 @@ mutable struct GalCell
 end
 
 """
-Construct an empty `GalCell` for `mpert` poloidal modes and Hermite order `np`.
+Construct an empty `GalCell` for `mpert` poloidal modes and Hermite order `np`. The per-cell stiffness
+block `mat` is allocated by default; pass `alloc_mat=false` when a shared scratch matrix is supplied
+to the streamed assembly (`galerkin_solve`), so the cells stay lightweight.
 """
-function GalCell(mpert::Int, np::Int=GAL_NP)
+function GalCell(mpert::Int, np::Int=GAL_NP; alloc_mat::Bool=true)
+    mat = alloc_mat ? zeros(ComplexF64, mpert, mpert, np + 1, np + 1) :
+        Array{ComplexF64}(undef, 0, 0, 0, 0)
     return GalCell(GCT_NONE, GAL_SIDE_NONE, 0,
         zeros(Int, mpert, np + 1), (0.0, 0.0), 0.0,
         zero(ComplexF64), zero(ComplexF64),
         zeros(ComplexF64, mpert, np + 1),
-        zeros(ComplexF64, mpert, np + 1),
-        zeros(ComplexF64, mpert, mpert, np + 1, np + 1))
+        zeros(ComplexF64, mpert, np + 1), mat)
 end
 
 """
