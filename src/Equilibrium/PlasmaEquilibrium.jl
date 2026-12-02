@@ -312,6 +312,23 @@ function KineticProfileSplines(xs::Vector{Float64},
 end
 
 """
+    AutoGridRefinement
+
+The inputs of the solve that last refined a [`PlasmaEquilibrium`](@ref) on the two-pass auto grid,
+recorded so a later solve can reuse that grid when it covers the requested modes. Fields:
+`nlow`/`nhigh` (toroidal mode range), `singfac_min`, `psi_accuracy`, `kinetic_data` (identity of the
+attached profiles the grid was built from), and `kinetic_source` (the kinetic model, if any).
+"""
+struct AutoGridRefinement
+    nlow::Int
+    nhigh::Int
+    singfac_min::Float64
+    psi_accuracy::Float64
+    kinetic_data::Union{Nothing,KineticProfileData}
+    kinetic_source::Any
+end
+
+"""
     PlasmaEquilibrium(...)
 
 The final, self-contained result of the equilibrium reconstruction, in flux coordinates.
@@ -362,6 +379,8 @@ The final, self-contained result of the equilibrium reconstruction, in flux coor
     grid; `nothing` for file-based and IMAS equilibria.
   - `kinetic::Union{Nothing,KineticProfileData}`: the raw kinetic profiles of `config.kinetic_file` (or of
     [`attach_kinetic_profiles!`](@ref)), on the file's own ψ grid; `nothing` when none are attached
+  - `auto_refinement::Union{Nothing,AutoGridRefinement}`: the inputs the two-pass auto grid was last
+    refined for, so later solves on a wider mode range can reuse it; `nothing` before a two-pass solve
 """
 mutable struct PlasmaEquilibrium{P<:ProfileSplines,G<:GeometryProfileSplines,I2D<:FastInterpolations.CubicInterpolantND}
     config::EquilibriumConfig
@@ -391,13 +410,22 @@ mutable struct PlasmaEquilibrium{P<:ProfileSplines,G<:GeometryProfileSplines,I2D
     ingest::EquilibriumIngest
     analytic::Union{Nothing,AnalyticEquilibriumConfig}
     kinetic::Union{Nothing,KineticProfileData}
+    auto_refinement::Union{Nothing,AutoGridRefinement}
 end
 
 # Solvers build the equilibrium before PlasmaEquilibrium records its source and attaches the kinetic
-# profiles, so allow construction without them; ingest, analytic and kinetic default to nothing.
+# profiles, so allow construction without them; ingest, analytic, kinetic and auto_refinement default to nothing.
 PlasmaEquilibrium(config, params, profiles, geometry, rzphi_xs, rzphi_ys,
     rzphi_rsquared, rzphi_offset, rzphi_nu, rzphi_jac,
     eqfun_B, eqfun_metric1, eqfun_metric2, ro, zo, psio) =
     PlasmaEquilibrium(config, params, profiles, geometry, rzphi_xs, rzphi_ys,
         rzphi_rsquared, rzphi_offset, rzphi_nu, rzphi_jac,
-        eqfun_B, eqfun_metric1, eqfun_metric2, ro, zo, psio, nothing, nothing, nothing)
+        eqfun_B, eqfun_metric1, eqfun_metric2, ro, zo, psio, nothing, nothing, nothing, nothing)
+
+# The gpec.h5 rerun path rebuilds the equilibrium from stored arrays without auto-refinement state.
+PlasmaEquilibrium(config, params, profiles, geometry, rzphi_xs, rzphi_ys,
+    rzphi_rsquared, rzphi_offset, rzphi_nu, rzphi_jac,
+    eqfun_B, eqfun_metric1, eqfun_metric2, ro, zo, psio, ingest, analytic, kinetic) =
+    PlasmaEquilibrium(config, params, profiles, geometry, rzphi_xs, rzphi_ys,
+        rzphi_rsquared, rzphi_offset, rzphi_nu, rzphi_jac,
+        eqfun_B, eqfun_metric1, eqfun_metric2, ro, zo, psio, ingest, analytic, kinetic, nothing)

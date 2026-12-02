@@ -174,8 +174,36 @@ CommonSolve.solve(equil::Equilibrium.PlasmaEquilibrium, alg::AbstractIntegrator;
 Two-pass auto grid: measure the pass-1 equilibrium's curvature (profiles, geometry, and the kinetic
 model's view of its attached kinetic profiles), pin knots on rational surfaces, and re-form on the refined
 grid with `Equilibrium.reform` from the source the equilibrium remembers. Returns `equil` untouched
-when its configuration wants a single pass.
+when its configuration wants a single pass, or when its recorded `Equilibrium.AutoGridRefinement` already
+covers the requested modes and kinetic model.
 """
+const _AUTO_EQUIL_REUSE_HITS = Threads.Atomic{Int}(0)
+_reset_auto_equil_reuse_hits!() = (_AUTO_EQUIL_REUSE_HITS[] = 0)
+
+"""
+    _auto_refinement_covers(equil, intr, ctrl) -> Bool
+
+Whether `equil`'s recorded two-pass refinement is valid for `intr` and `ctrl`: same `psi_accuracy`,
+`singfac_min`, attached kinetic profiles (by identity), and kinetic model. With a kinetic model the
+grid is tied to the exact rational set, so the mode range must match exactly; otherwise a wider-or-equal
+range covers a subset because its `n_min` bracket already cleared every rational surface inside it.
+"""
+function _auto_refinement_covers(
+    equil::Equilibrium.PlasmaEquilibrium,
+    intr::ForceFreeStatesInternal,
+    ctrl::ForceFreeStatesControl
+)::Bool
+    ref = equil.auto_refinement
+    ref === nothing && return false
+    isequal(ref.psi_accuracy, equil.config.psi_accuracy) || return false
+    isequal(ref.singfac_min, ctrl.singfac_min) || return false
+    ref.kinetic_data === equil.kinetic || return false
+    src = kinetic_source(ctrl.kinetic)
+    isequal(ref.kinetic_source, src) || return false
+    src !== nothing && return ref.nlow == intr.nlow && ref.nhigh == intr.nhigh
+    return ref.nlow <= intr.nlow && intr.nhigh <= ref.nhigh
+end
+
 function maybe_reform_equilibrium(
     equil::Equilibrium.PlasmaEquilibrium,
     intr::ForceFreeStatesInternal,
@@ -183,6 +211,10 @@ function maybe_reform_equilibrium(
 )
     eq_config = equil.config
     Equilibrium.wants_two_pass(eq_config) || return equil
+    if _auto_refinement_covers(equil, intr, ctrl)
+        Threads.atomic_add!(_AUTO_EQUIL_REUSE_HITS, 1)
+        return equil
+    end
 
     mandatory = rational_psi_nodes(equil; nlow=intr.nlow, nhigh=intr.nhigh)
     # Kinetic-resonance nodes are located here rather than at the call site so the validity
@@ -197,6 +229,9 @@ function maybe_reform_equilibrium(
         tau=eq_config.psi_accuracy, kin=kinetic_profiles, mandatory=mandatory, pinned=pinned,
         singfac_min=ctrl.singfac_min, n_min=n_min)
     equil = Equilibrium.reform(equil, psi_nodes)
+    equil.auto_refinement = Equilibrium.AutoGridRefinement(
+        intr.nlow, intr.nhigh, Float64(ctrl.singfac_min), Float64(eq_config.psi_accuracy),
+        equil.kinetic, kinetic_source(ctrl.kinetic))
     implied = Equilibrium.implied_knot_count(equil; tau=eq_config.psi_accuracy, kin=kinetic_profiles)
     if implied > 1.5 * (length(psi_nodes) - 1)
         @warn "Two-pass psi grid: refined equilibrium implies $implied knots vs $(length(psi_nodes) - 1) used — " *
@@ -205,6 +240,37 @@ function maybe_reform_equilibrium(
     @info "Two-pass psi grid: $(length(psi_nodes)) knots, $(length(mandatory)) rational surfaces pinned (n=$(_mode_range_label(intr)))"
 
     return equil
+end
+
+"""
+    refine_equilibrium(equil, nn; singfac_min=ForceFreeStatesControl().singfac_min, kinetic=nothing, verbose=false)
+        -> PlasmaEquilibrium
+
+Refine `equil`'s two-pass auto grid once for the toroidal modes `nn` (an integer or a contiguous
+integer vector) and record the refinement, so later solves over a covered mode range reuse the same
+equilibrium object instead of re-forming it. `singfac_min` and `kinetic` must match the later solves.
+"""
+function refine_equilibrium(
+    equil::Equilibrium.PlasmaEquilibrium,
+    nn::Union{Integer,AbstractVector{<:Integer}};
+    singfac_min::Real=ForceFreeStatesControl().singfac_min,
+    kinetic=nothing,
+    verbose::Bool=false
+)::Equilibrium.PlasmaEquilibrium
+    if nn isa Integer
+        Int(nn) >= 1 || error("refine_equilibrium: nn = $nn must be a positive toroidal mode number")
+        nlo = nhi = Int(nn)
+    else
+        isempty(nn) && error("refine_equilibrium: nn must not be empty")
+        nlo, nhi = extrema(nn)
+        nlo >= 1 || error("refine_equilibrium: nn = $nn must contain positive toroidal mode numbers")
+        collect(nlo:nhi) == sort(unique(nn)) ||
+            error("refine_equilibrium: nn = $nn must list consecutive toroidal mode numbers")
+    end
+    ctrl = ForceFreeStatesControl(; nn_low=nlo, nn_high=nhi, singfac_min=Float64(singfac_min), kinetic)
+    intr = ForceFreeStatesInternal(; verbose)
+    resolve_mode_space!(intr, ctrl)
+    return maybe_reform_equilibrium(equil, intr, ctrl)
 end
 
 """

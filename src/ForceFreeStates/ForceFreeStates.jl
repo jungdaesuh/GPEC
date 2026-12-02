@@ -24,6 +24,9 @@ using Printf
 using DoubleFloats
 import StaticArrays: @MMatrix
 
+# Public scripting helper for sharing one two-pass auto grid across toroidal modes.
+export refine_equilibrium
+
 # Types with cross-subsystem consumers, loaded before the code that dispatches on them
 include("Surfaces/Types.jl")
 include("Integrators.jl")

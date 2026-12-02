@@ -63,7 +63,7 @@ include("Derived/GlobalParameters.jl")
 include("Axisymmetric/GradShafranovResidual.jl")
 
 # --- Expose types and functions to the user ---
-export reform, EquilibriumConfig, PlasmaEquilibrium, EquilibriumParameters, AnalyticEquilibriumConfig,
+export reform, EquilibriumConfig, PlasmaEquilibrium, EquilibriumParameters, AnalyticEquilibriumConfig, AutoGridRefinement,
     ProfileSplines, GeometryProfileSplines, compute_geometry_profiles,
     KineticProfileSplines, kinetic_profile_splines, shift_exb_rotation,
     KineticProfileData, IonSpecies, read_kinetic_file, write_kinetic_h5, attach_kinetic_profiles!

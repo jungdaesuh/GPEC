@@ -88,7 +88,8 @@ for name in names(Analysis)
     @eval export $name
 end
 
-using .ForceFreeStates: ForceBalanceProblem, kinetic_matrices, _prepare_solve, maybe_reform_equilibrium, ForceFreeStatesControl, kinetic_source
+using .ForceFreeStates: ForceBalanceProblem, kinetic_matrices, _prepare_solve, maybe_reform_equilibrium, refine_equilibrium,
+    ForceFreeStatesControl, kinetic_source
 include("Deck.jl")
 include("Display.jl")
 
@@ -171,6 +172,10 @@ deck (`problem.equil === equil`, `theta_k`, `alpha_boundary_scan`, and `Ballooni
 otherwise it is recomputed on `ffs.equil`. A deck without `[LocalStability]`, or without
 `[ForceFreeStates]`, returns `local_stability = nothing` so no stale result leaks into the tuple
 or the output file.
+
+An auto-grid equilibrium records the refinement it was formed for; [`refine_equilibrium`](@ref)
+pre-refines it once for a wider mode range (e.g. `refine_equilibrium(pass1, 1:3)`), after which
+solves over covered modes reuse that same object and a matching supplied `local_stability`.
 
 Returns `(; equil, local_stability, ffs, match, resp, pe, kinetic, error_fields, tearing)`, each
 `nothing` when its section is absent. `equil` is the equilibrium the stages used (the solve's, on
@@ -368,6 +373,7 @@ export main, write_imas
 export solve, plasma_response, perturbed_equilibrium, kinetic_torque, error_fields
 export KineticProfileData, IonSpecies, attach_kinetic_profiles!
 export PlasmaEquilibrium, ForceBalanceProblem, Forward, Riccati, Galerkin, TestKineticMatrices, KineticMatrices, kinetic_matrices, ForceFreeStatesResult, RMPField, PlasmaResponse
+export refine_equilibrium
 export MatchProblem, TearingProblem, TearingConfig, TearingResult, GGJModel, CCCModel, SLAYERModel
 export LocalStabilityProblem, Ballooning, LocalStabilityResult
 export KineticForcesControl, KineticForcesResult, ErrorFieldsResult
