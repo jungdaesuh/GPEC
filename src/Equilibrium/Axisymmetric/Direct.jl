@@ -44,6 +44,16 @@ struct FieldLineDerivParams{I2D<:FastInterpolations.CubicInterpolantND,S<:FastIn
     bfield::DirectBField
     psi_hint::Tuple{Base.RefValue{Int},Base.RefValue{Int}}  # reusable 2D interpolation hint
     sq_hint::Base.RefValue{Int}                             # reusable profile interpolation hint
+    psi0::Base.RefValue{Float64}                            # ψ of the surface being traced (updated per surface)
+end
+
+# Backward-compatible 13-argument constructor (used by DirectArcLength.jl), defaulting psi0 to 0.
+function FieldLineDerivParams(ro::Float64, zo::Float64, psi_in::I2D, sq_in::S, sq_in_deriv::D, psio::Float64,
+    power_bp::Int, power_b::Int, power_r::Int, power_rc::Int, bfield::DirectBField,
+    psi_hint::Tuple{Base.RefValue{Int},Base.RefValue{Int}}, sq_hint::Base.RefValue{Int}
+) where {I2D<:FastInterpolations.CubicInterpolantND,S<:FastInterpolations.CubicSeriesInterpolant,D}
+    return FieldLineDerivParams(ro, zo, psi_in, sq_in, sq_in_deriv, psio, power_bp, power_b, power_r, power_rc,
+        bfield, psi_hint, sq_hint, Ref(0.0))
 end
 
 """
@@ -385,10 +395,16 @@ resample error from varying between neighbouring surfaces. Every field-line trac
 surface through this function.
 """
 function sample_trace_at_sfl_angles(sol, y_out::Matrix{Float64}, sfl_index::Int, theta_nodes, state_row::F) where {F}
+    return _sample_trace_at_sfl_angles!(sol, y_out, sfl_index, theta_nodes, state_row, nothing)
+end
+
+# Shared implementation; `u_tmp === nothing` allocates the state buffer, otherwise the caller's is reused.
+function _sample_trace_at_sfl_angles!(sol, y_out::Matrix{Float64}, sfl_index::Int, theta_nodes, state_row::F,
+    u_tmp::Union{Nothing,Vector{Float64}}) where {F}
     ts = sol.t::Vector{Float64}
     sfl = view(y_out, :, 5)
     samples = Matrix{Float64}(undef, length(theta_nodes), 5)
-    u_tmp = Vector{Float64}(undef, length(sol.u[1]))
+    u_tmp === nothing && (u_tmp = Vector{Float64}(undef, length(sol.u[1])))
     for i in 1:(length(theta_nodes)-1)
         t, lo = sfl_sample_time(sol, ts, sfl, sfl_index, Float64(theta_nodes[i]), u_tmp)
         sol(u_tmp, t)
@@ -397,6 +413,156 @@ function sample_trace_at_sfl_angles(sol, y_out::Matrix{Float64}, sfl_index::Int,
     end
     samples[end, :] .= @view y_out[end, :]
     return samples
+end
+
+"""
+    _direct_start_point!(bfield, sq_in_deriv, psifac, raw_profile, ro, zo, rs2) -> (r, z)
+
+Refine the outboard-midplane start of the surface `psifac` onto ψ = ψ₀, filling `bfield` with the field and
+its first two derivatives there.
+"""
+function _direct_start_point!(bfield::DirectBField, sq_in_deriv, psifac::Float64, raw_profile::DirectRunInput,
+    ro::Float64, zo::Float64, rs2::Float64)
+    psi0_guess = raw_profile.psio * (1.0 - psifac)
+    r = ro + sqrt(psifac) * (rs2 - ro)
+    z = zo
+
+    # Refine starting R: find r where ψ(r, zo) = ψ₀. The df closure reads bfield.psir
+    # which is populated by the preceding f call — Newton guarantees f is evaluated first.
+    r = find_zero(
+        (r -> (direct_get_bfield!(bfield, r, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=1, need_profiles=false); bfield.psi - psi0_guess),
+            _ -> bfield.psir),
+        r, Roots.Newton()
+    )
+
+    direct_get_bfield!(bfield, r, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=2)
+    return r, z
+end
+
+# A failed solve returns a truncated solution instead of throwing; check both the retcode and
+# that the field line reached η = 2π, since a callback can end it early and still report Success.
+function _direct_check_solution(sol, psifac::Float64)
+    if sol.retcode != ReturnCode.Success
+        error(
+            "direct_fieldline_int: field-line integration failed at psifac = " *
+            "$(@sprintf("%.6f", psifac)) (retcode $(sol.retcode)); the flux surface did not " *
+            "close. This usually means psihigh is too close to the separatrix for the " *
+            "equilibrium grid to resolve."
+        )
+    end
+    if !isapprox(sol.t[end], 2π; atol=1e-8)
+        error(
+            "direct_fieldline_int: field-line integration at psifac = " *
+            "$(@sprintf("%.6f", psifac)) stopped at eta = $(@sprintf("%.6f", sol.t[end])) " *
+            "instead of 2*pi; the flux surface did not close."
+        )
+    end
+    return nothing
+end
+
+# Fill the (n, 5) trace matrix from the solver steps, resizing the buffer only when the step count changes.
+function _direct_fill_y_out!(y_out::Matrix{Float64}, sol)
+    n = length(sol.t)
+    size(y_out, 1) == n || (y_out = Matrix{Float64}(undef, n, 5))
+    @inbounds for k in 1:n
+        y_out[k, 1] = sol.t[k]
+        u = sol.u[k]
+        y_out[k, 2] = u[1]
+        y_out[k, 3] = u[2]
+        y_out[k, 4] = u[3]
+        y_out[k, 5] = u[4]
+    end
+    return y_out
+end
+
+_direct_always_true(u, t, integrator) = true
+function _direct_refine_affect!(integrator)
+    p = integrator.p
+    integrator.u[2] = direct_refine(integrator.u[2], integrator.t, p.psi0[], p)
+    return nothing
+end
+const _DIRECT_REFINE_CALLBACK = DiscreteCallback(_direct_always_true, _direct_refine_affect!; save_positions=(true, false))
+
+const _DIRECT_REINIT_HITS = Threads.Atomic{Int}(0)
+_reset_direct_reinit_hits!() = (_DIRECT_REINIT_HITS[] = 0)
+
+"""
+    _DirectTraceWorker
+
+Per-worker reusable state of the pooled direct field-line tracer: one integrator, its parameters and working
+field buffer, the start/label buffers, and the θ-fit buffers `equilibrium_solver` writes through. Allocated
+once per worker and reused across surfaces; never shared between workers.
+"""
+mutable struct _DirectTraceWorker
+    integrator::Any
+    params::FieldLineDerivParams
+    bfield::DirectBField
+    u0::Vector{Float64}
+    u_tmp::Vector{Float64}
+    ff_fs_nodes::Matrix{Float64}
+    ff_val::Vector{Float64}
+    ff_deriv_val::Vector{Float64}
+    theta_hint::Base.RefValue{Int}
+    y_out::Matrix{Float64}
+end
+
+function _direct_trace_worker(raw_profile::DirectRunInput, ro::Float64, zo::Float64, mtheta::Int)
+    cfg = raw_profile.config
+    sq_in_deriv = deriv1(raw_profile.sq_in)
+    params = FieldLineDerivParams(ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio,
+        cfg.power_bp, cfg.power_b, cfg.power_r, cfg.power_rc, DirectBField(),
+        (Ref(1), Ref(1)), Ref(1))
+    return _DirectTraceWorker(nothing, params, DirectBField(), zeros(Float64, 4), zeros(Float64, 4),
+        Matrix{Float64}(undef, mtheta + 1, 4), Vector{Float64}(undef, 4), Vector{Float64}(undef, 4),
+        Ref(1), Matrix{Float64}(undef, 0, 5))
+end
+
+"""
+    _direct_trace_surface!(worker, psifac, raw_profile, ro, zo, rs2, theta_nodes) -> (samples, bfield)
+
+Trace one surface on `worker`, initializing its integrator on first use and reinitializing it afterwards.
+"""
+function _direct_trace_surface!(worker::_DirectTraceWorker, psifac::Float64, raw_profile::DirectRunInput,
+    ro::Float64, zo::Float64, rs2::Float64, theta_nodes)
+    r, z = _direct_start_point!(worker.bfield, worker.params.sq_in_deriv, psifac, raw_profile, ro, zo, rs2)
+    psi0 = worker.bfield.psi
+    rtol = raw_profile.config.flux_surface_rtol
+
+    worker.params.psi0[] = psi0
+    worker.params.psi_hint[1][] = 1
+    worker.params.psi_hint[2][] = 1
+    worker.params.sq_hint[] = 1
+    worker.u0[1] = 0.0
+    worker.u0[2] = sqrt((r - ro)^2 + (z - zo)^2)
+    worker.u0[3] = 0.0
+    worker.u0[4] = 0.0
+
+    if worker.integrator === nothing
+        prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+            direct_fieldline_der!, worker.u0, (0.0, 2π), worker.params)
+        # Dense output so the surface can be sampled at prescribed SFL angles between solver steps.
+        worker.integrator = init(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK, reltol=rtol,
+            abstol=equil_abstol(rtol), dt=2π / 200, adaptive=true, dense=true)
+        solve!(worker.integrator)
+    else
+        integ = worker.integrator
+        # rtol is constant per equilibrium_solver; refresh the options only if that ever changes.
+        if integ.opts.reltol != rtol
+            integ.opts.reltol = rtol
+            integ.opts.abstol = equil_abstol(rtol)
+        end
+        reinit!(integ, worker.u0; t0=0.0, tf=2π, erase_sol=true, reset_dt=false)
+        integ.dt = 2π / 200
+        solve!(integ)
+        Threads.atomic_add!(_DIRECT_REINIT_HITS, 1)
+    end
+
+    sol = worker.integrator.sol
+    _direct_check_solution(sol, psifac)
+    worker.y_out = _direct_fill_y_out!(worker.y_out, sol)
+    samples = _sample_trace_at_sfl_angles!(sol, worker.y_out, 4, theta_nodes,
+        (u, eta, _) -> (eta, u[1], u[2], u[3], u[4]), worker.u_tmp)
+    return samples, worker.bfield
 end
 
 """
@@ -420,22 +586,9 @@ surface after every step.
 function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::Float64, zo::Float64, rs2::Float64,
     theta_nodes)::Tuple{Matrix{Float64},DirectBField}
 
-    # Find the starting point on the flux surface (outboard midplane)
-    psi0_guess = raw_profile.psio * (1.0 - psifac)
-    r = ro + sqrt(psifac) * (rs2 - ro)
-    z = zo
     bfield = DirectBField()
     sq_in_deriv = deriv1(raw_profile.sq_in)
-
-    # Refine starting R: find r where ψ(r, zo) = ψ₀. The df closure reads bfield.psir
-    # which is populated by the preceding f call — Newton guarantees f is evaluated first.
-    r = find_zero(
-        (r -> (direct_get_bfield!(bfield, r, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=1, need_profiles=false); bfield.psi - psi0_guess),
-            _ -> bfield.psir),
-        r, Roots.Newton()
-    )
-
-    direct_get_bfield!(bfield, r, z, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio; derivs=2)
+    r, z = _direct_start_point!(bfield, sq_in_deriv, psifac, raw_profile, ro, zo, rs2)
     psi0 = bfield.psi
 
     # Initial state [∫dl/Bp, rfac, ∫dl/(R²Bp), ∫jac·dl/Bp]
@@ -447,52 +600,20 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
     equil_config = raw_profile.config
     params = FieldLineDerivParams(ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio,
         equil_config.power_bp, equil_config.power_b, equil_config.power_r, equil_config.power_rc, bfield_ode,
-        (Ref(1), Ref(1)), Ref(1))
-
-    # Use a callback to refine the solution at each step to stay on the flux surface
-    function refine_affect!(integrator)
-        integrator.u[2] = direct_refine(integrator.u[2], integrator.t, psi0, params)
-    end
-
-    # Save each step before refinement, as the Fortran does
-    callback = DiscreteCallback((u, t, i) -> true, refine_affect!; save_positions=(true, false))
+        (Ref(1), Ref(1)), Ref(1), Ref(psi0))
 
     prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
         direct_fieldline_der!, u0, (0.0, 2π), params)
     # Dense output so the surface can be sampled at prescribed SFL angles between solver steps.
     rtol = equil_config.flux_surface_rtol
-    sol = solve(prob, Vern9(); callback=callback, reltol=rtol, abstol=equil_abstol(rtol), dt=2π / 200, adaptive=true, dense=true)
+    sol = solve(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK, reltol=rtol, abstol=equil_abstol(rtol),
+        dt=2π / 200, adaptive=true, dense=true)
 
-    # A failed solve returns a truncated solution instead of throwing; check both the retcode and
-    # that the field line reached η = 2π, since a callback can end it early and still report Success.
-    if sol.retcode != ReturnCode.Success
-        error(
-            "direct_fieldline_int: field-line integration failed at psifac = " *
-            "$(@sprintf("%.6f", psifac)) (retcode $(sol.retcode)); the flux surface did not " *
-            "close. This usually means psihigh is too close to the separatrix for the " *
-            "equilibrium grid to resolve."
-        )
-    end
-    if !isapprox(sol.t[end], 2π; atol=1e-8)
-        error(
-            "direct_fieldline_int: field-line integration at psifac = " *
-            "$(@sprintf("%.6f", psifac)) stopped at eta = $(@sprintf("%.6f", sol.t[end])) " *
-            "instead of 2*pi; the flux surface did not close."
-        )
-    end
-
-    n = length(sol.t)
-    y_out = Matrix{Float64}(undef, n, 5)
-    @inbounds for k in 1:n
-        y_out[k, 1] = sol.t[k]
-        u = sol.u[k]
-        y_out[k, 2] = u[1]
-        y_out[k, 3] = u[2]
-        y_out[k, 4] = u[3]
-        y_out[k, 5] = u[4]
-    end
+    _direct_check_solution(sol, psifac)
+    y_out = _direct_fill_y_out!(Matrix{Float64}(undef, 0, 5), sol)
     # State is [∫dl/Bp, rfac, ∫dl/(R²Bp), ∫jac·dl/Bp] and the integration variable is η itself.
-    return sample_trace_at_sfl_angles(sol, y_out, 4, theta_nodes, (u, eta, _) -> (eta, u[1], u[2], u[3], u[4])), bfield
+    return _sample_trace_at_sfl_angles!(sol, y_out, 4, theta_nodes,
+        (u, eta, _) -> (eta, u[1], u[2], u[3], u[4]), nothing), bfield
 end
 
 """
@@ -597,11 +718,8 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
     sq_nodes = zeros(Float64, mpsi + 1, 4)
     rzphi_nodes = zeros(Float64, mpsi + 1, mtheta + 1, 4)
 
-    function _trace_surface!(ipsi::Int)
-        # Every tracer returns the surface sampled at theta_nodes, so all surfaces share SFL abscissae.
-        y_out, bfield = fieldline_int(psi_nodes[ipsi], raw_profile, ro, zo, rs2, theta_nodes)
-
-        ff_fs_nodes = Matrix{Float64}(undef, mtheta + 1, 4)
+    function _store_surface!(ipsi::Int, y_out, bfield, ff_fs_nodes::Matrix{Float64},
+        ff_val::Vector{Float64}, ff_deriv_val::Vector{Float64}, theta_hint::Base.RefValue{Int})
         @. ff_fs_nodes[:, 1] = @view(y_out[:, 3])^2
         @. ff_fs_nodes[:, 2] = @view(y_out[:, 1]) / (2π) - ff_x_nodes
         @. ff_fs_nodes[:, 3] = bfield.f * (@view(y_out[:, 4]) - ff_x_nodes * y_out[end, 4])
@@ -611,9 +729,6 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
 
         ff_interp = cubic_interp(ff_x_nodes, Series(ff_fs_nodes); bc=PeriodicBC())
         ff_deriv = deriv1(ff_interp)
-        ff_val = Vector{Float64}(undef, 4)
-        ff_deriv_val = Vector{Float64}(undef, 4)
-        theta_hint = Ref(1)
 
         # Evaluate the θ-fit and its derivative at the nodes (the Jacobian needs the derivative)
         for itheta in 1:(mtheta+1)
@@ -634,10 +749,52 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
         return nothing
     end
 
+    function _trace_surface!(ipsi::Int)
+        # Every tracer returns the surface sampled at theta_nodes, so all surfaces share SFL abscissae.
+        y_out, bfield = fieldline_int(psi_nodes[ipsi], raw_profile, ro, zo, rs2, theta_nodes)
+        _store_surface!(ipsi, y_out, bfield, Matrix{Float64}(undef, mtheta + 1, 4),
+            Vector{Float64}(undef, 4), Vector{Float64}(undef, 4), Ref(1))
+        return nothing
+    end
+
     # Built-in tracers own all per-surface state (DirectBField, hint refs, buffers) and are
     # thread-safe; custom caller-supplied tracers run serially in original order so stateful
     # buffers cannot race.
-    if (fieldline_int === direct_fieldline_int || fieldline_int === arclength_fieldline_int) && Threads.nthreads() > 1
+    if fieldline_int === direct_fieldline_int
+        # Reuse one integrator per worker across surfaces; `Threads.@threads :greedy` migrates tasks
+        # between threads, so workers are checked out of a lock-guarded local pool, never keyed by thread id.
+        pool = _DirectTraceWorker[]
+        pool_lock = ReentrantLock()
+        function _trace_surface_pooled!(ipsi::Int)
+            worker = lock(pool_lock) do
+                isempty(pool) ? nothing : pop!(pool)
+            end
+            worker === nothing && (worker = _direct_trace_worker(raw_profile, ro, zo, mtheta))
+            ok = false
+            try
+                y_out, bfield = _direct_trace_surface!(worker, psi_nodes[ipsi], raw_profile, ro, zo, rs2, theta_nodes)
+                _store_surface!(ipsi, y_out, bfield, worker.ff_fs_nodes, worker.ff_val,
+                    worker.ff_deriv_val, worker.theta_hint)
+                ok = true
+            finally
+                if ok
+                    lock(pool_lock) do
+                        push!(pool, worker)
+                    end
+                end
+            end
+            return nothing
+        end
+        if Threads.nthreads() > 1
+            Threads.@threads :greedy for ipsi in 1:(mpsi+1)
+                _trace_surface_pooled!(ipsi)
+            end
+        else
+            for ipsi in (mpsi+1):-1:1
+                _trace_surface_pooled!(ipsi)
+            end
+        end
+    elseif fieldline_int === arclength_fieldline_int && Threads.nthreads() > 1
         Threads.@threads :greedy for ipsi in 1:(mpsi+1)
             _trace_surface!(ipsi)
         end

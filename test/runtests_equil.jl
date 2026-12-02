@@ -832,6 +832,52 @@ using TOML
         end
     end
 
+    @testset "pooled direct field-line integration is bit-exact" begin
+        # The pooled tracer reuses one ODE integrator per worker across surfaces; the reference path
+        # traces each surface with the standalone (unpooled) `direct_fieldline_int`.
+        GPEC = GeneralizedPerturbedEquilibrium
+        Eq = GPEC.Equilibrium
+        ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+        inputs["Equilibrium"]["mtheta"] = 64
+        config = GPEC.equilibrium_config(inputs, ex)
+        raw_pooled = Eq.run_input(config, nothing)
+        raw_ref = Eq.run_input(config, nothing)
+        nodes = collect(range(raw_pooled.config.psilow, raw_pooled.psihigh_resolved; length=9))
+
+        Eq._reset_direct_reinit_hits!()
+        pooled = Eq.equilibrium_solver(raw_pooled; override_psi_nodes=nodes)
+        hits = Eq._DIRECT_REINIT_HITS[]
+
+        unpooled(args...) = Eq.direct_fieldline_int(args...)
+        reference = Eq.equilibrium_solver(raw_ref, unpooled; override_psi_nodes=nodes)
+
+        @test pooled.ro == reference.ro && pooled.zo == reference.zo
+        @test pooled.profiles.q_spline.y == reference.profiles.q_spline.y
+        @test pooled.profiles.F_spline.y == reference.profiles.F_spline.y
+        @test pooled.profiles.P_spline.y == reference.profiles.P_spline.y
+        @test pooled.profiles.dVdpsi_spline.y == reference.profiles.dVdpsi_spline.y
+        @test pooled.rzphi_rsquared.nodal_derivs.partials == reference.rzphi_rsquared.nodal_derivs.partials
+        @test pooled.rzphi_offset.nodal_derivs.partials == reference.rzphi_offset.nodal_derivs.partials
+        @test pooled.rzphi_nu.nodal_derivs.partials == reference.rzphi_nu.nodal_derivs.partials
+        @test pooled.rzphi_jac.nodal_derivs.partials == reference.rzphi_jac.nodal_derivs.partials
+        @test pooled.eqfun_B.nodal_derivs.partials == reference.eqfun_B.nodal_derivs.partials
+        @test pooled.eqfun_metric1.nodal_derivs.partials == reference.eqfun_metric1.nodal_derivs.partials
+        @test pooled.eqfun_metric2.nodal_derivs.partials == reference.eqfun_metric2.nodal_derivs.partials
+
+        # All but the first surface on each worker took the reinit! fast path.
+        @test hits > 0
+        @test hits >= length(pooled.profiles.xs) - Threads.nthreads()
+
+        # A trace that throws discards its worker and does not poison the next solve.
+        bad_tracer(args...) = error("synthetic mid-trace failure")
+        @test_throws ErrorException Eq.equilibrium_solver(Eq.run_input(config, nothing), bad_tracer; override_psi_nodes=nodes)
+        Eq._reset_direct_reinit_hits!()
+        again = Eq.equilibrium_solver(Eq.run_input(config, nothing); override_psi_nodes=nodes)
+        @test again.profiles.q_spline.y == pooled.profiles.q_spline.y
+        @test Eq._DIRECT_REINIT_HITS[] > 0
+    end
+
     @testset "field-line ODE failure is an error, not silent truncation" begin
         # Checked in the source, since a non-closing field line is costly to synthesize; the EFIT
         # testsets above are the control that neither guard false-fires.

@@ -249,4 +249,47 @@ end
             wv=free.wv, wp=1.01 .* free.wp, psio=equil.psio)
     end
 
+    @testset "pooled chunk propagators are bit-exact and never alias" begin
+        # The pooled path reuses one integrator per direction across chunks; the reference path solves
+        # each chunk from scratch with the backward-compatible no-pool `chunk_propagator`.
+        ctrl, intr, equil, _, mats = prepared_solovev(; fixture="regression_tj_ideal_example")
+        odet = FFS._initialize_parallel_odet(ctrl, equil, mats, intr)
+        chunks = FFS.balance_integration_chunks(
+            FFS.chunk_el_integration_bounds(odet, ctrl, intr; bidirectional=true), ctrl, intr)
+        bases = FFS.asymptotic_bases(chunks, ctrl, equil, mats, intr)
+        modes = FFS.ModeIndices(intr)
+        rtol = ctrl.algorithm.eulerlagrange_tolerance
+        @test any(c -> c.direction == 1, chunks)
+        @test any(c -> c.direction == -1, chunks)
+
+        FFS._reset_riccati_reinit_hits!()
+        pooled = FFS.chunk_propagators(chunks, bases, rtol, equil, mats, modes)
+        @test FFS._RICCATI_REINIT_HITS[] > 0
+
+        for i in eachindex(chunks)
+            u0 = FFS.propagator_start(chunks, i, bases, modes.numpert_total)
+            ref = FFS.chunk_propagator(chunks[i], u0, rtol, equil, mats, modes)
+            @test pooled[i].psi == ref.psi
+            @test pooled[i].u == ref.u
+            @test length(pooled[i].steps) == length(ref.steps)
+            @test all(k -> pooled[i].steps[k] == ref.steps[k], eachindex(ref.steps))
+        end
+
+        # Reusing one pool must hand back owned arrays, never views into the integrator's solution.
+        pool = FFS._RiccatiIntegratorPool()
+        for direction in (1, -1)
+            i = findfirst(c -> c.direction == direction, chunks)
+            i === nothing && continue
+            u0 = FFS.propagator_start(chunks, i, bases, modes.numpert_total)
+            first_prop = FFS.chunk_propagator(chunks[i], u0, rtol, equil, mats, modes, pool)
+            second_prop = FFS.chunk_propagator(chunks[i], u0, rtol, equil, mats, modes, pool)
+            @test first_prop.psi == second_prop.psi
+            @test first_prop.u == second_prop.u
+            @test first_prop.psi !== second_prop.psi
+            @test first_prop.u !== second_prop.u
+            @test all(k -> first_prop.steps[k] == second_prop.steps[k], eachindex(first_prop.steps))
+            @test all(k -> first_prop.steps[k] !== second_prop.steps[k], eachindex(first_prop.steps))
+        end
+    end
+
 end

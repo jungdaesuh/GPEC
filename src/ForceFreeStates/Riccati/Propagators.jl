@@ -48,21 +48,98 @@ function _riccati_chunk_der!(du::Array{ComplexF64,3}, u::Array{ComplexF64,3},
 end
 
 """
-    chunk_propagator(chunk, u0, rtol, equil, mats, modes) -> ChunkPropagator
+    _RiccatiIntegratorPool
+
+Pool of reusable chunk integrators. Forward and backward chunks keep separate buckets: an `ODEIntegrator`'s
+`tstops` heap is parameterized by `FasterForward`/`FasterReverse`, so its direction cannot change on `reinit!`.
+`fwd` holds `direction == 1` integrators, `bwd` holds `direction == -1`, both behind `lock`.
+"""
+mutable struct _RiccatiIntegratorPool
+    lock::ReentrantLock
+    fwd::Vector{Any}
+    bwd::Vector{Any}
+end
+
+_RiccatiIntegratorPool() = _RiccatiIntegratorPool(ReentrantLock(), Any[], Any[])
+
+function _checkout_integrator!(pool::_RiccatiIntegratorPool, direction::Int)
+    bucket = direction == 1 ? pool.fwd : pool.bwd
+    return lock(pool.lock) do
+        isempty(bucket) ? nothing : pop!(bucket)
+    end
+end
+
+function _checkin_integrator!(pool::_RiccatiIntegratorPool, direction::Int, integrator)
+    bucket = direction == 1 ? pool.fwd : pool.bwd
+    lock(pool.lock) do
+        push!(bucket, integrator)
+    end
+    return nothing
+end
+
+const _RICCATI_REINIT_HITS = Threads.Atomic{Int}(0)
+_reset_riccati_reinit_hits!() = (_RICCATI_REINIT_HITS[] = 0)
+
+"""
+    chunk_propagator(chunk, u0, rtol, equil, mats, modes, pool=nothing) -> ChunkPropagator
 
 Integrate the ideal EL ODE over `chunk` from the start basis `u0` at relative tolerance `rtol`, keeping every
-solver step.
+solver step. With a `pool`, a previously initialized integrator of the same direction is reused via `reinit!`;
+without one, each call solves from scratch exactly as before.
 """
 function chunk_propagator(chunk::IntegrationChunk, u0::Array{ComplexF64,3}, rtol::Float64,
-    equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, modes::ModeIndices)
+    equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, modes::ModeIndices,
+    pool::Union{Nothing,_RiccatiIntegratorPool}=nothing)
     # A zero-width chunk only carries its start basis.
     chunk.psi_start == chunk.psi_end && return ChunkPropagator(copy(u0), [chunk.psi_start], [copy(u0)])
     tspan = chunk.direction == 1 ? (chunk.psi_start, chunk.psi_end) : (chunk.psi_end, chunk.psi_start)
     params = (equil, mats, modes, Ref(1), Ref(1))
-    prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
-        _riccati_chunk_der!, copy(u0), tspan, params)
-    sol = solve_el(prob, rtol; save_everystep=true)
-    return ChunkPropagator(sol.u[end], sol.t, sol.u)
+    if pool === nothing
+        prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+            _riccati_chunk_der!, copy(u0), tspan, params)
+        sol = solve_el(prob, rtol; save_everystep=true)
+        return ChunkPropagator(sol.u[end], sol.t, sol.u)
+    end
+
+    integ = _checkout_integrator!(pool, chunk.direction)
+    ok = false
+    try
+        if integ === nothing
+            prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+                _riccati_chunk_der!, copy(u0), tspan, params)
+            integ = init(prob, Vern9(); reltol=rtol, abstol=column_abstol(prob.u0, rtol),
+                callback=COLUMN_ABSTOL_CALLBACK, save_everystep=true, dense=false, save_end=true)
+            solve!(integ)
+        else
+            integ.p = params
+            integ.p[4][] = 1
+            integ.p[5][] = 1
+            # reset_dt=true selects the initial step from opts.abstol, so refresh both options first.
+            # dtmax defaults to the signed tspan width; reinit! does not update it across chunks.
+            integ.opts.dtmax = tspan[2] - tspan[1]
+            column_abstol!(integ.opts.abstol, u0, rtol)
+            integ.opts.reltol = rtol
+            reinit!(integ, u0; t0=tspan[1], tf=tspan[2], erase_sol=true, reset_dt=true)
+            solve!(integ)
+            Threads.atomic_add!(_RICCATI_REINIT_HITS, 1)
+        end
+        sol = integ.sol
+        SciMLBase.successful_retcode(sol.retcode) ||
+            error(
+                "Euler-Lagrange integration aborted at ψ = $(@sprintf("%.6f", sol.t[end])) before ψ = $(@sprintf("%.6f", tspan[2])) " *
+                "(retcode $(sol.retcode)). Loosen eulerlagrange_tolerance or refine the ψ grid; for kinetic runs, lower kinetic_factor."
+            )
+        # Copy out owned arrays before returning the integrator to the pool: reinit!(erase_sol=true)
+        # reuses sol.u[1] in place, so a ChunkPropagator must never alias pooled memory.
+        t_out = copy(sol.t)
+        u_out = [copy(x) for x in sol.u]
+        ok = true
+        return ChunkPropagator(u_out[end], t_out, u_out)
+    finally
+        if ok
+            _checkin_integrator!(pool, chunk.direction, integ)
+        end
+    end
 end
 
 """

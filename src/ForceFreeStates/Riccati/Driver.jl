@@ -68,10 +68,13 @@ end
 function chunk_propagators(chunks::Vector{IntegrationChunk}, bases::AbstractDict, rtol::Float64,
     equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, modes::ModeIndices)
     propagators = Vector{ChunkPropagator}(undef, length(chunks))
+    # One integrator pool for this call only, so no state leaks between solves.
+    pool = _RiccatiIntegratorPool()
     Utilities.with_blas_threads(1) do
         # Chunks differ in cost, so each task takes the next one when it is free.
         Threads.@threads :greedy for i in eachindex(chunks)
-            propagators[i] = chunk_propagator(chunks[i], propagator_start(chunks, i, bases, modes.numpert_total), rtol, equil, mats, modes)
+            propagators[i] = chunk_propagator(chunks[i], propagator_start(chunks, i, bases, modes.numpert_total),
+                rtol, equil, mats, modes, pool)
         end
     end
     return propagators
