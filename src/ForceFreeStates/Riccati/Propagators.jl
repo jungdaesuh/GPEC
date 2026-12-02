@@ -93,8 +93,8 @@ function chunk_propagator(chunk::IntegrationChunk, u0::Array{ComplexF64,3}, rtol
     # A zero-width chunk only carries its start basis.
     chunk.psi_start == chunk.psi_end && return ChunkPropagator(copy(u0), [chunk.psi_start], [copy(u0)])
     tspan = chunk.direction == 1 ? (chunk.psi_start, chunk.psi_end) : (chunk.psi_end, chunk.psi_start)
-    params = (equil, mats, modes, Ref(1), Ref(1))
     if pool === nothing
+        params = (equil, mats, modes, Ref(1), Ref(1))
         prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
             _riccati_chunk_der!, copy(u0), tspan, params)
         sol = solve_el(prob, rtol; save_everystep=true)
@@ -105,17 +105,22 @@ function chunk_propagator(chunk::IntegrationChunk, u0::Array{ComplexF64,3}, rtol
     ok = false
     try
         if integ === nothing
+            params = (equil, mats, modes, Ref(1), Ref(1))
             prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
                 _riccati_chunk_der!, copy(u0), tspan, params)
             integ = init(prob, Vern9(); reltol=rtol, abstol=column_abstol(prob.u0, rtol),
                 callback=COLUMN_ABSTOL_CALLBACK, save_everystep=true, dense=false, save_end=true)
             solve!(integ)
         else
-            integ.p = params
-            integ.p[4][] = 1
-            integ.p[5][] = 1
+            if integ.p[1] === equil && integ.p[2] === mats && integ.p[3] === modes
+                integ.p[4][] = 1
+                integ.p[5][] = 1
+            else
+                integ.p = (equil, mats, modes, Ref(1), Ref(1))
+            end
             # reset_dt=true selects the initial step from opts.abstol, so refresh both options first.
-            # dtmax defaults to the signed tspan width; reinit! does not update it across chunks.
+            # dtmax defaults to the signed tspan width (dtmin is always 0.0 for Float64 Vern9); reinit!
+            # does not update dtmax across chunks.
             integ.opts.dtmax = tspan[2] - tspan[1]
             column_abstol!(integ.opts.abstol, u0, rtol)
             integ.opts.reltol = rtol
@@ -129,10 +134,17 @@ function chunk_propagator(chunk::IntegrationChunk, u0::Array{ComplexF64,3}, rtol
                 "Euler-Lagrange integration aborted at ψ = $(@sprintf("%.6f", sol.t[end])) before ψ = $(@sprintf("%.6f", tspan[2])) " *
                 "(retcode $(sol.retcode)). Loosen eulerlagrange_tolerance or refine the ψ grid; for kinetic runs, lower kinetic_factor."
             )
-        # Copy out owned arrays before returning the integrator to the pool: reinit!(erase_sol=true)
-        # reuses sol.u[1] in place, so a ChunkPropagator must never alias pooled memory.
+        # Detach owned arrays before returning the integrator to the pool: reinit!(erase_sol=true)
+        # shrinks sol.u to length 1 and overwrites sol.u[1] in place, while steps 2:end are freshly
+        # pushed arrays that are safe to transfer without a second deep copy (still guard any alias
+        # to integ.u/integ.uprev).
         t_out = copy(sol.t)
-        u_out = [copy(x) for x in sol.u]
+        u_out = copy(sol.u)
+        @inbounds for k in eachindex(u_out)
+            if k == 1 || u_out[k] === integ.u || u_out[k] === integ.uprev
+                u_out[k] = copy(u_out[k])
+            end
+        end
         ok = true
         return ChunkPropagator(u_out[end], t_out, u_out)
     finally

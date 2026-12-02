@@ -168,15 +168,6 @@ equilibrium and the problem keywords, then solves it with `alg`.
 CommonSolve.solve(equil::Equilibrium.PlasmaEquilibrium, alg::AbstractIntegrator; verbose::Bool=false, kwargs...) =
     CommonSolve.solve(ForceBalanceProblem(equil; kwargs...), alg; verbose)
 
-"""
-    maybe_reform_equilibrium(equil, intr, ctrl) -> equil
-
-Two-pass auto grid: measure the pass-1 equilibrium's curvature (profiles, geometry, and the kinetic
-model's view of its attached kinetic profiles), pin knots on rational surfaces, and re-form on the refined
-grid with `Equilibrium.reform` from the source the equilibrium remembers. Returns `equil` untouched
-when its configuration wants a single pass, or when its recorded `Equilibrium.AutoGridRefinement` already
-covers the requested modes and kinetic model.
-"""
 const _AUTO_EQUIL_REUSE_HITS = Threads.Atomic{Int}(0)
 _reset_auto_equil_reuse_hits!() = (_AUTO_EQUIL_REUSE_HITS[] = 0)
 
@@ -204,6 +195,15 @@ function _auto_refinement_covers(
     return ref.nlow <= intr.nlow && intr.nhigh <= ref.nhigh
 end
 
+"""
+    maybe_reform_equilibrium(equil, intr, ctrl) -> equil
+
+Two-pass auto grid: measure the pass-1 equilibrium's curvature (profiles, geometry, and the kinetic
+model's view of its attached kinetic profiles), pin knots on rational surfaces, and re-form on the refined
+grid with `Equilibrium.reform` from the source the equilibrium remembers. Returns `equil` untouched
+when its configuration wants a single pass, or when its recorded `Equilibrium.AutoGridRefinement` already
+covers the requested modes and kinetic model.
+"""
 function maybe_reform_equilibrium(
     equil::Equilibrium.PlasmaEquilibrium,
     intr::ForceFreeStatesInternal,
@@ -243,17 +243,17 @@ function maybe_reform_equilibrium(
 end
 
 """
-    refine_equilibrium(equil, nn; singfac_min=ForceFreeStatesControl().singfac_min, kinetic=nothing, verbose=false)
-        -> PlasmaEquilibrium
+    refine_equilibrium(equil, nn; singfac_min=nothing, kinetic=nothing, verbose=false) -> PlasmaEquilibrium
 
 Refine `equil`'s two-pass auto grid once for the toroidal modes `nn` (an integer or a contiguous
 integer vector) and record the refinement, so later solves over a covered mode range reuse the same
-equilibrium object instead of re-forming it. `singfac_min` and `kinetic` must match the later solves.
+equilibrium object instead of re-forming it. When `singfac_min` is `nothing`, `ForceFreeStatesControl`
+supplies its default for the chosen `kinetic` setting (`5e-4` ideal, `1e-5` kinetic).
 """
 function refine_equilibrium(
     equil::Equilibrium.PlasmaEquilibrium,
     nn::Union{Integer,AbstractVector{<:Integer}};
-    singfac_min::Real=ForceFreeStatesControl().singfac_min,
+    singfac_min::Union{Nothing,Real}=nothing,
     kinetic=nothing,
     verbose::Bool=false
 )::Equilibrium.PlasmaEquilibrium
@@ -267,7 +267,11 @@ function refine_equilibrium(
         collect(nlo:nhi) == sort(unique(nn)) ||
             error("refine_equilibrium: nn = $nn must list consecutive toroidal mode numbers")
     end
-    ctrl = ForceFreeStatesControl(; nn_low=nlo, nn_high=nhi, singfac_min=Float64(singfac_min), kinetic)
+    ctrl = if singfac_min === nothing
+        ForceFreeStatesControl(; nn_low=nlo, nn_high=nhi, kinetic)
+    else
+        ForceFreeStatesControl(; nn_low=nlo, nn_high=nhi, singfac_min=Float64(singfac_min), kinetic)
+    end
     intr = ForceFreeStatesInternal(; verbose)
     resolve_mode_space!(intr, ctrl)
     return maybe_reform_equilibrium(equil, intr, ctrl)

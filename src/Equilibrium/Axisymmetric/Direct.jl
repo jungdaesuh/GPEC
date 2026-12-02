@@ -546,11 +546,6 @@ function _direct_trace_surface!(worker::_DirectTraceWorker, psifac::Float64, raw
         solve!(worker.integrator)
     else
         integ = worker.integrator
-        # rtol is constant per equilibrium_solver; refresh the options only if that ever changes.
-        if integ.opts.reltol != rtol
-            integ.opts.reltol = rtol
-            integ.opts.abstol = equil_abstol(rtol)
-        end
         reinit!(integ, worker.u0; t0=0.0, tf=2π, erase_sol=true, reset_dt=false)
         integ.dt = 2π / 200
         solve!(integ)
@@ -563,6 +558,22 @@ function _direct_trace_surface!(worker::_DirectTraceWorker, psifac::Float64, raw
     samples = _sample_trace_at_sfl_angles!(sol, worker.y_out, 4, theta_nodes,
         (u, eta, _) -> (eta, u[1], u[2], u[3], u[4]), worker.u_tmp)
     return samples, worker.bfield
+end
+
+function _checkout_direct_worker!(pool::Vector{_DirectTraceWorker}, pool_lock::ReentrantLock,
+    raw_profile::DirectRunInput, ro::Float64, zo::Float64, mtheta::Int)::_DirectTraceWorker
+    worker = lock(pool_lock) do
+        isempty(pool) ? nothing : pop!(pool)
+    end
+    return worker === nothing ? _direct_trace_worker(raw_profile, ro, zo, mtheta) : worker
+end
+
+function _checkin_direct_worker!(pool::Vector{_DirectTraceWorker}, pool_lock::ReentrantLock,
+    worker::_DirectTraceWorker)
+    lock(pool_lock) do
+        push!(pool, worker)
+    end
+    return nothing
 end
 
 """
@@ -766,22 +777,16 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
         pool = _DirectTraceWorker[]
         pool_lock = ReentrantLock()
         function _trace_surface_pooled!(ipsi::Int)
-            worker = lock(pool_lock) do
-                isempty(pool) ? nothing : pop!(pool)
-            end
-            worker === nothing && (worker = _direct_trace_worker(raw_profile, ro, zo, mtheta))
+            worker = _checkout_direct_worker!(pool, pool_lock, raw_profile, ro, zo, mtheta)
             ok = false
             try
+                worker.theta_hint[] = 1
                 y_out, bfield = _direct_trace_surface!(worker, psi_nodes[ipsi], raw_profile, ro, zo, rs2, theta_nodes)
                 _store_surface!(ipsi, y_out, bfield, worker.ff_fs_nodes, worker.ff_val,
                     worker.ff_deriv_val, worker.theta_hint)
                 ok = true
             finally
-                if ok
-                    lock(pool_lock) do
-                        push!(pool, worker)
-                    end
-                end
+                ok && _checkin_direct_worker!(pool, pool_lock, worker)
             end
             return nothing
         end

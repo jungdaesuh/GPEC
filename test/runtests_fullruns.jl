@@ -297,6 +297,13 @@ using TOML
             rekinetic = run_main(equil=shared_eq)
             @test rekinetic.equil !== shared_eq
             @test rekinetic.equil.auto_refinement.kinetic_data === rekinetic.equil.kinetic
+
+            # Kinetic refine_equilibrium defaults to the kinetic singfac_min (1e-5), matching ForceFreeStatesControl.
+            kf_ctrl = GPEC.KineticForcesControl()
+            kin_eq = GPEC.refine_equilibrium(pass1, 1; kinetic=kf_ctrl)
+            kin_default = GPEC.ForceFreeStates.ForceFreeStatesControl(; nn_low=1, nn_high=1, kinetic=kf_ctrl)
+            @test kin_eq.auto_refinement.singfac_min == kin_default.singfac_min
+            @test GPEC.ForceFreeStates._auto_refinement_covers(kin_eq, intr, kin_default)
         end
     end
 

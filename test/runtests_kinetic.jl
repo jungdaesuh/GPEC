@@ -1178,17 +1178,20 @@ end
         # and krook operators must run on the SIMD path for essentially every segment, while
         # staying within 1e-13 of QuadGK on the identical production panels and allocating nothing.
         cases = [
-            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", 0),
-            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "krook", 0),
-            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", 1),
-            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "krook", 1),
-            ((1e3, 2e3, 6e4, 1e4, -5e4, 1e3, 1.0, 1), "harmonic", 2),
-            ((1e3, 2e3, 6e4, 1e4, -5e4, 1e3, 1.0, 1), "krook", 2),
+            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", "maxwellian", false, 0),
+            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "krook", "maxwellian", false, 0),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", "maxwellian", false, 1),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "krook", "maxwellian", false, 1),
+            ((1e3, 2e3, 6e4, 1e4, -5e4, 1e3, 1.0, 1), "harmonic", "maxwellian", false, 2),
+            ((1e3, 2e3, 6e4, 1e4, -5e4, 1e3, 1.0, 1), "krook", "maxwellian", false, 2),
+            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "zero", "maxwellian", false, 0),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "small", "park", false, 1),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", "maxwellian", true, 1),
         ]
         total_hits = 0
         total_evals = 0
-        for (args, nu, npole_expected) in cases
-            pk_case = KF.EnergyKernelParams(KF.EnergyParams(args..., nu, "maxwellian", 1.0, false))
+        for (args, nu, f0, qt, npole_expected) in cases
+            pk_case = KF.EnergyKernelParams(KF.EnergyParams(args..., nu, f0, 1.0, qt))
             npole, xp1, xp2, r1, r2, pc = KF._energy_poles(pk_case)
             @test npole == npole_expected
             f_case = KF.ResonantIntegrandU(pk_case, npole, xp1, xp2, r1, r2)

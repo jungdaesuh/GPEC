@@ -469,13 +469,17 @@ Float64 ulp — while remaining branch-free and SIMD-vectorizable.  The caller g
     return p * scale
 end
 
-# 16-lane padded G7-K15 tables: lanes 1..7 are the negative nodes, lane 8 the midpoint,
-# lanes 9..15 the mirrored positive nodes and lane 16 a zero-weight padding duplicate of the
-# midpoint.  The padding lets the compiler emit two clean 8-lane FMA chains (AVX-512) instead
-# of a 15-iteration remainder loop; the final lane contributes exactly `0.0 * finite = 0.0`.
-const _GK15_X16 = SVector{16,Float64}(
-    _GK15_X[1], _GK15_X[2], _GK15_X[3], _GK15_X[4], _GK15_X[5], _GK15_X[6], _GK15_X[7], 0.0,
-    -_GK15_X[7], -_GK15_X[6], -_GK15_X[5], -_GK15_X[4], -_GK15_X[3], -_GK15_X[2], -_GK15_X[1], 0.0)
+# 16-lane padded G7-K15 tables: `_GK15_1PX16` holds `1 + x_k` so `u = a + _GK15_1PX16[k] * s`
+# matches the scalar rule's `a + (1 ± x_k) * s` node positions bit-for-bit (critical near narrow
+# poles where a 1-ulp node shift scales as 1/width).  Lanes 1..7 are the negative nodes, lane 8
+# the midpoint, lanes 9..15 the mirrored positive nodes and lane 16 a zero-weight padding duplicate
+# of the midpoint.  The padding lets the compiler emit two clean 8-lane AVX-512 chains; the final
+# lane contributes exactly `0.0 * finite = 0.0`.
+const _GK15_1PX16 = SVector{16,Float64}(
+    1.0 + _GK15_X[1], 1.0 + _GK15_X[2], 1.0 + _GK15_X[3], 1.0 + _GK15_X[4],
+    1.0 + _GK15_X[5], 1.0 + _GK15_X[6], 1.0 + _GK15_X[7], 1.0,
+    1.0 - _GK15_X[7], 1.0 - _GK15_X[6], 1.0 - _GK15_X[5], 1.0 - _GK15_X[4],
+    1.0 - _GK15_X[3], 1.0 - _GK15_X[2], 1.0 - _GK15_X[1], 1.0)
 const _GK15_WK16 = SVector{16,Float64}(
     _GK15_W[1], _GK15_W[2], _GK15_W[3], _GK15_W[4], _GK15_W[5], _GK15_W[6], _GK15_W[7], _GK15_W[8],
     _GK15_W[7], _GK15_W[6], _GK15_W[5], _GK15_W[4], _GK15_W[3], _GK15_W[2], _GK15_W[1], 0.0)
@@ -496,7 +500,8 @@ const _SIMD_D_HI = 1e140
 non-finite parameters/residues, `u > 26`, a vanishing harmonic denominator, or any quantity
 outside the `_FAST_DIV_*` / `_SIMD_D_*` bands.  The caller then falls back to the exact
 scalar [`_gk15_segment_scalar`](@ref).  Nodes, weights and accumulation order are those of
-the padded 16-lane tables; results agree with the scalar rule to ~1 ulp, not bit-for-bit.
+the padded 16-lane tables; per-panel results agree with the scalar rule within `rtol < 1e-13`,
+not bit-for-bit.
 """
 @inline function _gk15_segment_simd(f::ResonantIntegrandU, a::Float64, b::Float64)
     np = f.npole
@@ -515,7 +520,6 @@ end
     (1 <= nuid <= 4) || return false, dummy
     (0.0 <= a && a < b && b <= _SIMD_UMAX) || return false, dummy
     s = 0.5 * (b - a)
-    mid = a + s
     # The harmonic collision frequency divides by x·u; keep the leftmost node off the pole.
     if nuid == 4 && !(a + (1.0 + _GK15_X[1]) * s > 0.0)
         return false, dummy
@@ -531,13 +535,12 @@ end
     n = p.n
     (isfinite(wn) && isfinite(wt) && isfinite(we) && isfinite(wd) && isfinite(leff) &&
      isfinite(wb) && isfinite(nuk) && isfinite(nufac)) || return false, dummy
+    n_f = Float64(n)
     leff_wb = leff * wb
-    n_we = n * we
-    n_wd = n * wd
     wn_we = we + wn
     wn_we2 = wn_we + 2.0 * wt
-    (isfinite(leff_wb) && isfinite(n_we) && isfinite(n_wd) && isfinite(wn_we) &&
-     isfinite(wn_we2)) || return false, dummy
+    (isfinite(leff_wb) && isfinite(wn_we) && isfinite(wn_we2) &&
+     isfinite(n_f * we) && isfinite(n_f * wd)) || return false, dummy
     nu_const = if nuid == 1
         nufac * 0.0
     elseif nuid == 2
@@ -582,16 +585,16 @@ end
     ig_im = 0.0
     unsafe = false
     @inbounds @simd ivdep for k in 1:16
-        u = muladd(_GK15_X16[k], s, mid)
+        u = a + _GK15_1PX16[k] * s
         x = u * u
         emx = _fast_exp_neg(x)
         x25 = x * x * u
-        num_re = (ifelse(is_maxw, muladd(wt, x - 1.5, wn_we), wn_we2)) * x25
+        num_re = (ifelse(is_maxw, wn_we + wt * (x - 1.5), wn_we2)) * x25
         num_re = ifelse(qt, num_re * (x - 2.5), num_re) * emx
         nux = ifelse(is_harm, nu_harm_c / (x * u), nu_const)
         a_d = -nux
-        b_d = muladd(leff_wb, u, muladd(n_wd, x, n_we))
-        d2 = muladd(a_d, a_d, b_d * b_d)
+        b_d = leff_wb * u + n_f * (we + wd * x)
+        d2 = a_d * a_d + b_d * b_d
         bad = !(d2 >= _SIMD_D_LO) | !(d2 <= _SIMD_D_HI) | !_in_safe_div_range(num_re) |
               !_in_safe_div_range(a_d) | !_in_safe_div_range(b_d)
         inv_d2 = num_re / ifelse(d2 >= _SIMD_D_LO, d2, 1.0)
@@ -600,7 +603,7 @@ end
         if NP >= 1
             dx1 = x - xp1_r
             dy1 = -xp1_i
-            d1 = muladd(dx1, dx1, dy1 * dy1)
+            d1 = dx1 * dx1 + dy1 * dy1
             bad |= !(d1 >= _SIMD_D_LO) | !(d1 <= _SIMD_D_HI) |
                    !_in_safe_div_range(dx1) | !_in_safe_div_range(dy1)
             id1 = 1.0 / ifelse(d1 >= _SIMD_D_LO, d1, 1.0)
@@ -610,7 +613,7 @@ end
         if NP >= 2
             dx2 = x - xp2_r
             dy2 = -xp2_i
-            d2p = muladd(dx2, dx2, dy2 * dy2)
+            d2p = dx2 * dx2 + dy2 * dy2
             bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) |
                    !_in_safe_div_range(dx2) | !_in_safe_div_range(dy2)
             id2 = 1.0 / ifelse(d2p >= _SIMD_D_LO, d2p, 1.0)
@@ -731,7 +734,8 @@ summed once from the initial panels, an early return handles the already-converg
 refinement loop tracks the rolling `I, E` (popped error subtracted, children added) without any
 internal re-sum.  Only after the loop exits (converged, out of evaluations, or an unresolvable
 segment) is the exact panel sum recomputed.  `_gk15_segment_scalar` reproduces QuadGK's panels
-bit-for-bit; the SIMD path agrees to ~1 ulp (relative `rtol ≈ 1e-13`).  A non-`nothing`
+bit-for-bit; the SIMD path agrees per panel within `rtol < 1e-13` (end-to-end adaptive results
+remain bounded by the requested quadrature tolerance).  A non-`nothing`
 `simd_hits` ref counts SIMD-evaluated segments without touching any global state.
 """
 @inline _gk15_eval_segment(::Val{true}, f::ResonantIntegrandU, a::Float64, b::Float64,
