@@ -1,3 +1,5 @@
+using StaticArrays: SVector
+
 """
     EnergyIntegration
 
@@ -409,8 +411,8 @@ end
 # One fixed-order (G7-K15) segment evaluation on (a, b): 15 scalar calls to the caller's `f`, no
 # SIMD or vector `exp`, and no heap use beyond the caller-owned result.  The node order and
 # accumulation order match QuadGK's `evalrule`, so the adaptive path visits identical points and
-# reproduces its roundoff.
-@inline function _gk15_segment(f::ResonantIntegrandU, a::Float64, b::Float64)
+# reproduces its roundoff.  This is the exact-reference fallback for [`_gk15_segment`](@ref).
+@inline function _gk15_segment_scalar(f::ResonantIntegrandU, a::Float64, b::Float64)
     @inbounds begin
         s = 0.5 * (b - a)
         f0 = f(a + s)
@@ -431,6 +433,223 @@ end
         end
         return QuadGK.Segment(a, b, Ik_s, E)
     end
+end
+
+"""
+    _fast_exp_neg(x::Float64) → Float64
+
+Cody–Waite degree-13 polynomial approximation of `exp(-x)` on `[0, 700]`.  The argument
+reduction `x = k·ln2 + r` uses a split `ln2_hi + ln2_lo` and the degree-13 Taylor polynomial
+is evaluated with `muladd` (FMA), so the maximum relative error is `5.679e-18` — below one
+Float64 ulp — while remaining branch-free and SIMD-vectorizable.  The caller guarantees
+`0 ≤ x = u² ≤ 26² = 676`, hence `k ≤ 976` and the power-of-two `scale` exponent stays in
+`[1023 − 976, 1023] ⊂ [47, 1023]`: never subnormal and never overflowing.
+"""
+@inline function _fast_exp_neg(x::Float64)::Float64
+    inv_ln2 = 1.4426950408889634
+    ln2_hi = 0.6931471803691238
+    ln2_lo = 1.9082149292705877e-10
+    kf = round(x * inv_ln2)
+    r = muladd(kf, ln2_lo, muladd(kf, ln2_hi, -x))
+    p = muladd(r, 1.0 / 6227020800.0, 1.0 / 479001600.0)
+    p = muladd(r, p, 1.0 / 39916800.0)
+    p = muladd(r, p, 1.0 / 3628800.0)
+    p = muladd(r, p, 1.0 / 362880.0)
+    p = muladd(r, p, 1.0 / 40320.0)
+    p = muladd(r, p, 1.0 / 5040.0)
+    p = muladd(r, p, 1.0 / 720.0)
+    p = muladd(r, p, 1.0 / 120.0)
+    p = muladd(r, p, 1.0 / 24.0)
+    p = muladd(r, p, 1.0 / 6.0)
+    p = muladd(r, p, 0.5)
+    p = muladd(r, p, 1.0)
+    p = muladd(r, p, 1.0)
+    ki = unsafe_trunc(Int64, kf)
+    scale = reinterpret(Float64, (Int64(1023) - ki) << 52)
+    return p * scale
+end
+
+# 16-lane padded G7-K15 tables: lanes 1..7 are the negative nodes, lane 8 the midpoint,
+# lanes 9..15 the mirrored positive nodes and lane 16 a zero-weight padding duplicate of the
+# midpoint.  The padding lets the compiler emit two clean 8-lane FMA chains (AVX-512) instead
+# of a 15-iteration remainder loop; the final lane contributes exactly `0.0 * finite = 0.0`.
+const _GK15_X16 = SVector{16,Float64}(
+    _GK15_X[1], _GK15_X[2], _GK15_X[3], _GK15_X[4], _GK15_X[5], _GK15_X[6], _GK15_X[7], 0.0,
+    -_GK15_X[7], -_GK15_X[6], -_GK15_X[5], -_GK15_X[4], -_GK15_X[3], -_GK15_X[2], -_GK15_X[1], 0.0)
+const _GK15_WK16 = SVector{16,Float64}(
+    _GK15_W[1], _GK15_W[2], _GK15_W[3], _GK15_W[4], _GK15_W[5], _GK15_W[6], _GK15_W[7], _GK15_W[8],
+    _GK15_W[7], _GK15_W[6], _GK15_W[5], _GK15_W[4], _GK15_W[3], _GK15_W[2], _GK15_W[1], 0.0)
+const _GK15_WG16 = SVector{16,Float64}(
+    0.0, _GK15_WG[1], 0.0, _GK15_WG[2], 0.0, _GK15_WG[3], 0.0, _GK15_WG[4],
+    0.0, _GK15_WG[3], 0.0, _GK15_WG[2], 0.0, _GK15_WG[1], 0.0, 0.0)
+
+# SIMD path domain: `u ∈ [0, 26]` keeps `x = u² ≤ 676 < 700` and `k ≤ 976` in `_fast_exp_neg`.
+const _SIMD_UMAX = 26.0
+const _SIMD_D_LO = 1e-140
+const _SIMD_D_HI = 1e140
+
+"""
+    _gk15_segment_simd(f, a, b) → (ok, seg)
+
+16-lane SIMD evaluation of the fixed-order G7-K15 rule on `(a, b)`.  Returns `ok = false`
+(and a dummy segment) whenever the panel leaves the fast path's proven-safe domain: CGL,
+non-finite parameters/residues, `u > 26`, a vanishing harmonic denominator, or any quantity
+outside the `_FAST_DIV_*` / `_SIMD_D_*` bands.  The caller then falls back to the exact
+scalar [`_gk15_segment_scalar`](@ref).  Nodes, weights and accumulation order are those of
+the padded 16-lane tables; results agree with the scalar rule to ~1 ulp, not bit-for-bit.
+"""
+@inline function _gk15_segment_simd(f::ResonantIntegrandU, a::Float64, b::Float64)
+    np = f.npole
+    np == 0 && return _gk15_segment_simd(f, a, b, Val(0))
+    np == 1 && return _gk15_segment_simd(f, a, b, Val(1))
+    np == 2 && return _gk15_segment_simd(f, a, b, Val(2))
+    return false, QuadGK.Segment{Float64,ComplexF64,Float64}(a, b, zero(ComplexF64), 0.0)
+end
+
+@inline function _gk15_segment_simd(f::ResonantIntegrandU, a::Float64, b::Float64,
+    ::Val{NP})::Tuple{Bool,QuadGK.Segment{Float64,ComplexF64,Float64}} where {NP}
+    p = f.p
+    dummy = QuadGK.Segment{Float64,ComplexF64,Float64}(a, b, zero(ComplexF64), 0.0)
+    (p.f0type_id == 1 || p.f0type_id == 2) || return false, dummy
+    nuid = p.nutype_id
+    (1 <= nuid <= 4) || return false, dummy
+    (0.0 <= a && a < b && b <= _SIMD_UMAX) || return false, dummy
+    s = 0.5 * (b - a)
+    mid = a + s
+    # The harmonic collision frequency divides by x·u; keep the leftmost node off the pole.
+    if nuid == 4 && !(a + (1.0 + _GK15_X[1]) * s > 0.0)
+        return false, dummy
+    end
+    wn = p.wn
+    wt = p.wt
+    we = p.we
+    wd = p.wd
+    leff = p.leff
+    wb = p.wb
+    nuk = p.nuk
+    nufac = p.nufac
+    n = p.n
+    (isfinite(wn) && isfinite(wt) && isfinite(we) && isfinite(wd) && isfinite(leff) &&
+     isfinite(wb) && isfinite(nuk) && isfinite(nufac)) || return false, dummy
+    leff_wb = leff * wb
+    n_we = n * we
+    n_wd = n * wd
+    wn_we = we + wn
+    wn_we2 = wn_we + 2.0 * wt
+    (isfinite(leff_wb) && isfinite(n_we) && isfinite(n_wd) && isfinite(wn_we) &&
+     isfinite(wn_we2)) || return false, dummy
+    nu_const = if nuid == 1
+        nufac * 0.0
+    elseif nuid == 2
+        nufac * (1e-5 * abs(we))
+    else
+        nufac * nuk
+    end
+    nu_harm_c = nufac * nuk * (1 + 0.25 * leff * leff)
+    (isfinite(nu_const) && isfinite(nu_harm_c)) || return false, dummy
+    xp1_r = 0.0
+    xp1_i = 0.0
+    r1_r = 0.0
+    r1_i = 0.0
+    if NP >= 1
+        xp1_r = real(f.xp1)
+        xp1_i = imag(f.xp1)
+        r1_r = real(f.r1)
+        r1_i = imag(f.r1)
+        (isfinite(xp1_r) && _in_safe_div_range(xp1_r) && isfinite(xp1_i) &&
+         _in_safe_div_range(xp1_i) && isfinite(r1_r) && _in_safe_div_range(r1_r) &&
+         isfinite(r1_i) && _in_safe_div_range(r1_i)) || return false, dummy
+    end
+    xp2_r = 0.0
+    xp2_i = 0.0
+    r2_r = 0.0
+    r2_i = 0.0
+    if NP >= 2
+        xp2_r = real(f.xp2)
+        xp2_i = imag(f.xp2)
+        r2_r = real(f.r2)
+        r2_i = imag(f.r2)
+        (isfinite(xp2_r) && _in_safe_div_range(xp2_r) && isfinite(xp2_i) &&
+         _in_safe_div_range(xp2_i) && isfinite(r2_r) && _in_safe_div_range(r2_r) &&
+         isfinite(r2_i) && _in_safe_div_range(r2_i)) || return false, dummy
+    end
+    is_maxw = p.f0type_id == 1
+    is_harm = nuid == 4
+    qt = p.qt
+    ik_re = 0.0
+    ik_im = 0.0
+    ig_re = 0.0
+    ig_im = 0.0
+    unsafe = false
+    @inbounds @simd ivdep for k in 1:16
+        u = muladd(_GK15_X16[k], s, mid)
+        x = u * u
+        emx = _fast_exp_neg(x)
+        x25 = x * x * u
+        num_re = (ifelse(is_maxw, muladd(wt, x - 1.5, wn_we), wn_we2)) * x25
+        num_re = ifelse(qt, num_re * (x - 2.5), num_re) * emx
+        nux = ifelse(is_harm, nu_harm_c / (x * u), nu_const)
+        a_d = -nux
+        b_d = muladd(leff_wb, u, muladd(n_wd, x, n_we))
+        d2 = muladd(a_d, a_d, b_d * b_d)
+        bad = !(d2 >= _SIMD_D_LO) | !(d2 <= _SIMD_D_HI) | !_in_safe_div_range(num_re) |
+              !_in_safe_div_range(a_d) | !_in_safe_div_range(b_d)
+        inv_d2 = num_re / ifelse(d2 >= _SIMD_D_LO, d2, 1.0)
+        vr = a_d * inv_d2
+        vi = -b_d * inv_d2
+        if NP >= 1
+            dx1 = x - xp1_r
+            dy1 = -xp1_i
+            d1 = muladd(dx1, dx1, dy1 * dy1)
+            bad |= !(d1 >= _SIMD_D_LO) | !(d1 <= _SIMD_D_HI) |
+                   !_in_safe_div_range(dx1) | !_in_safe_div_range(dy1)
+            id1 = 1.0 / ifelse(d1 >= _SIMD_D_LO, d1, 1.0)
+            vr -= (r1_r * dx1 + r1_i * dy1) * id1
+            vi -= (r1_i * dx1 - r1_r * dy1) * id1
+        end
+        if NP >= 2
+            dx2 = x - xp2_r
+            dy2 = -xp2_i
+            d2p = muladd(dx2, dx2, dy2 * dy2)
+            bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) |
+                   !_in_safe_div_range(dx2) | !_in_safe_div_range(dy2)
+            id2 = 1.0 / ifelse(d2p >= _SIMD_D_LO, d2p, 1.0)
+            vr -= (r2_r * dx2 + r2_i * dy2) * id2
+            vi -= (r2_i * dx2 - r2_r * dy2) * id2
+        end
+        w2 = 2.0 * u
+        v_re = vr * w2
+        v_im = vi * w2
+        ik_re = muladd(v_re, _GK15_WK16[k], ik_re)
+        ik_im = muladd(v_im, _GK15_WK16[k], ik_im)
+        ig_re = muladd(v_re, _GK15_WG16[k], ig_re)
+        ig_im = muladd(v_im, _GK15_WG16[k], ig_im)
+        unsafe |= bad
+    end
+    unsafe && return false, dummy
+    Ik_s = ComplexF64(ik_re * s, ik_im * s)
+    Ig_s = ComplexF64(ig_re * s, ig_im * s)
+    E = abs(Ik_s - Ig_s)
+    (isfinite(E) && isfinite(real(Ik_s)) && isfinite(imag(Ik_s))) || return false, dummy
+    return true, QuadGK.Segment(a, b, Ik_s, E)
+end
+
+"""
+    _gk15_segment(f, a, b, simd_hits=nothing) → QuadGK.Segment
+
+Fast fixed-order G7-K15 segment evaluation: the 16-lane SIMD path when the panel is inside
+its proven-safe domain, otherwise the exact scalar [`_gk15_segment_scalar`](@ref) fallback.
+When `simd_hits` is a `RefValue{Int}` it is incremented once per SIMD-evaluated segment
+(used by the positive-activation tests); passing `nothing` compiles the counter away.
+"""
+@inline function _gk15_segment(f::ResonantIntegrandU, a::Float64, b::Float64,
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)
+    ok, seg = _gk15_segment_simd(f, a, b)
+    if ok
+        simd_hits === nothing || (simd_hits[] += 1)
+        return seg
+    end
+    return _gk15_segment_scalar(f, a, b)
 end
 
 @inline function _gk15_endpoint_roundoff(a::Float64, b::Float64)
@@ -499,29 +718,49 @@ end
 end
 
 """
-    _gk15_integrate_u(f, pts, npts, atol, rtol, segbuf) → (I, E)
+    _gk15_integrate_u(f, pts, npts, atol, rtol, segbuf, simd_hits=nothing) → (I, E)
 
 Zero-allocation adaptive integration of the pole-subtracted energy integrand over the sorted
-breakpoints `pts[1:npts]`, using the fixed-order scalar G7-K15 rule of `_gk15_segment`
-(evaluated exactly as `QuadGK.evalrule` does, with no SIMD or vector `exp`).  Segments live in the
-caller-owned `segbuf`, reusing its capacity across λ evaluations; when `segbuf === nothing` a
-one-shot buffer sized for the initial segments is allocated instead.
+breakpoints `pts[1:npts]`, using the fixed-order G7-K15 rule of [`_gk15_segment`](@ref) (the
+16-lane SIMD path with an exact scalar fallback).  Segments live in the caller-owned `segbuf`,
+reusing its capacity across λ evaluations; when `segbuf === nothing` a one-shot buffer sized
+for the initial segments is allocated instead.
 
 The control flow mirrors `QuadGK.do_quadgk` + `QuadGK.adapt` + `QuadGK.resum` exactly: `I, E` are
 summed once from the initial panels, an early return handles the already-converged case, and the
 refinement loop tracks the rolling `I, E` (popped error subtracted, children added) without any
 internal re-sum.  Only after the loop exits (converged, out of evaluations, or an unresolvable
-segment) is the exact panel sum recomputed, so both the panel count and `(I, E)` match QuadGK's.
+segment) is the exact panel sum recomputed.  `_gk15_segment_scalar` reproduces QuadGK's panels
+bit-for-bit; the SIMD path agrees to ~1 ulp (relative `rtol ≈ 1e-13`).  A non-`nothing`
+`simd_hits` ref counts SIMD-evaluated segments without touching any global state.
 """
-function _gk15_integrate_u(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+@inline _gk15_eval_segment(::Val{true}, f::ResonantIntegrandU, a::Float64, b::Float64,
+    simd_hits) = _gk15_segment(f, a, b, simd_hits)
+
+@inline _gk15_eval_segment(::Val{false}, f::ResonantIntegrandU, a::Float64, b::Float64,
+    simd_hits) = _gk15_segment_scalar(f, a, b)
+
+@inline function _gk15_integrate_u(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+    atol::Float64, rtol::Float64, segbuf,
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)
+    return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(true), simd_hits)
+end
+
+@inline function _gk15_integrate_u_scalar(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
     atol::Float64, rtol::Float64, segbuf)
+    return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(false), nothing)
+end
+
+function _gk15_integrate_u_impl(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+    atol::Float64, rtol::Float64, segbuf, use_simd::Val{SIMD},
+    simd_hits::Union{Nothing,Base.RefValue{Int}}) where {SIMD}
     segs = segbuf === nothing ?
         Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}(undef, max(npts - 1, 1)) : segbuf
     nseg = npts - 1
     nseg >= 1 || return zero(ComplexF64), 0.0
     resize!(segs, nseg)
     @inbounds for i in 1:nseg
-        segs[i] = _gk15_segment(f, pts[i], pts[i+1])
+        segs[i] = _gk15_eval_segment(use_simd, f, pts[i], pts[i+1], simd_hits)
     end
     # QuadGK.do_quadgk: resum(f, segs) over the initial panels, in panel order.
     I = segs[1].I
@@ -548,8 +787,8 @@ function _gk15_integrate_u(f::ResonantIntegrandU, pts::Vector{Float64}, npts::In
             _gk15_heappush!(segs, s)
             break
         end
-        s1 = _gk15_segment(f, s.a, mid)
-        s2 = _gk15_segment(f, mid, s.b)
+        s1 = _gk15_eval_segment(use_simd, f, s.a, mid, simd_hits)
+        s2 = _gk15_eval_segment(use_simd, f, mid, s.b, simd_hits)
         I = (I - s.I) + s1.I + s2.I
         E = (E - s.E) + s1.E + s2.E
         numevals += 30
@@ -580,23 +819,13 @@ end
 @inline (f::CGLIntegrandX)(x::Float64)::ComplexF64 = _energy_integrand_real(x, f.p)
 
 """
-    _integrate_energy_fast(p::EnergyKernelParams, atol, rtol, segbuf, pts_buf) → ComplexF64
+    _energy_poles(p::EnergyKernelParams) → (npole, xp1, xp2, r1, r2, pole_contribution)
 
-Zero-allocation energy integral used by the pitch kernel.  All parameters are primitive
-(`isbits`), `pts_buf` is a caller-owned length-`MAX_ENERGY_BREAKS` breakpoint workspace, and
-`segbuf` should come from [`_alloc_energy_segbuf`](@ref) so the smooth → narrow-pole transition
-does not grow the segment array; repeated λ evaluations then allocate nothing.
+Resonance poles `x_pole = x_res − i·ν/Ω′` and residues `R` of the maxwellian/park energy
+integrand, plus the analytic add-back `∫₀^xmax R/(x − x_pole) dx`.  Shared by the production
+integral and the parity/activation tests so both see identical panels and residues.
 """
-@noinline function _integrate_energy_fast(p::EnergyKernelParams, atol::Float64, rtol::Float64,
-    segbuf=nothing, pts_buf=nothing)::ComplexF64
-    # CGL has no resonance denominator and no pole — integrate the physical
-    # x-space integrand directly over the half line (QuadGK maps [0,∞) itself).
-    if p.f0type_id == 3
-        val, err = quadgk(CGLIntegrandX(p), 0.0, Inf; atol=atol, rtol=rtol, segbuf=segbuf)
-        check_inner_quadrature(val, err, atol, rtol, "CGL energy")
-        return val
-    end
-
+@inline function _energy_poles(p::EnergyKernelParams)
     leff = p.leff
     wb = p.wb
     n = p.n
@@ -636,13 +865,18 @@ does not grow the segment array; repeated λ evaluations then allocate nothing.
             r2 = R
         end
     end
+    return npole, xp1, xp2, r1, r2, pole_contribution
+end
 
-    # Physical integrand N(x)·exp(-x)/(i·Ω) minus the subtracted pole parts, in u = √x.
-    f = ResonantIntegrandU(p, npole, xp1, xp2, r1, r2)
+"""
+    _energy_breakpoints!(pts, npole, xp1, xp2) → npts
+
+Fill `pts` with the sorted, de-duplicated `u = √x` panel breakpoints: the domain ends, each
+pole's real part, and ±2/±10 widths around a narrow pole.  Allocation-free.
+"""
+@inline function _energy_breakpoints!(pts::Vector{Float64}, npole::Int,
+    xp1::ComplexF64, xp2::ComplexF64)::Int
     u_max = sqrt(X_ENERGY_MAX)
-
-    # Breakpoints: each pole's real part, plus ±2 and ±10 widths around a narrow pole, in u.
-    pts = pts_buf === nothing ? Vector{Float64}(undef, MAX_ENERGY_BREAKS) : pts_buf
     npts = 0
     @inbounds begin
         npts += 1; pts[npts] = 0.0
@@ -680,7 +914,36 @@ does not grow the segment array; repeated λ evaluations then allocate nothing.
         end
         npts = m
     end
-    smooth_val, err = _gk15_integrate_u(f, pts, npts, atol, rtol, segbuf)
+    return npts
+end
+
+"""
+    _integrate_energy_fast(p::EnergyKernelParams, atol, rtol, segbuf, pts_buf) → ComplexF64
+
+Zero-allocation energy integral used by the pitch kernel.  All parameters are primitive
+(`isbits`), `pts_buf` is a caller-owned length-`MAX_ENERGY_BREAKS` breakpoint workspace, and
+`segbuf` should come from [`_alloc_energy_segbuf`](@ref) so the smooth → narrow-pole transition
+does not grow the segment array; repeated λ evaluations then allocate nothing.  An optional
+`simd_hits` ref forwards to [`_gk15_integrate_u`](@ref) for activation testing; `nothing` costs
+nothing.
+"""
+@noinline function _integrate_energy_fast(p::EnergyKernelParams, atol::Float64, rtol::Float64,
+    segbuf=nothing, pts_buf=nothing,
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)::ComplexF64
+    # CGL has no resonance denominator and no pole — integrate the physical
+    # x-space integrand directly over the half line (QuadGK maps [0,∞) itself).
+    if p.f0type_id == 3
+        val, err = quadgk(CGLIntegrandX(p), 0.0, Inf; atol=atol, rtol=rtol, segbuf=segbuf)
+        check_inner_quadrature(val, err, atol, rtol, "CGL energy")
+        return val
+    end
+
+    npole, xp1, xp2, r1, r2, pole_contribution = _energy_poles(p)
+    # Physical integrand N(x)·exp(-x)/(i·Ω) minus the subtracted pole parts, in u = √x.
+    f = ResonantIntegrandU(p, npole, xp1, xp2, r1, r2)
+    pts = pts_buf === nothing ? Vector{Float64}(undef, MAX_ENERGY_BREAKS) : pts_buf
+    npts = _energy_breakpoints!(pts, npole, xp1, xp2)
+    smooth_val, err = _gk15_integrate_u(f, pts, npts, atol, rtol, segbuf, simd_hits)
     check_inner_quadrature(smooth_val, err, atol, rtol, "energy")
     return smooth_val + pole_contribution
 end
