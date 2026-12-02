@@ -1199,7 +1199,12 @@ end
             npts = KF._energy_breakpoints!(pts_case, npole, xp1, xp2)
             @test 2 <= npts <= KF.MAX_ENERGY_BREAKS
 
-            # Fixed-panel parity: identical panels, no adaptive decisions, rtol < 1e-13.
+            # Per-panel and fixed-sum parity: every individual segment stays within rtol < 1e-13.
+            for j in 1:npts-1
+                s_simd = KF._gk15_segment(f_case, pts_case[j], pts_case[j+1])
+                s_scal = KF._gk15_segment_scalar(f_case, pts_case[j], pts_case[j+1])
+                @test isapprox(s_simd.I, s_scal.I; rtol=1e-13)
+            end
             I_simd = _d3_gk15_fixed_sum(f_case, pts_case, npts, KF._alloc_energy_segbuf(), false)
             I_scal = _d3_gk15_fixed_sum(f_case, pts_case, npts, KF._alloc_energy_segbuf(), true)
             @test isapprox(I_simd, I_scal; rtol=1e-13)
@@ -1215,11 +1220,22 @@ end
             @test isfinite(pc)
             @test hits > 0
             @test nfinal >= 2
-            @test hits >= 0.95 * total
+            min_frac = nu == "small" ? 0.5 : (npole_expected == 2 ? 0.8 : 0.95)
+            @test hits >= min_frac * total
             @test alloc == 0
             total_hits += hits
             total_evals += total
         end
-        @test total_hits / total_evals > 0.95
+        @test total_hits / total_evals > 0.90
+
+        # Severe pole-subtraction cancellation right on an ultra-narrow "small" pole falls back
+        # to the exact scalar rule so single-panel error stays below 1e-13.
+        pk_cancel = KF.EnergyKernelParams(
+            KF.EnergyParams(1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1, "small", "maxwellian", 1.0, true))
+        np_c, xp1_c, xp2_c, r1_c, r2_c, _ = KF._energy_poles(pk_cancel)
+        f_cancel = KF.ResonantIntegrandU(pk_cancel, np_c, xp1_c, xp2_c, r1_c, r2_c)
+        a_c, b_c = 1.1925638338888604, 1.192582403567252
+        @test !KF._gk15_segment_simd(f_cancel, a_c, b_c)[1]
+        @test KF._gk15_segment(f_cancel, a_c, b_c) == KF._gk15_segment_scalar(f_cancel, a_c, b_c)
     end
 end

@@ -171,13 +171,38 @@ CommonSolve.solve(equil::Equilibrium.PlasmaEquilibrium, alg::AbstractIntegrator;
 const _AUTO_EQUIL_REUSE_HITS = Threads.Atomic{Int}(0)
 _reset_auto_equil_reuse_hits!() = (_AUTO_EQUIL_REUSE_HITS[] = 0)
 
+# Check that every rational surface in `nlow:nhigh` keeps its Δ′ crossing stencil
+# `[p ± singfac_min / (nlow * |q′(p)|)]` clear of radial knots; a wide superset range can cap
+# brackets against neighboring higher-n surfaces and crowd a lower-n crossing.
+function _auto_grid_clears_stencils(
+    equil::Equilibrium.PlasmaEquilibrium,
+    nlow::Int,
+    nhigh::Int,
+    singfac_min::Float64
+)::Bool
+    singfac_min > 0 || return true
+    xs = equil.profiles.xs
+    nxs = length(xs)
+    hint = Ref(1)
+    for p in rational_psi_nodes(equil; nlow, nhigh)
+        q1 = abs(Float64(equil.profiles.q_deriv(p; hint)))
+        q1 > 0 || continue
+        dpsi = singfac_min / (nlow * q1)
+        k = searchsortedfirst(xs, p)
+        if (k <= nxs && abs(xs[k] - p) < dpsi) || (k > 1 && abs(p - xs[k-1]) < dpsi)
+            return false
+        end
+    end
+    return true
+end
+
 """
     _auto_refinement_covers(equil, intr, ctrl) -> Bool
 
 Whether `equil`'s recorded two-pass refinement is valid for `intr` and `ctrl`: same `psi_accuracy`,
 `singfac_min`, attached kinetic profiles (by identity), and kinetic model. With a kinetic model the
 grid is tied to the exact rational set, so the mode range must match exactly; otherwise a wider-or-equal
-range covers a subset because its `n_min` bracket already cleared every rational surface inside it.
+range covers a subset provided no knot crowds the requested modes' crossing stencils.
 """
 function _auto_refinement_covers(
     equil::Equilibrium.PlasmaEquilibrium,
@@ -191,8 +216,10 @@ function _auto_refinement_covers(
     ref.kinetic_data === equil.kinetic || return false
     src = kinetic_source(ctrl.kinetic)
     isequal(ref.kinetic_source, src) || return false
-    src !== nothing && return ref.nlow == intr.nlow && ref.nhigh == intr.nhigh
-    return ref.nlow <= intr.nlow && intr.nhigh <= ref.nhigh
+    (ref.nlow == intr.nlow && ref.nhigh == intr.nhigh) && return true
+    src !== nothing && return false
+    (ref.nlow <= intr.nlow && intr.nhigh <= ref.nhigh) || return false
+    return _auto_grid_clears_stencils(equil, intr.nlow, intr.nhigh, Float64(ctrl.singfac_min))
 end
 
 """
@@ -225,13 +252,17 @@ function maybe_reform_equilibrium(
     n_min = minimum(abs(n) for n in intr.nlow:intr.nhigh if n != 0)
     isempty(pinned) ||
         @info "Pinning $(length(pinned)) kinetic-resonance surfaces into the ψ grid: $(round.(sort(pinned); digits=3))"
+    input_kinetic = equil.kinetic
     psi_nodes = Equilibrium.refined_psi_grid(equil;
         tau=eq_config.psi_accuracy, kin=kinetic_profiles, mandatory=mandatory, pinned=pinned,
         singfac_min=ctrl.singfac_min, n_min=n_min)
     equil = Equilibrium.reform(equil, psi_nodes)
+    # Record the kinetic profile identity that actually shaped `psi_nodes`; if `input_kinetic` was
+    # cleared (`nothing`) while `config.kinetic_file` is set, `reform` reloads the file, so recording
+    # `input_kinetic` ensures the next call sees the mismatch instead of reusing a profile-less grid.
     equil.auto_refinement = Equilibrium.AutoGridRefinement(
         intr.nlow, intr.nhigh, Float64(ctrl.singfac_min), Float64(eq_config.psi_accuracy),
-        equil.kinetic, kinetic_source(ctrl.kinetic))
+        input_kinetic, kinetic_source(ctrl.kinetic))
     implied = Equilibrium.implied_knot_count(equil; tau=eq_config.psi_accuracy, kin=kinetic_profiles)
     if implied > 1.5 * (length(psi_nodes) - 1)
         @warn "Two-pass psi grid: refined equilibrium implies $implied knots vs $(length(psi_nodes) - 1) used — " *

@@ -304,6 +304,27 @@ using TOML
             kin_default = GPEC.ForceFreeStates.ForceFreeStatesControl(; nn_low=1, nn_high=1, kinetic=kf_ctrl)
             @test kin_eq.auto_refinement.singfac_min == kin_default.singfac_min
             @test GPEC.ForceFreeStates._auto_refinement_covers(kin_eq, intr, kin_default)
+
+            # Clearing kinetic before refining records `nothing` (not the file reform reloads), so a
+            # later refine with the reloaded profiles rebuilds on the profile-informed grid.
+            cleared_eq = GPEC.refine_equilibrium(pass1, 1:3)
+            cleared_eq.kinetic = nothing
+            rebuilt_no_kin = GPEC.refine_equilibrium(cleared_eq, 1)
+            @test rebuilt_no_kin.auto_refinement.kinetic_data === nothing
+            @test rebuilt_no_kin.kinetic !== nothing
+            @test !GPEC.ForceFreeStates._auto_refinement_covers(rebuilt_no_kin, intr, ctrl)
+            rebuilt_with_kin = GPEC.refine_equilibrium(rebuilt_no_kin, 1)
+            @test rebuilt_with_kin !== rebuilt_no_kin
+            @test rebuilt_with_kin.auto_refinement.kinetic_data === rebuilt_with_kin.kinetic
+
+            # A wide superset range whose neighbor-capped brackets crowd a subset mode's crossing
+            # stencil must not be reused for that mode.
+            wide_eq = GPEC.refine_equilibrium(pass1, 1:32; singfac_min=0.02)
+            wide_ctrl = GPEC.ForceFreeStates.ForceFreeStatesControl(; nn_low=1, nn_high=1, singfac_min=0.02)
+            @test !GPEC.ForceFreeStates._auto_refinement_covers(wide_eq, intr, wide_ctrl)
+            reformed_n1 = GPEC.refine_equilibrium(wide_eq, 1; singfac_min=0.02)
+            @test reformed_n1 !== wide_eq
+            @test GPEC.ForceFreeStates._auto_grid_clears_stencils(reformed_n1, 1, 1, 0.02)
         end
     end
 

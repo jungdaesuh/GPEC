@@ -408,10 +408,13 @@ const _GK15_X, _GK15_W, _GK15_WG = let (x, w, wg) = QuadGK.cachedrule(Float64, 7
     (NTuple{8,Float64}(x), NTuple{8,Float64}(w), NTuple{4,Float64}(wg))
 end
 
-# One fixed-order (G7-K15) segment evaluation on (a, b): 15 scalar calls to the caller's `f`, no
-# SIMD or vector `exp`, and no heap use beyond the caller-owned result.  The node order and
-# accumulation order match QuadGK's `evalrule`, so the adaptive path visits identical points and
-# reproduces its roundoff.  This is the exact-reference fallback for [`_gk15_segment`](@ref).
+"""
+    _gk15_segment_scalar(f, a, b) → QuadGK.Segment
+
+Exact scalar G7-K15 evaluation on `(a, b)` using 15 scalar calls to `f` in `QuadGK.evalrule`'s
+node and accumulation order, reproducing `QuadGK` roundoff bit-for-bit.  Serves as the exact
+fallback for [`_gk15_segment`](@ref) outside the SIMD path's proven-safe domain.
+"""
 @inline function _gk15_segment_scalar(f::ResonantIntegrandU, a::Float64, b::Float64)
     @inbounds begin
         s = 0.5 * (b - a)
@@ -583,6 +586,7 @@ end
     ik_im = 0.0
     ig_re = 0.0
     ig_im = 0.0
+    phys_norm = 0.0
     unsafe = false
     @inbounds @simd ivdep for k in 1:16
         u = a + _GK15_1PX16[k] * s
@@ -600,7 +604,10 @@ end
         inv_d2 = num_re / ifelse(d2 >= _SIMD_D_LO, d2, 1.0)
         vr = a_d * inv_d2
         vi = -b_d * inv_d2
+        w2 = 2.0 * u
+        wk = _GK15_WK16[k]
         if NP >= 1
+            phys_norm = muladd((abs(vr) + abs(vi)) * w2, wk, phys_norm)
             dx1 = x - xp1_r
             dy1 = -xp1_i
             d1 = dx1 * dx1 + dy1 * dy1
@@ -609,27 +616,32 @@ end
             id1 = 1.0 / ifelse(d1 >= _SIMD_D_LO, d1, 1.0)
             vr -= (r1_r * dx1 + r1_i * dy1) * id1
             vi -= (r1_i * dx1 - r1_r * dy1) * id1
+            if NP >= 2
+                dx2 = x - xp2_r
+                dy2 = -xp2_i
+                d2p = dx2 * dx2 + dy2 * dy2
+                bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) |
+                       !_in_safe_div_range(dx2) | !_in_safe_div_range(dy2)
+                id2 = 1.0 / ifelse(d2p >= _SIMD_D_LO, d2p, 1.0)
+                vr -= (r2_r * dx2 + r2_i * dy2) * id2
+                vi -= (r2_i * dx2 - r2_r * dy2) * id2
+            end
         end
-        if NP >= 2
-            dx2 = x - xp2_r
-            dy2 = -xp2_i
-            d2p = dx2 * dx2 + dy2 * dy2
-            bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) |
-                   !_in_safe_div_range(dx2) | !_in_safe_div_range(dy2)
-            id2 = 1.0 / ifelse(d2p >= _SIMD_D_LO, d2p, 1.0)
-            vr -= (r2_r * dx2 + r2_i * dy2) * id2
-            vi -= (r2_i * dx2 - r2_r * dy2) * id2
-        end
-        w2 = 2.0 * u
         v_re = vr * w2
         v_im = vi * w2
-        ik_re = muladd(v_re, _GK15_WK16[k], ik_re)
-        ik_im = muladd(v_im, _GK15_WK16[k], ik_im)
+        ik_re = muladd(v_re, wk, ik_re)
+        ik_im = muladd(v_im, wk, ik_im)
         ig_re = muladd(v_re, _GK15_WG16[k], ig_re)
         ig_im = muladd(v_im, _GK15_WG16[k], ig_im)
         unsafe |= bad
     end
     unsafe && return false, dummy
+    # Panel-level pole-subtraction cancellation check: a 1-ulp error in `_fast_exp_neg` shifts the
+    # panel integral by at most ~2.2e-16 * phys_norm * s, so rejecting panels whose cancellation
+    # ratio exceeds 200x guarantees per-panel accuracy < 1e-13 without tripping on node zero-crossings.
+    if NP >= 1 && phys_norm > 200.0 * (abs(ik_re) + abs(ik_im))
+        return false, dummy
+    end
     Ik_s = ComplexF64(ik_re * s, ik_im * s)
     Ig_s = ComplexF64(ig_re * s, ig_im * s)
     E = abs(Ik_s - Ig_s)
@@ -720,6 +732,12 @@ end
     return nothing
 end
 
+@inline _gk15_eval_segment(::Val{true}, f::ResonantIntegrandU, a::Float64, b::Float64,
+    simd_hits) = _gk15_segment(f, a, b, simd_hits)
+
+@inline _gk15_eval_segment(::Val{false}, f::ResonantIntegrandU, a::Float64, b::Float64,
+    simd_hits) = _gk15_segment_scalar(f, a, b)
+
 """
     _gk15_integrate_u(f, pts, npts, atol, rtol, segbuf, simd_hits=nothing) → (I, E)
 
@@ -738,12 +756,6 @@ bit-for-bit; the SIMD path agrees per panel within `rtol < 1e-13` (end-to-end ad
 remain bounded by the requested quadrature tolerance).  A non-`nothing`
 `simd_hits` ref counts SIMD-evaluated segments without touching any global state.
 """
-@inline _gk15_eval_segment(::Val{true}, f::ResonantIntegrandU, a::Float64, b::Float64,
-    simd_hits) = _gk15_segment(f, a, b, simd_hits)
-
-@inline _gk15_eval_segment(::Val{false}, f::ResonantIntegrandU, a::Float64, b::Float64,
-    simd_hits) = _gk15_segment_scalar(f, a, b)
-
 @inline function _gk15_integrate_u(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
     atol::Float64, rtol::Float64, segbuf,
     simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)
