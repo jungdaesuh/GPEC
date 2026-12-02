@@ -586,7 +586,7 @@ end
     ik_im = 0.0
     ig_re = 0.0
     ig_im = 0.0
-    phys_norm = 0.0
+    term_norm = 0.0
     unsafe = false
     @inbounds @simd ivdep for k in 1:16
         u = a + _GK15_1PX16[k] * s
@@ -607,15 +607,18 @@ end
         w2 = 2.0 * u
         wk = _GK15_WK16[k]
         if NP >= 1
-            phys_norm = muladd((abs(vr) + abs(vi)) * w2, wk, phys_norm)
+            lane_norm = abs(vr) + abs(vi)
             dx1 = x - xp1_r
             dy1 = -xp1_i
             d1 = dx1 * dx1 + dy1 * dy1
             bad |= !(d1 >= _SIMD_D_LO) | !(d1 <= _SIMD_D_HI) |
                    !_in_safe_div_range(dx1) | !_in_safe_div_range(dy1)
             id1 = 1.0 / ifelse(d1 >= _SIMD_D_LO, d1, 1.0)
-            vr -= (r1_r * dx1 + r1_i * dy1) * id1
-            vi -= (r1_i * dx1 - r1_r * dy1) * id1
+            p1_r = (r1_r * dx1 + r1_i * dy1) * id1
+            p1_i = (r1_i * dx1 - r1_r * dy1) * id1
+            lane_norm += abs(p1_r) + abs(p1_i)
+            vr -= p1_r
+            vi -= p1_i
             if NP >= 2
                 dx2 = x - xp2_r
                 dy2 = -xp2_i
@@ -623,9 +626,13 @@ end
                 bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) |
                        !_in_safe_div_range(dx2) | !_in_safe_div_range(dy2)
                 id2 = 1.0 / ifelse(d2p >= _SIMD_D_LO, d2p, 1.0)
-                vr -= (r2_r * dx2 + r2_i * dy2) * id2
-                vi -= (r2_i * dx2 - r2_r * dy2) * id2
+                p2_r = (r2_r * dx2 + r2_i * dy2) * id2
+                p2_i = (r2_i * dx2 - r2_r * dy2) * id2
+                lane_norm += abs(p2_r) + abs(p2_i)
+                vr -= p2_r
+                vi -= p2_i
             end
+            term_norm = muladd(lane_norm * w2, wk, term_norm)
         end
         v_re = vr * w2
         v_im = vi * w2
@@ -636,10 +643,10 @@ end
         unsafe |= bad
     end
     unsafe && return false, dummy
-    # Panel-level pole-subtraction cancellation check: a 1-ulp error in `_fast_exp_neg` shifts the
-    # panel integral by at most ~2.2e-16 * phys_norm * s, so rejecting panels whose cancellation
-    # ratio exceeds 200x guarantees per-panel accuracy < 1e-13 without tripping on node zero-crossings.
-    if NP >= 1 && phys_norm > 200.0 * (abs(ik_re) + abs(ik_im))
+    # Panel-level cancellation check across physical and pole terms (`|phys| + |p1| + |p2|` is ~2x
+    # `|phys|` when a pole cancels the physical term, so 400x corresponds to ~200x cancellation,
+    # keeping 1-ulp `_fast_exp_neg`/FMA rounding < 1e-13 without tripping on node zeros).
+    if NP >= 1 && term_norm > 400.0 * (abs(ik_re) + abs(ik_im))
         return false, dummy
     end
     Ik_s = ComplexF64(ik_re * s, ik_im * s)

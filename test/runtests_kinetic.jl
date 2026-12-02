@@ -1237,5 +1237,14 @@ end
         a_c, b_c = 1.1925638338888604, 1.192582403567252
         @test !KF._gk15_segment_simd(f_cancel, a_c, b_c)[1]
         @test KF._gk15_segment(f_cancel, a_c, b_c) == KF._gk15_segment_scalar(f_cancel, a_c, b_c)
+
+        # Severe cancellation between two subtracted pole terms on a tail panel also falls back
+        # to the exact scalar rule.
+        pk_p2c = KF.EnergyKernelParams(
+            KF.EnergyParams(-36378.15215, -1e4, 1.8e5, 1e4, 8.5e4, 1e3, -1.0, 1, "zero", "maxwellian", 1.0, false))
+        np_2c, xp1_2c, xp2_2c, r1_2c, r2_2c, _ = KF._energy_poles(pk_p2c)
+        f_p2c = KF.ResonantIntegrandU(pk_p2c, np_2c, xp1_2c, xp2_2c, r1_2c, r2_2c)
+        @test !KF._gk15_segment_simd(f_p2c, 7.25, 10.0)[1]
+        @test KF._gk15_segment(f_p2c, 7.25, 10.0) == KF._gk15_segment_scalar(f_p2c, 7.25, 10.0)
     end
 end
