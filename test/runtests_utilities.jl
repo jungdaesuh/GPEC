@@ -210,6 +210,91 @@
         end
     end
 
+    @testset "BLAS backend introspection and ABI verification" begin
+        U = GeneralizedPerturbedEquilibrium.Utilities
+        info = U.blas_backend_info()
+        @test info isa NamedTuple
+        @test haskey(info, :libraries) && haskey(info, :num_threads)
+        @test info.libraries isa Vector
+        @test !isempty(info.libraries)
+        @test all(l -> l isa NamedTuple && l.libname isa String && l.interface isa Symbol,
+                  info.libraries)
+        @test info.num_threads == BLAS.get_num_threads()
+
+        orig = BLAS.get_num_threads()
+        try
+            BLAS.set_num_threads(orig == 1 ? 2 : orig)
+            saved = BLAS.get_num_threads()
+            seen = Ref(0)
+            ok_inside = U.with_blas_threads(1) do
+                seen[] = BLAS.get_num_threads()
+                U.verify_blas_abi() === true
+            end
+            @test ok_inside
+            @test seen[] == 1
+            @test BLAS.get_num_threads() == saved
+            @test isempty(U._BLAS_ACTIVE_CAPS)
+        finally
+            BLAS.set_num_threads(orig)
+        end
+
+        @test U.verify_blas_abi() === true
+        @test U.verify_blas_abi(; throw_on_fail=true) === true
+        @test U.verify_blas_abi(rtol=1e-8) === true
+        @test_throws ArgumentError U.verify_blas_abi(rtol=-1.0)
+        @test_throws ArgumentError U.verify_blas_abi(rtol=NaN)
+        @test_throws ArgumentError U.verify_blas_abi(rtol=Inf)
+    end
+
+    @testset "configure_blas! validation and OpenBLAS re-forwarding" begin
+        U = GeneralizedPerturbedEquilibrium.Utilities
+        info = U.blas_backend_info()
+        libpath = info.libraries[end].libname
+        orig = BLAS.get_num_threads()
+        try
+            @test_throws ArgumentError U.configure_blas!(""; verify=false)
+            @test_throws ArgumentError U.configure_blas!("gpec-f1-no-such-blas-library.so"; verify=false)
+            @test_throws ArgumentError U.configure_blas!(libpath; threads=0, verify=false)
+            @test_throws ArgumentError U.configure_blas!(libpath; threads=-2, verify=false)
+            @test BLAS.get_num_threads() == orig
+            @test isempty(U._BLAS_ACTIVE_CAPS)
+            @test any(l -> l.libname == libpath, U.blas_backend_info().libraries)
+
+            cfg = BLAS.get_config()
+            idx = findlast(l -> occursin("openblas", lowercase(l.libname)), cfg.loaded_libs)
+            idx = idx === nothing ? lastindex(cfg.loaded_libs) : idx
+            lib = cfg.loaded_libs[idx]
+            suffix = isempty(lib.suffix) ? nothing : lib.suffix
+
+            BLAS.set_num_threads(orig == 1 ? 2 : orig)
+            saved = BLAS.get_num_threads()
+            seen = Ref(0)
+            err = try
+                U.with_blas_threads(1) do
+                    seen[] = BLAS.get_num_threads()
+                    U.configure_blas!(lib.libname; clear=true, suffix_hint=suffix)
+                end
+                nothing
+            catch e
+                e
+            end
+            @test err isa ErrorException
+            @test occursin("active with_blas_threads", sprint(showerror, err))
+            @test seen[] == 1
+            @test BLAS.get_num_threads() == saved
+            @test isempty(U._BLAS_ACTIVE_CAPS)
+
+            newinfo = U.configure_blas!(lib.libname; clear=true, suffix_hint=suffix,
+                                        threads=nothing, verify=true)
+            @test newinfo isa NamedTuple
+            @test newinfo.num_threads == BLAS.get_num_threads()
+            @test any(l -> l.libname == lib.libname, newinfo.libraries)
+            @test U.verify_blas_abi() === true
+        finally
+            BLAS.set_num_threads(orig)
+        end
+    end
+
     @testset "threaded brute_force_scan respects concurrent and nested BLAS caps" begin
         U = GeneralizedPerturbedEquilibrium.Utilities
         scan = GeneralizedPerturbedEquilibrium.Tearing.brute_force_scan
