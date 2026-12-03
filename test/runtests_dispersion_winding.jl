@@ -1,6 +1,5 @@
 @testset "Dispersion winding-number root classification" begin
     using GeneralizedPerturbedEquilibrium.Tearing.Dispersion
-    using DelaunayTriangulation
     D = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
 
     # ----------------------------------------------------------------

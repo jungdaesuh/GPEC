@@ -166,14 +166,6 @@ ggj = solve(TearingProblem(ffs; coupling_mode=:coupled), GGJModel(; solver=:ray)
 
 Both models report lab-frame frequencies (`omega` in rad/s, `gamma` in 1/s, positive for instability, with `frequency_frame` recorded on the roots group); SLAYER searches a normalized Q box and GGJ a physical (γ, ω) box.
 
-AMR scans (`scan_mode = :amr`, the default for `TearingConfig`, or `amr_passes > 0`) extract contours by Delaunay
-triangulation. That path is an optional package extension: run `using DelaunayTriangulation` to activate
-`GPECDelaunayTriangulationExt` before `find_growth_rates(amr, tauk)` or a tearing solve with AMR (or set
-`scan_mode = :brute_force`, `"brute_force"` in `[Tearing.search]`, to use Contour.jl without the extension). The
-triangulation uses a fixed `Xoshiro(0)` seed, so the extracted contours are reproducible; without the package loaded,
-AMR tearing decks fail fast with an error naming `using DelaunayTriangulation`. Regular-grid scans use Contour.jl and
-need neither package.
-
 ## Local stability
 
 ```julia

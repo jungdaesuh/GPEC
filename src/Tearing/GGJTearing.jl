@@ -62,10 +62,6 @@ function _check_ggj_inputs(prob::TearingProblem, config::TearingConfig, model::T
     config.omega_range === nothing && throw(ArgumentError("Toroidal-layer tearing needs TearingConfig(; omega_range=(ω_min, ω_max)) in rad/s"))
     config.root_classification in (:auto, :winding) || throw(ArgumentError("Toroidal-layer tearing classifies roots by winding number"))
     config.scan_mode === :amr && isempty(config.boxes) || throw(ArgumentError("Toroidal-layer tearing scans one adaptive box; scan_mode and boxes are SLAYER settings"))
-    Dispersion.has_amr_triangulation() || throw(ArgumentError(
-        "Toroidal-layer tearing uses AMR contour extraction and requires DelaunayTriangulation: " *
-        "run `using DelaunayTriangulation` first"
-    ))
     return nothing
 end
 

@@ -11,7 +11,7 @@ Options:
   --blas-threads N     BLAS threads per worker (default 1)
   --blas-pkg NAME      Load a BLAS package before GPEC (e.g. AOCL, MKL)
   --blas-lib PATH      Forward a BLAS shared library instead of a package
-  --load-pkg NAME      Load an optional package in each worker (e.g. DelaunayTriangulation; repeatable)
+  --load-pkg NAME      Load an optional package in each worker (e.g. IMASdd; repeatable)
   --heap-size-hint H   Julia --heap-size-hint per worker (e.g. 2G)
   --nn 1,2,3           Solve each listed toroidal mode separately per deck
   --write-output       Write gpec.h5 / gpec_n<n>.h5 under --output-root

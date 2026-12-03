@@ -257,7 +257,7 @@ results = BatchRunner.run_batch(tasks;
 all(r -> r.ok, results) || foreach(r -> @error(r.id, r.error), filter(r -> !r.ok, results))
 ```
 
-`BatchTask` selects a deck directory and, optionally, an explicit list of toroidal mode numbers. With `nn_modes` empty the deck's own `[ForceFreeStates] nn` runs unchanged. A multi-mode task with `shared_auto_grid=true` (the default) refines a non-kinetic two-pass `grid_type="auto"` equilibrium once for the full mode span (`first:last`, honoring the deck's `singfac_min`) and reuses the equilibrium and its local-stability result for each `n`. Pass `extra_pkgs=["DelaunayTriangulation"]` (CLI: `--load-pkg DelaunayTriangulation`) when running default AMR `[Tearing]` decks inside workers. Results come back in input order as `BatchTaskResult` values with wall time, slot `worker_id`, OS `worker_pid`, `VmRSS`, and a metric dictionary (`q0`, `q95`, `et1`, `dp_norm`, `torque`, `ballooning_alpha_crit_mean`); multi-`n` metrics are nested under `"n_1"`, `"n_2"`, … .
+`BatchTask` selects a deck directory and, optionally, an explicit list of toroidal mode numbers. With `nn_modes` empty the deck's own `[ForceFreeStates] nn` runs unchanged. A multi-mode task with `shared_auto_grid=true` (the default) refines a non-kinetic two-pass `grid_type="auto"` equilibrium once for the full mode span (`first:last`, honoring the deck's `singfac_min`) and reuses the equilibrium and its local-stability result for each `n`. Pass `extra_pkgs=["IMASdd"]` (CLI: `--load-pkg IMASdd`) when workers need optional extensions. Results come back in input order as `BatchTaskResult` values with wall time, slot `worker_id`, OS `worker_pid`, `VmRSS`, and a metric dictionary (`q0`, `q95`, `et1`, `dp_norm`, `torque`, `ballooning_alpha_crit_mean`); multi-`n` metrics are nested under `"n_1"`, `"n_2"`, … .
 
 By default `write_output=false`: everything stays in memory and no `gpec.h5` is touched, which is what parallel copies of the same deck need. For a disk campaign, set `write_output=true` and give every task its own unique `output_dir` (the CLI does this from `--output-root`); a multi-`n` task writes `gpec_n<n>.h5` there.
 
@@ -267,7 +267,7 @@ The thin CLI loads `BatchRunner` standalone (without loading GPEC in the coordin
 julia --project=. scripts/run_batch.jl --workers 24 --nn 1,2,3 \
     --load-path /opt/blas/env --json-out batch_summary.json \
     decks/case_*/
-julia --project=. scripts/run_batch.jl --manifest decks.txt --workers 16 --load-pkg DelaunayTriangulation
+julia --project=. scripts/run_batch.jl --manifest decks.txt --workers 16 --load-pkg IMASdd
 ```
 
 Recommended on a 32-core workstation: 16–32 workers, `threads_per_worker=1`, `blas_threads=1` (the worker sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `BLIS_NUM_THREADS` to one), `shared_auto_grid=true`, and `write_output=false`. One worker per physical core is the usual ceiling; leave a core or two for the coordinator and the OS. The pool is single-host: for Slurm or another scheduler, run one `run_batch` per node.

@@ -237,14 +237,6 @@ function _run_task(req)
         return _metrics(res)
     end
 
-    # Fail fast before building/refining the equilibrium if an AMR [Tearing] deck lacks DelaunayTriangulation.
-    if haskey(inputs, "Tearing")
-        inputs_chk = deepcopy(inputs)
-        ffs_chk = get!(inputs_chk, "ForceFreeStates", Dict{String,Any}())
-        ffs_chk isa AbstractDict && (ffs_chk["nn"] = first(modes))
-        GPEC._check_amr_preflight(GPEC.parse_deck(inputs_chk, deck))
-    end
-
     shared_eq = nothing
     if length(modes) > 1
         eq_pass1 = GPEC.Equilibrium.PlasmaEquilibrium(eq_config, additional)
@@ -671,7 +663,7 @@ are killed and reaped before the function returns.
 `blas_pkg` (for example `"AOCL"` or `"MKL"`) is loaded before GPEC in each worker and
 verified with `Utilities.verify_blas_abi`; `blas_lib` is forwarded via
 `Utilities.configure_blas!`. Pass at most one of the two. `extra_pkgs` names optional
-packages (for example `["DelaunayTriangulation"]` for AMR tearing decks, or `["IMASdd"]`)
+packages (for example `["IMASdd"]`)
 to load inside each worker after GPEC. `load_paths` are inserted into `JULIA_LOAD_PATH`
 before `@stdlib`, preserving `@`, `@v#.#` and any inherited entries, so optional packages
 can live in an external environment.

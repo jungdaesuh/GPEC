@@ -30,24 +30,19 @@ Never run Julia with `sudo`.
 
 ## Optional extensions
 
-`IMASdd` and `DelaunayTriangulation` are optional package extensions, so a normal GPEC install does not load either at startup.
-Install the package you need into your default Julia environment (not into GPEC's `Project.toml`) and load it in the session:
+`IMASdd` is an optional package extension, so a normal GPEC install does not load it at startup.
+Install it into your default Julia environment (not into GPEC's `Project.toml`) and load it in the session:
 
 ```bash
-julia -e 'using Pkg; Pkg.add("IMASdd")'                 # IMAS data-dictionary equilibria
-julia -e 'using Pkg; Pkg.add("DelaunayTriangulation")' # AMR tearing contour extraction (default [Tearing] scan_mode)
+julia -e 'using Pkg; Pkg.add("IMASdd")' # IMAS data-dictionary equilibria
 ```
 
 ```julia
-using IMASdd                  # activates GPECIMASddExt; then PlasmaEquilibrium(dd) works unchanged
-using DelaunayTriangulation   # activates GPECDelaunayTriangulationExt; required for [Tearing] scan_mode = "amr" (the default)
+using IMASdd # activates GPECIMASddExt; then PlasmaEquilibrium(dd) works unchanged
 ```
 
-The extensions activate in either load order. Without `IMASdd`, passing a `dd` to `main` or constructing an IMAS
-equilibrium raises an error that names `using IMASdd`. Because AMR (`scan_mode = "amr"`) is the default `[Tearing]`
-scan mode, running a default `[Tearing]` deck or `find_growth_rates(amr, tauk)` without `DelaunayTriangulation` fails
-fast with an error naming `using DelaunayTriangulation` (or set `scan_mode = "brute_force"` in `[Tearing.search]` to use Contour.jl
-instead). File-based and analytic equilibria and brute-force grid tearing scans need neither package.
+The extension activates in either load order. Without `IMASdd`, passing a `dd` to `main` or constructing an IMAS
+equilibrium raises an error that names `using IMASdd`. File-based and analytic equilibria never load it.
 
 ## First run
 

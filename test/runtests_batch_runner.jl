@@ -21,7 +21,7 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
             @test_throws ArgumentError run_batch([task]; blas_pkg="foo;rm")
             @test_throws ArgumentError run_batch([task]; blas_pkg="AOCL", blas_lib="/tmp/libblas.so")
             @test_throws ArgumentError run_batch([task]; blas_pkg="1bad")
-            @test_throws ArgumentError run_batch([task]; extra_pkgs=["DelaunayTriangulation", "bad;pkg"])
+            @test_throws ArgumentError run_batch([task]; extra_pkgs=["IMASdd", "bad;pkg"])
 
             out = joinpath(dir, "same_out")
             t1 = BatchTask(_BATCH_SOLOVEV; id="dup_1", write_output=true, output_dir=out)

@@ -16,7 +16,6 @@ GeneralizedPerturbedEquilibrium.Tearing.Dispersion._residual_domain_radius(f::GG
     using GeneralizedPerturbedEquilibrium.InnerLayer
     using GeneralizedPerturbedEquilibrium.InnerLayer: GGJModel, solve_inner
     using GeneralizedPerturbedEquilibrium.Tearing.Dispersion
-    using DelaunayTriangulation
     GGJ = GeneralizedPerturbedEquilibrium.InnerLayer.GGJ
 
     # Glasser & Wang (2020) Eq. 55 layer, one surface. The 2 × 2 raw Δ' block is

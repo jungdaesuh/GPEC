@@ -57,10 +57,6 @@ function _run_scan(f, control::TearingConfig)
         return brute_force_scan(f, control.Q_re_range, control.Q_im_range;
             nre=control.nre, nim=control.nim)
     elseif control.scan_mode === :amr
-        Dispersion.has_amr_triangulation() || throw(ArgumentError(
-            "AMR tearing scan (scan_mode = :amr, the default) requires DelaunayTriangulation: " *
-            "run `using DelaunayTriangulation` first, or set scan_mode = :brute_force (\"brute_force\" in [Tearing.search])"
-        ))
         if !isempty(control.boxes)
             # Multi-box layout: pole threshold 10 × median(|Δ|) over a coarse 16×6 sample of the boxes' union.
             ω_lo = minimum(b[1] for b in control.boxes)

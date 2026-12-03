@@ -5,6 +5,8 @@
 # the highest-γ root. Regular grids use Contour.jl; AMR scans use Delaunay triangulation and marching triangles.
 
 using Contour
+using DelaunayTriangulation
+using Random: Xoshiro
 
 # ---------- Public result struct and entry points ----------
 
@@ -963,25 +965,6 @@ function _chain_segments(segs::Vector{<:NamedTuple})
     return paths, aux_vals
 end
 
-# Hook defined by `GPECDelaunayTriangulationExt` once `DelaunayTriangulation` is loaded.
-function _amr_triangulation_ready end
-
-"""
-    has_amr_triangulation() -> Bool
-
-Return `true` when the optional `DelaunayTriangulation` package extension (`GPECDelaunayTriangulationExt`)
-is loaded and AMR contour extraction is available.
-"""
-has_amr_triangulation() = hasmethod(_amr_triangulation_ready, Tuple{})
-
-# Iterate solid triangles `(i1, i2, i3)` of the Delaunay triangulation of `pts`, invoking `f(i1, i2, i3)`.
-# Implemented by the `GPECDelaunayTriangulationExt` extension once `DelaunayTriangulation` is loaded.
-function _foreach_amr_triangle(f, pts::AbstractVector{Tuple{Float64,Float64}})
-    throw(ArgumentError(
-        "AMR contour extraction needs DelaunayTriangulation: run `using DelaunayTriangulation` first (or use scan_mode = :brute_force / \"brute_force\" in [Tearing.search])"
-    ))
-end
-
 # AMR entry point: triangulate the scattered (Q, Δ) points, march triangles
 # to extract Re=0 and Im=0 contour segments with complementary-field values
 # at endpoints, chain into polylines, then run the shared analysis.
@@ -1007,6 +990,9 @@ function _extract_growth_rates_amr(Q::Vector{ComplexF64},
         throw(ArgumentError("_extract_growth_rates_amr: need ≥ 3 points to triangulate"))
 
     pts = [(real(q), imag(q)) for q in Q]
+    # AMR grids are full of cocircular points, where the Delaunay triangulation is not unique and
+    # the randomized insertion order picks the diagonals; a fixed seed makes the contours reproducible.
+    tri = triangulate(pts; rng=Xoshiro(0))
 
     # Segment types (carry complementary-field value at each endpoint)
     re_segs = NamedTuple{(:p1, :p2, :a1, :a2),
@@ -1014,8 +1000,15 @@ function _extract_growth_rates_amr(Q::Vector{ComplexF64},
     im_segs = NamedTuple{(:p1, :p2, :a1, :a2),
         Tuple{ComplexF64,ComplexF64,Float64,Float64}}[]
 
-    _foreach_amr_triangle(pts) do i1, i2, i3
-        re_seg, im_seg = _march_triangle(Q[i1], Q[i2], Q[i3], Δ[i1], Δ[i2], Δ[i3],
+    for T in each_solid_triangle(tri)
+        i1, i2, i3 = T
+        p1 = Q[i1]
+        p2 = Q[i2]
+        p3 = Q[i3]
+        v1 = Δ[i1]
+        v2 = Δ[i2]
+        v3 = Δ[i3]
+        re_seg, im_seg = _march_triangle(p1, p2, p3, v1, v2, v3,
             re_target, im_target)
         re_seg !== nothing && push!(re_segs, re_seg)
         im_seg !== nothing && push!(im_segs, im_seg)

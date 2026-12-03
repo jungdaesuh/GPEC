@@ -161,26 +161,6 @@ function build_inputs_from_toml(path::String; dd=nothing)
     return inputs, eq_config, additional_input
 end
 
-# Shared preflight for AMR [Tearing] decks (used by `main_from_inputs` and `BatchRunner`).
-function _check_amr_preflight(deck)
-    deck.tearing === nothing && return nothing
-    if deck.tearing.model isa InnerLayer.ToroidalLayerModel
-        deck.tearing.config.scan_mode === :amr || throw(ArgumentError(
-            "Toroidal-layer tearing scans one adaptive box; scan_mode = \"brute_force\" is a SLAYER setting"
-        ))
-        Tearing.Dispersion.has_amr_triangulation() || throw(ArgumentError(
-            "[Tearing] with toroidal-layer model $(nameof(typeof(deck.tearing.model))) requires DelaunayTriangulation: " *
-            "run `using DelaunayTriangulation` before `main`"
-        ))
-    elseif deck.tearing.config.scan_mode === :amr && !Tearing.Dispersion.has_amr_triangulation()
-        throw(ArgumentError(
-            "[Tearing] with scan_mode = \"amr\" (the default) requires DelaunayTriangulation: " *
-            "run `using DelaunayTriangulation` before `main`, or set scan_mode = \"brute_force\" in [Tearing.search]"
-        ))
-    end
-    return nothing
-end
-
 """
     main_from_inputs(inputs, eq_config, additional_input, path, git_version;
                      preloaded_coil_sets=nothing, write_output=true, equil=nothing,
@@ -234,8 +214,6 @@ function main_from_inputs(
     (; output_file, verbose) = deck.run
     ffs = match = resp = pe = kinetic = error_fields = tearing = nothing
 
-    # Fail fast before expensive upstream stages when an AMR [Tearing] deck lacks DelaunayTriangulation.
-    _check_amr_preflight(deck)
     # A caller may hand in a built equilibrium (a fixed-grid campaign); its stage costs nothing here.
     supplied_equil = equil
     equil = if supplied_equil === nothing

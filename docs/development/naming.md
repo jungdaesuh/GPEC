@@ -56,6 +56,7 @@ Modules, with the abbreviation to use in prose:
 | Area | Prose | Source |
 |---|---|---|
 | `Analysis` | — | `src/Analysis/` |
+| `BatchRunner` | — | `src/BatchRunner.jl` |
 | `Deck` | — | `src/Deck.jl` |
 | `Display` | — | `src/Display.jl` |
 | `Equilibrium` | EQUIL | `src/Equilibrium/` |

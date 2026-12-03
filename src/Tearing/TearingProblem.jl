@@ -85,14 +85,11 @@ function CommonSolve.solve(prob::TearingProblem, model::SLAYERModel; config::Tea
     prob.eta === nothing && prob.rho === nothing && prob.gamma == 5 / 3 ||
         throw(ArgumentError("SLAYER derives its layer inputs from transport profiles; eta, rho, and gamma overrides are toroidal-layer (GGJ, CCC) settings."))
 
-    validate(prob, config)
-    config.scan_mode === :amr && !Dispersion.has_amr_triangulation() && throw(ArgumentError(
-        "SLAYER AMR tearing scan (scan_mode = :amr, the default) requires DelaunayTriangulation: " *
-        "run `using DelaunayTriangulation` first, or set scan_mode = :brute_force (\"brute_force\" in [Tearing.search])"
-    ))
     ffs = prob.ffs
     equil = ffs.equil
     surfaces = ffs.surfaces
+
+    validate(prob, config)
     isempty(surfaces) && return empty_tearing_result(prob, config, model)
 
     equil.kinetic === nothing &&
