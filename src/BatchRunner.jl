@@ -486,20 +486,27 @@ function _stop_worker!(worker::Union{Nothing,_Worker})
 end
 
 function _canonical_path(p::AbstractString)
-    # Resolve existing symlinks BEFORE collapsing `..`, because on POSIX `symlink/..` resolves
-    # through the symlink target while Julia's `abspath`/`normpath` lexically cancel it.
+    # Resolve left-to-right (like POSIX/Python Path.resolve): resolve symlinks on each existing
+    # prefix before applying the next segment, so chains like `missing/../symlink/..` collapse
+    # `missing/..`, resolve `symlink`, and then apply the second `..` to the symlink's target.
     s = String(p)
-    cur = isabspath(s) ? s : joinpath(pwd(), s)
-    parts = String[]
-    while !ispath(cur)
-        stripped = length(cur) > 1 ? rstrip(cur, ('/', '\\')) : cur
-        parent = dirname(stripped)
-        parent == stripped && break
-        pushfirst!(parts, basename(stripped))
-        cur = parent
+    raw = isabspath(s) ? s : joinpath(pwd(), s)
+    parts = splitpath(raw)
+    isempty(parts) && return raw
+    cur = parts[1]
+    ispath(cur) && (cur = realpath(cur))
+    for i in 2:length(parts)
+        seg = parts[i]
+        (isempty(seg) || seg == ".") && continue
+        if seg == ".."
+            cand = joinpath(cur, "..")
+            cur = ispath(cand) ? realpath(cand) : normpath(cand)
+        else
+            cand = joinpath(cur, seg)
+            cur = ispath(cand) ? realpath(cand) : cand
+        end
     end
-    base = ispath(cur) ? realpath(cur) : normpath(cur)
-    return isempty(parts) ? base : normpath(joinpath(base, parts...))
+    return cur
 end
 
 function _build_load_path(env::AbstractDict{String,String}, load_paths::AbstractVector{<:AbstractString})

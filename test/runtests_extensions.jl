@@ -58,13 +58,22 @@
             @test occursin("Toroidal-layer tearing", sprint(showerror, err2))
         end
 
-        # Tearing.validate fails fast on default scan_mode = :amr before preparing layer inputs.
-        err = caught(() -> GeneralizedPerturbedEquilibrium.Tearing.validate(
+        # Direct solve() fails fast before layer setup, with model-appropriate messages.
+        err = caught(() -> GeneralizedPerturbedEquilibrium.solve(
             GeneralizedPerturbedEquilibrium.TearingProblem(nothing),
-            GeneralizedPerturbedEquilibrium.TearingConfig()))
+            GeneralizedPerturbedEquilibrium.SLAYERModel()))
         @test err isa ArgumentError
         @test occursin("using DelaunayTriangulation", sprint(showerror, err))
         @test occursin("brute_force", sprint(showerror, err))
+
+        tor_cfg = GeneralizedPerturbedEquilibrium.TearingConfig(; gamma_range=(1.0, 10.0), omega_range=(-10.0, 10.0))
+        for model in (GeneralizedPerturbedEquilibrium.GGJModel(), GeneralizedPerturbedEquilibrium.CCCModel())
+            err_tor = caught(() -> GeneralizedPerturbedEquilibrium.solve(
+                GeneralizedPerturbedEquilibrium.TearingProblem(nothing), model; config=tor_cfg))
+            @test err_tor isa ArgumentError
+            @test occursin("using DelaunayTriangulation", sprint(showerror, err_tor))
+            @test !occursin("brute_force", sprint(showerror, err_tor))
+        end
 
         err = caught(() -> GeneralizedPerturbedEquilibrium.main(["."]; dd="not_a_dd"))
         @test err isa ArgumentError

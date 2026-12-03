@@ -48,6 +48,24 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
                 @test_throws ArgumentError run_batch([
                     BatchTask(deck_via_dotdot; id="dotdot_collide", write_output=true, output_dir=joinpath(dir, "nested"))
                 ])
+
+                # A non-existent segment followed by .. onto a symlink to deck_dir must also be caught.
+                link_to_deck = joinpath(dir, "link_deck")
+                symlink(joinpath(dir, "nested"), link_to_deck)
+                missing_then_link = joinpath(dir, "missing_dir", "..", "link_deck")
+                @test_throws ArgumentError run_batch([
+                    BatchTask(joinpath(dir, "nested"); id="missing_link_collide", write_output=true, output_dir=missing_then_link)
+                ])
+                # Two output_dirs aliasing through missing/../link must also be caught as duplicates.
+                @test_throws ArgumentError run_batch([
+                    BatchTask(_BATCH_SOLOVEV; id="dup_a", write_output=true, output_dir=joinpath(dir, "nested")),
+                    BatchTask(_BATCH_SOLOVEV; id="dup_b", write_output=true, output_dir=missing_then_link),
+                ])
+                # Chained missing/../symlink/.. must collapse missing/.., resolve symlink, then apply ..
+                chained_dotdot = joinpath(dir, "missing_dir", "..", "link_inner", "..")
+                @test_throws ArgumentError run_batch([
+                    BatchTask(joinpath(dir, "nested"); id="chained_collide", write_output=true, output_dir=chained_dotdot)
+                ])
             end
 
             # _build_load_path preserves @v#.#, inherited JULIA_LOAD_PATH, and explicitly empty JULIA_LOAD_PATH="".
