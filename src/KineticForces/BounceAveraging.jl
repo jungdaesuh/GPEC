@@ -347,80 +347,85 @@ function compute_bounce_geometry(
     # avoiding a duplicate spline evaluation; custom callbacks evaluate B_vpar separately.
     vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
 
-    # Per-surface scratch, reused across all λ.
-    scr = BounceScratch(ntheta, mpert)
+    # Per-surface scratch from the bounded pool, reused across all λ.
+    scr = _checkout_bounce_scratch!(ntheta, mpert, do_matrices)
+    ok = false
+    try
+        # B(θ) decomposed into its cells and stationary points: once per surface, reused by every λ.
+        bf = surface_field === nothing ? _surface_b_field(B_vpar) : surface_field
+        bpts_buf = Float64[]
+        # One resumable cell hint per monotone interval; λ ascends, so each interval's
+        # crossing advances steadily and the next λ starts where the last one finished.
+        hints = ones(Int, length(bf.theta) + 1)
 
-    # B(θ) decomposed into its cells and stationary points: once per surface, reused by every λ.
-    bf = surface_field === nothing ? _surface_b_field(B_vpar) : surface_field
-    bpts_buf = Float64[]
-    # One resumable cell hint per monotone interval; λ ascends, so each interval's
-    # crossing advances steadily and the next λ starts where the last one finished.
-    hints = ones(Int, length(bf.theta) + 1)
+        # Trapped-passing boundary and λ range
+        lmdatpb = bo / bmax
+        lmdamax = bo / bmin
 
-    # Trapped-passing boundary and λ range
-    lmdatpb = bo / bmax
-    lmdamax = bo / bmin
+        # λ grid from the method variant
+        method_char = method[1]
+        lambda = _build_lambda_grid(method_char, lmdatpb, lmdamax, nlmda)
 
-    # λ grid from the method variant
-    method_char = method[1]
-    lambda = _build_lambda_grid(method_char, lmdatpb, lmdamax, nlmda)
+        wb_arr = zeros(Float64, nlmda)
+        wd_arr = zeros(Float64, nlmda)
+        wbbar_arr = zeros(Float64, nlmda)
+        total_wb_arr = zeros(Float64, nlmda)
+        sigma_arr = zeros(Int, nlmda)
+        valid = falses(nlmda)
+        fsi_wb = zeros(Float64, ntheta, nlmda)
+        jvtheta = zeros(ComplexF64, ntheta, nlmda)
+        wmu_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
+        wen_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
 
-    wb_arr = zeros(Float64, nlmda)
-    wd_arr = zeros(Float64, nlmda)
-    wbbar_arr = zeros(Float64, nlmda)
-    total_wb_arr = zeros(Float64, nlmda)
-    sigma_arr = zeros(Int, nlmda)
-    valid = falses(nlmda)
-    fsi_wb = zeros(Float64, ntheta, nlmda)
-    jvtheta = zeros(ComplexF64, ntheta, nlmda)
-    wmu_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
-    wen_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
+        # Thermal speed and drift normalization
+        bhat = sqrt(2 * T_s / mass) / ro
+        dhat = (T_s / chrg) / (bo * ro^2)
 
-    # Thermal speed and drift normalization
-    bhat = sqrt(2 * T_s / mass) / ro
-    dhat = (T_s / chrg) / (bo * ro^2)
+        for ilmda in 1:nlmda
+            lmda = lambda[ilmda]
 
-    for ilmda in 1:nlmda
-        lmda = lambda[ilmda]
+            # Trapped/passing
+            sigma = lmda > (bo / bmax) ? 0 : 1
+            sigma_arr[ilmda] = sigma
 
-        # Trapped/passing
-        sigma = lmda > (bo / bmax) ? 0 : 1
-        sigma_arr[ilmda] = sigma
+            # Find bounce points and fill the cached θ sub-grid in place.
+            t1, t2 = _find_bounce_points_and_grid(
+                lmda, bo, sigma, B_vpar, theta_bmax, psi, ntheta, bf, bpts_buf, hints)
+            _fill_powspace!(scr.tdt_pts, scr.tdt_wts, t1, t2, sigma == 0 ? 4 : 2, "both")
+            tdt_pts = scr.tdt_pts
+            tdt_wts = scr.tdt_wts
 
-        # Find bounce points and fill the cached θ sub-grid in place.
-        t1, t2 = _find_bounce_points_and_grid(
-            lmda, bo, sigma, B_vpar, theta_bmax, psi, ntheta, bf, bpts_buf, hints)
-        _fill_powspace!(scr.tdt_pts, scr.tdt_wts, t1, t2, sigma == 0 ? 4 : 2, "both")
-        tdt_pts = scr.tdt_pts
-        tdt_wts = scr.tdt_wts
+            # Bounce integrands sampled along the orbit
+            total_wb, total_wd = _bounce_samples!(
+                view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
+                do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
+                do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
+                tdt_pts, tdt_wts, lmda, n, q, bo,
+                tspl, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
+                has_perturbation, is_contig_mfac, mpert, scr, vpar_source)
 
-        # Bounce integrands sampled along the orbit
-        total_wb, total_wd = _bounce_samples!(
-            view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
-            do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
-            do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
-            tdt_pts, tdt_wts, lmda, n, q, bo,
-            tspl, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
-            has_perturbation, is_contig_mfac, mpert, scr, vpar_source)
+            # Degenerate orbit: every output of this λ stays zero.
+            total_wb ≈ 0.0 && continue
+            valid[ilmda] = true
+            total_wb_arr[ilmda] = total_wb
 
-        # Degenerate orbit: every output of this λ stays zero.
-        total_wb ≈ 0.0 && continue
-        valid[ilmda] = true
-        total_wb_arr[ilmda] = total_wb
+            # Units: wbbar already carries one ro and dhat removes only two, so the drift prefactor takes ro,
+            # not ro²; with ro² ω_D = wdbar·dhat would come out in m/s instead of 1/s.
+            wbbar = ro * twopi / ((2 - sigma) * total_wb)
+            wdbar = ro * bo * wdfac * wbbar * 2 * (2 - sigma) * total_wd
+            wbbar_arr[ilmda] = wbbar
 
-        # Units: wbbar already carries one ro and dhat removes only two, so the drift prefactor takes ro,
-        # not ro²; with ro² ω_D = wdbar·dhat would come out in m/s instead of 1/s.
-        wbbar = ro * twopi / ((2 - sigma) * total_wb)
-        wdbar = ro * bo * wdfac * wbbar * 2 * (2 - sigma) * total_wd
-        wbbar_arr[ilmda] = wbbar
+            # Physical frequencies
+            wb_arr[ilmda] = wbbar * bhat
+            wd_arr[ilmda] = wdbar * dhat
+        end
 
-        # Physical frequencies
-        wb_arr[ilmda] = wbbar * bhat
-        wd_arr[ilmda] = wdbar * dhat
+        ok = true
+        return BounceGeometry(nlmda, lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, total_wb_arr,
+            fsi_wb, jvtheta, wmu_mt, wen_mt, valid)
+    finally
+        ok && _checkin_bounce_scratch!(ntheta, mpert, do_matrices, scr)
     end
-
-    return BounceGeometry(nlmda, lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, total_wb_arr,
-        fsi_wb, jvtheta, wmu_mt, wen_mt, valid)
 end
 
 """
@@ -440,37 +445,42 @@ function bounce_harmonic(geometry::BounceGeometry, l::Int, n::Int, q::Float64, r
     nlmda = geometry.nlmda
     ntheta = size(geometry.fsi_wb, 1)
     do_matrices = !isnothing(smat) && !isnothing(geometry.wmu_mt)
-    scr = BounceScratch(ntheta, mpert)
+    scr = _checkout_bounce_scratch!(ntheta, mpert, do_matrices)
+    ok = false
+    try
+        dJdJ_arr = zeros(Float64, nlmda)
+        wmats_arr = do_matrices ? zeros(ComplexF64, nlmda, nqty_matrix(mpert)) : nothing
 
-    dJdJ_arr = zeros(Float64, nlmda)
-    wmats_arr = do_matrices ? zeros(ComplexF64, nlmda, nqty_matrix(mpert)) : nothing
+        # Harmonic-independent matrix combinations, built once for every λ of this call.
+        symat = do_matrices ? 3 * smat + ymat : nothing
+        tzmat = do_matrices ? 3 * tmat + zmat : nothing
 
-    # Harmonic-independent matrix combinations, built once for every λ of this call.
-    symat = do_matrices ? 3 * smat + ymat : nothing
-    tzmat = do_matrices ? 3 * tmat + zmat : nothing
+        for ilmda in 1:nlmda
+            geometry.valid[ilmda] || continue
+            sigma = geometry.sigma[ilmda]
+            lnq = l + sigma * n * q  # effective resonance number
 
-    for ilmda in 1:nlmda
-        geometry.valid[ilmda] || continue
-        sigma = geometry.sigma[ilmda]
-        lnq = l + sigma * n * q  # effective resonance number
+            dJdJ_val, wmats_lmda = _bounce_harmonic_tail(
+                view(geometry.fsi_wb, :, ilmda), view(geometry.jvtheta, :, ilmda),
+                do_matrices ? view(geometry.wmu_mt, :, :, ilmda) : nothing,
+                do_matrices ? view(geometry.wen_mt, :, :, ilmda) : nothing,
+                geometry.total_wb[ilmda], geometry.wbbar[ilmda], lnq, sigma, ro,
+                mpert, smat, tmat, xmat, symat, tzmat, scr)
+            dJdJ_arr[ilmda] = dJdJ_val
 
-        dJdJ_val, wmats_lmda = _bounce_harmonic_tail(
-            view(geometry.fsi_wb, :, ilmda), view(geometry.jvtheta, :, ilmda),
-            do_matrices ? view(geometry.wmu_mt, :, :, ilmda) : nothing,
-            do_matrices ? view(geometry.wen_mt, :, :, ilmda) : nothing,
-            geometry.total_wb[ilmda], geometry.wbbar[ilmda], lnq, sigma, ro,
-            mpert, smat, tmat, xmat, symat, tzmat, scr)
-        dJdJ_arr[ilmda] = dJdJ_val
-
-        if do_matrices && !isnothing(wmats_lmda)
-            @inbounds for iq in eachindex(wmats_lmda)
-                wmats_arr[ilmda, iq] = wmats_lmda[iq]
+            if do_matrices && !isnothing(wmats_lmda)
+                @inbounds for iq in eachindex(wmats_lmda)
+                    wmats_arr[ilmda, iq] = wmats_lmda[iq]
+                end
             end
         end
-    end
 
-    return BounceData(nlmda, geometry.lambda, geometry.sigma,
-        geometry.wb, geometry.wd, dJdJ_arr, wmats_arr)
+        ok = true
+        return BounceData(nlmda, geometry.lambda, geometry.sigma,
+            geometry.wb, geometry.wd, dJdJ_arr, wmats_arr)
+    finally
+        ok && _checkin_bounce_scratch!(ntheta, mpert, do_matrices, scr)
+    end
 end
 
 
@@ -490,8 +500,6 @@ partially are `fill!`-reset per λ.
   - `jvtheta::Vector{ComplexF64}`: length `ntheta` — action integrand
   - `bj_samples::Vector{ComplexF64}`: length `ntheta` — action bounce-integral samples
   - `wsamp::Vector{ComplexF64}`: length `ntheta` — per-mode W bounce-integral samples
-  - `wmu_mt::Matrix{ComplexF64}`: `mpert × ntheta` — W_μ per θ
-  - `wen_mt::Matrix{ComplexF64}`: `mpert × ntheta` — W_E per θ
   - `expm::Vector{ComplexF64}`: length `mpert` — Fourier basis at a θ
   - `pl::Vector{ComplexF64}`: length `ntheta` — bounce phase factor
   - `wmu_ba::Vector{ComplexF64}`: length `mpert` — bounce-averaged W_μ
@@ -511,8 +519,6 @@ struct BounceScratch
     jvtheta::Vector{ComplexF64}
     bj_samples::Vector{ComplexF64}
     wsamp::Vector{ComplexF64}
-    wmu_mt::Matrix{ComplexF64}
-    wen_mt::Matrix{ComplexF64}
     expm::Vector{ComplexF64}
     pl::Vector{ComplexF64}
     wmu_ba::Vector{ComplexF64}
@@ -529,8 +535,25 @@ struct BounceScratch
     cumint_W::Matrix{Float64}
 end
 
-function BounceScratch(ntheta::Int, mpert::Int)
+function BounceScratch(ntheta::Int, mpert::Int; do_matrices::Bool=true)
     int_w, cumint_W = _quadrature_weights(ntheta)
+    if do_matrices
+        wmu_ba = Vector{ComplexF64}(undef, mpert)
+        wen_ba = Vector{ComplexF64}(undef, mpert)
+        wmats_lmda = Vector{ComplexF64}(undef, nqty_matrix(mpert))
+        wx = Vector{ComplexF64}(undef, mpert)
+        wy = Vector{ComplexF64}(undef, mpert)
+        wz = Vector{ComplexF64}(undef, mpert)
+        wtmp = Vector{ComplexF64}(undef, mpert)
+    else
+        wmu_ba = ComplexF64[]
+        wen_ba = ComplexF64[]
+        wmats_lmda = ComplexF64[]
+        wx = ComplexF64[]
+        wy = ComplexF64[]
+        wz = ComplexF64[]
+        wtmp = ComplexF64[]
+    end
     return BounceScratch(
         Vector{Float64}(undef, ntheta),
         Vector{Float64}(undef, ntheta),
@@ -538,23 +561,58 @@ function BounceScratch(ntheta::Int, mpert::Int)
         Vector{ComplexF64}(undef, ntheta),
         Vector{ComplexF64}(undef, ntheta),
         Vector{ComplexF64}(undef, ntheta),
-        Matrix{ComplexF64}(undef, mpert, ntheta),
-        Matrix{ComplexF64}(undef, mpert, ntheta),
         Vector{ComplexF64}(undef, mpert),
         Vector{ComplexF64}(undef, ntheta),
-        Vector{ComplexF64}(undef, mpert),
-        Vector{ComplexF64}(undef, mpert),
-        Vector{ComplexF64}(undef, nqty_matrix(mpert)),
-        Vector{ComplexF64}(undef, mpert),
-        Vector{ComplexF64}(undef, mpert),
-        Vector{ComplexF64}(undef, mpert),
-        Vector{ComplexF64}(undef, mpert),
+        wmu_ba,
+        wen_ba,
+        wmats_lmda,
+        wx,
+        wy,
+        wz,
+        wtmp,
         Vector{Float64}(undef, 5),
         Vector{Float64}(undef, ntheta),
         Vector{Float64}(undef, ntheta),
         int_w,
         cumint_W
     )
+end
+
+# Bounded, lock-guarded pool of per-surface scratch. Keys are (ntheta, mpert, do_matrices);
+# buckets hold at most 2×threads entries and the key count is capped so a pathological mix
+# of grid sizes cannot grow memory without bound.
+const _BOUNCE_SCRATCH_POOL = Dict{Tuple{Int,Int,Bool}, Vector{BounceScratch}}()
+const _BOUNCE_SCRATCH_LOCK = ReentrantLock()
+const _BOUNCE_SCRATCH_MAX_KEYS = 32
+const _BOUNCE_SCRATCH_HITS = Threads.Atomic{Int}(0)
+
+_reset_bounce_scratch_hits!() = (_BOUNCE_SCRATCH_HITS[] = 0)
+
+function _checkout_bounce_scratch!(ntheta::Int, mpert::Int, do_matrices::Bool)::BounceScratch
+    key = (ntheta, mpert, do_matrices)
+    scr = lock(_BOUNCE_SCRATCH_LOCK) do
+        bucket = get(_BOUNCE_SCRATCH_POOL, key, nothing)
+        if bucket !== nothing && !isempty(bucket)
+            Threads.atomic_add!(_BOUNCE_SCRATCH_HITS, 1)
+            return pop!(bucket)
+        end
+        return nothing
+    end
+    return scr === nothing ? BounceScratch(ntheta, mpert; do_matrices) : scr
+end
+
+function _checkin_bounce_scratch!(ntheta::Int, mpert::Int, do_matrices::Bool, scr::BounceScratch)
+    key = (ntheta, mpert, do_matrices)
+    lock(_BOUNCE_SCRATCH_LOCK) do
+        bucket = get(_BOUNCE_SCRATCH_POOL, key, nothing)
+        if bucket === nothing
+            length(_BOUNCE_SCRATCH_POOL) >= _BOUNCE_SCRATCH_MAX_KEYS && return nothing
+            bucket = BounceScratch[]
+            _BOUNCE_SCRATCH_POOL[key] = bucket
+        end
+        length(bucket) < max(8, 2 * Threads.nthreads()) && push!(bucket, scr)
+    end
+    return nothing
 end
 
 # Exact-cubic θ-quadrature weights on the fixed unit grid, cached by ntheta.
@@ -571,6 +629,7 @@ serialized into the package image.
 function reset_caches!()
     @lock _QUAD_WEIGHTS_LOCK empty!(_QUAD_WEIGHTS)
     @lock _POWSPACE_CACHE_LOCK empty!(_POWSPACE_UNIT_CACHE)
+    @lock _BOUNCE_SCRATCH_LOCK empty!(_BOUNCE_SCRATCH_POOL)
     return nothing
 end
 

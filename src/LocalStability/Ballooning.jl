@@ -3,6 +3,9 @@
 const BALLOONING_THETA_MAX_CAP = 16.5
 const BALLOONING_THETA_SCALE_MULTIPLIER = 10.0
 const MATCHING_POINT = 1e-3
+# Positive fast-path activation counter: number of Δ' trials reusing a pre-built basis spline.
+const _BALLOONING_SPLINE_HITS = Threads.Atomic{Int}(0)
+_reset_ballooning_spline_hits!() = (_BALLOONING_SPLINE_HITS[] = 0)
 # Default ψ_N window of the α-boundary scans: mid-radius and pedestal, skipping the costly packed axis and far edge.
 const BALLOONING_SCAN_PSI_WINDOW = (0.1, 0.99)
 
@@ -602,13 +605,50 @@ function _build_ballooning_surface_base(
     )
 end
 
+# Reusable periodic cubic spline workspace for a surface scan: preserves the exact nodal `bf_fs`
+# evaluation and tridiagonal solve order (bit-exact with fresh `cubic_interp`) while reusing `y`,
+# `z`, the LU cache, and point-contiguous transpose buffers with zero per-trial heap allocations.
+mutable struct _BallooningSplineWorkspace
+    itp::Any
+end
+_BallooningSplineWorkspace() = _BallooningSplineWorkspace(nothing)
+
+function _can_refit_series_spline(itp)
+    return itp isa FastInterpolations.CubicSeriesInterpolant &&
+           hasproperty(itp, :y) && hasproperty(itp, :z) &&
+           hasproperty(itp, :cache) && hasproperty(itp, :bc_for_solve) &&
+           isdefined(FastInterpolations, :_solve_series_coefficients!) &&
+           isdefined(FastInterpolations, :_ensure_point_layout!) &&
+           isdefined(FastInterpolations, :precompute_transpose!)
+end
+
+function _fit_or_refit_ballooning_spline!(ws::_BallooningSplineWorkspace, theta_grid, bf_fs::Matrix{Float64})
+    itp = ws.itp
+    if itp === nothing
+        itp = cubic_interp(theta_grid, Series(bf_fs); bc=PeriodicBC())
+        if _can_refit_series_spline(itp)
+            FastInterpolations.precompute_transpose!(itp)
+            ws.itp = itp
+        end
+        return itp
+    end
+    itp.y === bf_fs || copyto!(itp.y, bf_fs)
+    FastInterpolations._solve_series_coefficients!(itp.z, itp.y, itp.cache, itp.bc_for_solve)
+    yp, zp = FastInterpolations._ensure_point_layout!(itp)
+    transpose!(yp, itp.y)
+    transpose!(zp, itp.z)
+    Threads.atomic_add!(_BALLOONING_SPLINE_HITS, 1)
+    return itp
+end
+
 function _prepare_ballooning_coefficients(
     base::BallooningSurfaceBase;
     corr_qprime::Float64=0.0,
     corr_pprime::Float64=0.0,
     compute_di::Bool=true,
     bf_fs_buf=nothing,
-    n0_fs_buf=nothing
+    n0_fs_buf=nothing,
+    spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing
 )
     theta_grid = base.theta_grid
     mtheta = length(theta_grid) - 1
@@ -681,9 +721,12 @@ function _prepare_ballooning_coefficients(
     end
 
     @views bf_fs[end, :] .= bf_fs[1, :]
+    itp = spline_ws === nothing ?
+        cubic_interp(theta_grid, Series(bf_fs); bc=PeriodicBC()) :
+        _fit_or_refit_ballooning_spline!(spline_ws, theta_grid, bf_fs)
     ode_coefficient_spline = (
         xs=theta_grid,
-        itp=cubic_interp(theta_grid, Series(bf_fs); bc=PeriodicBC()),
+        itp=itp,
         theta_max=theta_max
     )
 
@@ -701,7 +744,8 @@ function _ballooning_delta_prime(
     theta_k::Float64=0.0,
     compute_di::Bool=true,
     bf_fs_buf=nothing,
-    n0_fs_buf=nothing
+    n0_fs_buf=nothing,
+    spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing
 )
     coeff_data = _prepare_ballooning_coefficients(
         base;
@@ -709,7 +753,8 @@ function _ballooning_delta_prime(
         corr_pprime=corr_pprime,
         compute_di=compute_di,
         bf_fs_buf=bf_fs_buf,
-        n0_fs_buf=n0_fs_buf
+        n0_fs_buf=n0_fs_buf,
+        spline_ws=spline_ws
     )
     delta_prime = integrate_ballooning_ode(
         coeff_data.ode_coefficient_spline;
@@ -853,6 +898,7 @@ function scan_delta_prime_map(
     end
     bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
     n0_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 4)
+    spline_ws = base === nothing ? nothing : _BallooningSplineWorkspace()
 
     for is in eachindex(s_scales_f), ia in eachindex(alpha_scales_f)
         corr_qprime = ref.qprime_norm_ref * (s_scales_f[is] - 1.0)
@@ -869,7 +915,8 @@ function scan_delta_prime_map(
                     theta_k=theta_k,
                     compute_di=true,
                     bf_fs_buf=bf_fs_buf,
-                    n0_fs_buf=n0_fs_buf
+                    n0_fs_buf=n0_fs_buf,
+                    spline_ws=spline_ws
                 )
             catch err
                 if verbose
@@ -935,6 +982,7 @@ function ballooning_alpha_crossings(
         nothing
     end
     bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
+    spline_ws = base === nothing ? nothing : _BallooningSplineWorkspace()
 
     # Δ' vs α scaling at fixed shear; a failed evaluation (extreme corrections) returns NaN and is not a crossing.
     delta_at(scale) =
@@ -948,7 +996,8 @@ function ballooning_alpha_crossings(
                     corr_pprime=ref.pprime_norm_ref * (scale - 1.0),
                     theta_k=theta_k,
                     compute_di=false,
-                    bf_fs_buf=bf_fs_buf
+                    bf_fs_buf=bf_fs_buf,
+                    spline_ws=spline_ws
                 ).delta_prime
             catch
                 NaN
@@ -1166,6 +1215,7 @@ function ballooning_qprime_crossings(
         nothing
     end
     bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
+    spline_ws = base === nothing ? nothing : _BallooningSplineWorkspace()
 
     # Δ' vs q' scaling at the experimental pressure gradient; a failed evaluation returns NaN and is not a crossing.
     delta_at(scale) =
@@ -1179,7 +1229,8 @@ function ballooning_qprime_crossings(
                     corr_pprime=0.0,
                     theta_k=theta_k,
                     compute_di=false,
-                    bf_fs_buf=bf_fs_buf
+                    bf_fs_buf=bf_fs_buf,
+                    spline_ws=spline_ws
                 ).delta_prime
             catch
                 NaN
