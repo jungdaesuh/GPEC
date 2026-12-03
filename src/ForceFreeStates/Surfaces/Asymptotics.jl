@@ -453,7 +453,7 @@ Solve for order `k` of the power series `vmat` (Glasser 2016 Eq. 47). Port of Fo
     # Compute ∑Mₗvₖ₋ₗ
     for l in 1:k
         @views sing_matmul!(tmp_arr, mmat[:, :, :, l+1], vmat[:, :, :, k-l+1])
-        vmat[:, :, :, k+1] .+= tmp_arr
+        @views vmat[:, :, :, k+1] .+= tmp_arr
     end
 
     a = zeros!(pool, ComplexF64, 2, 2)
@@ -472,7 +472,10 @@ Solve for order `k` of the power series `vmat` (Glasser 2016 Eq. 47). Port of Fo
             vmat[r1[i], isol, 2, k+1] = (a[1, 1] * x2 - a[2, 1] * x1) / det
         end
         # Fortran sing_solve: vmat(n1,isol,:,k) *= sig/(power(isol)+k/2)
-        vmat[n1, isol, :, k+1] .*= sig / (power[isol] + k / 2.0)
+        scale = sig / (power[isol] + k / 2.0)
+        @inbounds for idx in n1, j in 1:2
+            vmat[idx, isol, j, k+1] *= scale
+        end
     end
 end
 
@@ -516,6 +519,17 @@ for. Port of Fortran STRIDE `sing_get_ua`.
   - `dpsi::Float64`: Positive distance from singular surface = |ψ - ψ_res|
 """
 function sing_get_ua(sing_asymp::SingAsymptotics, dpsi::Float64)
+    vmat = sing_asymp.vmat
+    ua = similar(vmat, size(vmat, 1), size(vmat, 2), size(vmat, 3))
+    return sing_get_ua!(ua, sing_asymp, dpsi)
+end
+
+"""
+    sing_get_ua!(ua, sing_asymp, dpsi) -> ua
+
+In-place form of [`sing_get_ua`](@ref), writing the `(N, 2N, 2)` result into `ua`. Allocation-free.
+"""
+function sing_get_ua!(ua::AbstractArray{ComplexF64,3}, sing_asymp::SingAsymptotics, dpsi::Float64)
 
     r1 = sing_asymp.r1
     r2 = sing_asymp.r2
@@ -524,17 +538,17 @@ function sing_get_ua(sing_asymp::SingAsymptotics, dpsi::Float64)
     sqrtfac = sqrt(dpsi)
 
     # Compute power series via Horner's method (eq. 45 in Glasser 2016)
-    ua = copy(sing_asymp.vmat[:, :, :, 2*sing_asymp.sing_order+1])
+    @views copyto!(ua, sing_asymp.vmat[:, :, :, 2*sing_asymp.sing_order+1])
     for iorder in (2*sing_asymp.sing_order-1):-1:0
-        ua .= ua .* sqrtfac .+ sing_asymp.vmat[:, :, :, iorder+1]
+        @views ua .= ua .* sqrtfac .+ sing_asymp.vmat[:, :, :, iorder+1]
     end
 
     # Restore powers (unshear v→u). Resonant columns use their Frobenius powers.
     for i in eachindex(r1)
         _apply_column_powers!(@view(ua[:, r2[2*i-1], :]), @view(ua[:, r2[2*i], :]),
             sing_asymp.power[r2[2*i-1]], sing_asymp.power[r2[2*i]], dpsi)
-        ua[r1[i], :, 1] ./= sqrtfac   # resonant row ξ: /√dpsi
-        ua[r1[i], :, 2] .*= sqrtfac   # resonant row ξ': *√dpsi
+        @views ua[r1[i], :, 1] ./= sqrtfac   # resonant row ξ: /√dpsi
+        @views ua[r1[i], :, 2] .*= sqrtfac   # resonant row ξ': *√dpsi
     end
 
     return ua

@@ -869,6 +869,22 @@ using TOML
         @test hits > 0
         @test hits >= length(pooled.profiles.xs) - Threads.nthreads()
 
+        # Directly trace two distinct surfaces on ONE pooled worker and verify bit-exact match
+        # against fresh unpooled `direct_fieldline_int` (guards reused `k_store` dense-output stages).
+        ro, zo, _, rs2 = Eq.direct_position!(raw_pooled)
+        mtheta = raw_pooled.config.mtheta
+        theta_nodes = range(0.0, 1.0; length=mtheta + 1)
+        worker = Eq._direct_trace_worker(raw_pooled, ro, zo, mtheta)
+        Eq._reset_direct_reinit_hits!()
+        for psi_val in (0.50, 0.85)
+            s_pooled, bf_pooled = Eq._direct_trace_surface!(worker, psi_val, raw_pooled, ro, zo, rs2, theta_nodes)
+            s_pooled_copy = copy(s_pooled)
+            s_fresh, bf_fresh = Eq.direct_fieldline_int(psi_val, raw_pooled, ro, zo, rs2, theta_nodes)
+            @test s_pooled_copy == s_fresh
+            @test bf_pooled.f == bf_fresh.f && bf_pooled.p == bf_fresh.p
+        end
+        @test Eq._DIRECT_REINIT_HITS[] == 1
+
         # A trace that throws discards its worker and does not poison the next solve.
         bad_tracer(args...) = error("synthetic mid-trace failure")
         @test_throws ErrorException Eq.equilibrium_solver(Eq.run_input(config, nothing), bad_tracer; override_psi_nodes=nodes)

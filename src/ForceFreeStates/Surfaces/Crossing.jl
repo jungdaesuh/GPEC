@@ -100,8 +100,11 @@ left, +1 right), of the solutions with asymptotic `coefficients` (2N × ncol) in
 function crossing_fill(series::SingAsymptotics, coefficients::AbstractMatrix{ComplexF64}, psifac::Float64, sig::Float64,
     dpsi::Float64, fractions::Vector{Float64})
     N = size(series.vmat, 1)
+    ncol = size(coefficients, 2)
+    ua_buf = Array{ComplexF64,3}(undef, N, size(series.vmat, 2), 2)
     return [
-        (psifac + sig * fraction * dpsi, state_from_basis!(zeros(ComplexF64, N, size(coefficients, 2), 2), sing_get_ua(series, fraction * dpsi), coefficients))
+        (psifac + sig * fraction * dpsi,
+            state_from_basis!(zeros(ComplexF64, N, ncol, 2), sing_get_ua!(ua_buf, series, fraction * dpsi), coefficients))
         for fraction in fractions
     ]
 end
