@@ -138,6 +138,10 @@ function validate(problem::TearingProblem, config::TearingConfig)
     all(isfinite, values(problem.omega_E_kHz)) || throw(ArgumentError("Rotation overrides must be finite."))
     problem.critical_resonant_field === nothing || problem.critical_resonant_field.n >= 3 || throw(ArgumentError("Critical-resonant-field scans require at least three points."))
     config.scan_mode in (:amr, :brute_force) || throw(ArgumentError("Invalid tearing scan_mode."))
+    config.scan_mode === :amr && !Dispersion.has_amr_triangulation() && throw(ArgumentError(
+        "AMR tearing scan (scan_mode = :amr, the default) requires DelaunayTriangulation: " *
+        "run `using DelaunayTriangulation` first, or set scan_mode = :brute_force (\"brute_force\" in [Tearing.search])"
+    ))
     config.root_classification in (:auto, :threshold, :winding) || throw(ArgumentError("Invalid root_classification."))
     config.nre >= 2 && config.nim >= 2 && config.amr_passes >= 0 || throw(ArgumentError("Invalid tearing scan resolution."))
     return nothing

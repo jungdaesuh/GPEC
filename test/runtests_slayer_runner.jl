@@ -6,6 +6,7 @@
     using GeneralizedPerturbedEquilibrium.Tearing.Dispersion
     using HDF5
     using TOML
+    using DelaunayTriangulation
 
     include("h5_metadata_check.jl")
     include("display_check.jl")

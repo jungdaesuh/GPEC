@@ -44,6 +44,20 @@ if isempty(ARGS) && isempty(group) && Base.find_package("CairoMakie") === nothin
     @warn "Skipping the plots test group: CairoMakie is not installed. Add it to the default environment to run these files." plot_files
     setdiff!(selected, plot_files)
 end
+# IMASdd and DelaunayTriangulation are optional extensions (provided automatically under Pkg.test()).
+# Direct `julia --project=. test/runtests.jl` runs skip only those test files when absent from LOAD_PATH,
+# while `runtests_extensions.jl` always runs to verify unloaded-package behavior.
+if isempty(ARGS) && isempty(group) && Base.find_package("IMASdd") === nothing
+    imas_files = ["runtests_imas.jl"]
+    @warn "Skipping IMAS extension tests: IMASdd is not installed. Run via Pkg.test() or add IMASdd to your default environment." imas_files
+    setdiff!(selected, imas_files)
+end
+if isempty(ARGS) && isempty(group) && Base.find_package("DelaunayTriangulation") === nothing
+    amr_files = ["runtests_slayer_runner.jl", "runtests_dispersion_amr.jl", "runtests_solve_api.jl",
+        "runtests_dispersion_ggj.jl", "runtests_dispersion_winding.jl"]
+    @warn "Skipping AMR triangulation extension tests: DelaunayTriangulation is not installed. Run via Pkg.test() or add DelaunayTriangulation to your default environment." amr_files
+    setdiff!(selected, amr_files)
+end
 for testfile in selected
     run_test_file(testfile)
 end

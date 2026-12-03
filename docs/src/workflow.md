@@ -234,3 +234,40 @@ A coil-driven run re-reads the coil files its deck names unless `--coil-source c
 
 A replay is tied to the GPEC version that wrote the file, which `Info/git_version` records.
 When the current version cannot replay it, because a key the stored deck uses has since moved or the file predates a snapshot this version needs, GPEC stops and prints both ways forward: check out that version in your clone (`git checkout <commit>`, then `julia --project -e 'using Pkg; Pkg.instantiate()'`), or write the stored deck out of the file and run it with the current version, fixing the keys the error names.
+
+## Running multi-process batches
+
+For surrogate campaigns (many independent equilibria, typically `n = 1..3`) the throughput win is one deck per OS process, not more threads inside one solve. `BatchRunner` keeps a pool of persistent Julia workers: each loads GPEC once, then pulls tasks from the coordinator until the queue is empty. A crashed or timed-out worker fails only the task it held and is replaced while work remains.
+
+```julia
+using GeneralizedPerturbedEquilibrium
+using GeneralizedPerturbedEquilibrium: BatchRunner
+using .BatchRunner
+
+tasks = [
+    BatchRunner.BatchTask("decks/case_001"; nn_modes=[1, 2, 3]),
+    BatchRunner.BatchTask("decks/case_002"; nn_modes=[1, 2, 3]),
+]
+results = BatchRunner.run_batch(tasks;
+    nworkers=16,
+    threads_per_worker=1,
+    blas_threads=1,
+    task_timeout_s=600,
+)
+all(r -> r.ok, results) || foreach(r -> @error(r.id, r.error), filter(r -> !r.ok, results))
+```
+
+`BatchTask` selects a deck directory and, optionally, an explicit list of toroidal mode numbers. With `nn_modes` empty the deck's own `[ForceFreeStates] nn` runs unchanged. A multi-mode task with `shared_auto_grid=true` (the default) refines a non-kinetic two-pass `grid_type="auto"` equilibrium once for the full mode span (`first:last`, honoring the deck's `singfac_min`) and reuses the equilibrium and its local-stability result for each `n`. Pass `extra_pkgs=["DelaunayTriangulation"]` (CLI: `--load-pkg DelaunayTriangulation`) when running default AMR `[Tearing]` decks inside workers. Results come back in input order as `BatchTaskResult` values with wall time, slot `worker_id`, OS `worker_pid`, `VmRSS`, and a metric dictionary (`q0`, `q95`, `et1`, `dp_norm`, `torque`, `ballooning_alpha_crit_mean`); multi-`n` metrics are nested under `"n_1"`, `"n_2"`, … .
+
+By default `write_output=false`: everything stays in memory and no `gpec.h5` is touched, which is what parallel copies of the same deck need. For a disk campaign, set `write_output=true` and give every task its own unique `output_dir` (the CLI does this from `--output-root`); a multi-`n` task writes `gpec_n<n>.h5` there.
+
+The thin CLI loads `BatchRunner` standalone (without loading GPEC in the coordinator process) and takes deck directories or a manifest of one directory per line:
+
+```bash
+julia --project=. scripts/run_batch.jl --workers 24 --nn 1,2,3 \
+    --load-path /opt/blas/env --json-out batch_summary.json \
+    decks/case_*/
+julia --project=. scripts/run_batch.jl --manifest decks.txt --workers 16 --load-pkg DelaunayTriangulation
+```
+
+Recommended on a 32-core workstation: 16–32 workers, `threads_per_worker=1`, `blas_threads=1` (the worker sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` and `BLIS_NUM_THREADS` to one), `shared_auto_grid=true`, and `write_output=false`. One worker per physical core is the usual ceiling; leave a core or two for the coordinator and the OS. The pool is single-host: for Slurm or another scheduler, run one `run_batch` per node.

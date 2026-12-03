@@ -2,7 +2,11 @@
     using GeneralizedPerturbedEquilibrium.InnerLayer
     using GeneralizedPerturbedEquilibrium.InnerLayer: InnerLayerModel, solve_inner
     using GeneralizedPerturbedEquilibrium.Tearing.Dispersion
+    using DelaunayTriangulation
     using StaticArrays
+
+    @test Base.get_extension(GeneralizedPerturbedEquilibrium, :GPECDelaunayTriangulationExt) !== nothing
+    @test GeneralizedPerturbedEquilibrium.Tearing.Dispersion.has_amr_triangulation()
 
     @testset "amr_scan: basic structure and hash-caching" begin
         eval_count = Threads.Atomic{Int}(0)

@@ -29,7 +29,6 @@ using FastInterpolations
 using AdaptiveArrayPools
 import StaticArrays: @MMatrix, SVector
 import ..Utilities
-import IMASdd
 
 # --- Constants ---
 const mu0 = 4π * 1e-7

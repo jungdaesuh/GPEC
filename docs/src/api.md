@@ -100,8 +100,14 @@ Analytic equilibria take their parameters from a config object, with the `eq_typ
 
 ```julia
 eq = PlasmaEquilibrium(Equilibrium.SolovevConfig(; elongation=1.5); mpsi=0)
+using IMASdd
 eq = PlasmaEquilibrium(dd; imas_cocos=11)
 ```
+
+`IMASdd` is an optional package extension: `using IMASdd` activates `GPECIMASddExt`, which adds the
+`PlasmaEquilibrium(::IMASdd.dd)` and `run_input(::EquilibriumConfig, ::IMASdd.dd)` methods and lets `main` accept
+`dd=...`. Without it, `main`/`PlasmaEquilibrium` raise an error naming `using IMASdd`; file-based and analytic
+equilibria never load it.
 
 Every equilibrium remembers its source, so with `mpsi=0` `solve` re-forms it on the refined two-pass grid the deck uses; `Equilibrium.reform(eq, psi_nodes)` re-forms it on any grid.
 The `kinetic_file` (and, for HDF5, `kinetic_group`) keyword reads the kinetic profiles once into `equil.kinetic`, from which every kinetic stage derives its view; [`Equilibrium.attach_kinetic_profiles!`](@ref) attaches a file or an in-memory `KineticProfileData` to an equilibrium built without one.
@@ -159,6 +165,14 @@ ggj = solve(TearingProblem(ffs; coupling_mode=:coupled), GGJModel(; solver=:ray)
 ```
 
 Both models report lab-frame frequencies (`omega` in rad/s, `gamma` in 1/s, positive for instability, with `frequency_frame` recorded on the roots group); SLAYER searches a normalized Q box and GGJ a physical (γ, ω) box.
+
+AMR scans (`scan_mode = :amr`, the default for `TearingConfig`, or `amr_passes > 0`) extract contours by Delaunay
+triangulation. That path is an optional package extension: run `using DelaunayTriangulation` to activate
+`GPECDelaunayTriangulationExt` before `find_growth_rates(amr, tauk)` or a tearing solve with AMR (or set
+`scan_mode = :brute_force`, `"brute_force"` in `[Tearing.search]`, to use Contour.jl without the extension). The
+triangulation uses a fixed `Xoshiro(0)` seed, so the extracted contours are reproducible; without the package loaded,
+AMR tearing decks fail fast with an error naming `using DelaunayTriangulation`. Regular-grid scans use Contour.jl and
+need neither package.
 
 ## Local stability
 

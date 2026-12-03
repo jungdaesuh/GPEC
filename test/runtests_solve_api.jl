@@ -1,5 +1,6 @@
 using TOML
 using HDF5
+using DelaunayTriangulation
 include("display_check.jl")
 
 # The scripting API: `PlasmaEquilibrium` / `solve(eq, alg)` / `perturbed_equilibrium` must run the
