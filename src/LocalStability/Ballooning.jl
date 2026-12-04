@@ -121,6 +121,28 @@ end
 
 
 
+# Three-vector dot product in the FMA accumulation order of x86_64 OpenBLAS `BLAS.ddot`
+# (the path taken by `LinearAlgebra.dot` on the small `Vector`s used before this loop was
+# scalarized). StaticArrays' `dot` evaluates `x₁y₁ + x₂y₂ + x₃y₃` without FMA, which perturbs
+# near-axis cancellation in the surface background at the 1e-9 level.
+@inline _ballooning_dot3(a::SVector{3,Float64}, b::SVector{3,Float64}) =
+    muladd(a[3], b[3], muladd(a[2], b[2], a[1] * b[1]))
+
+# Determinant of a 2×2 matrix in the exact operation order of `LinearAlgebra.det`
+# (triangular short-circuit, otherwise generic LU with row-maximum pivoting).
+@inline function _ballooning_det2x2(a::Float64, b::Float64, c::Float64, d::Float64)
+    (iszero(b) || iszero(c)) && return a * d
+    if abs(c) > abs(a)
+        l21 = a * inv(c)
+        u22 = b - l21 * d
+        return -(c * u22)
+    end
+    iszero(a) && return 0.0
+    l21 = c * inv(a)
+    u22 = d - l21 * b
+    return a * u22
+end
+
 function _collect_surface_response_background(
     flux_surface_index::Int,
     plasma_eq::Equilibrium.PlasmaEquilibrium,
@@ -184,7 +206,8 @@ function _collect_surface_response_background(
 
         rho = sqrt(f1)
         eta = 2pi * (theta + f2)
-        seta, ceta = sincos(eta)
+        ceta = cos(eta)
+        seta = sin(eta)
         r = plasma_eq.ro + rho * ceta
         jac = f4
 
@@ -240,8 +263,8 @@ function _collect_surface_response_background(
         v_psi_theta = SVector(0.0, 0.0, v33)
 
         B_vec = (v_zeta_psi + q0 * v_psi_theta) * chi_prime0
-        bsq = dot(B_vec, B_vec)
-        gradpsi_sq = dot(grad_psi, grad_psi)
+        bsq = _ballooning_dot3(B_vec, B_vec)
+        gradpsi_sq = _ballooning_dot3(grad_psi, grad_psi)
 
         f0[i, 1] = f1
         f0[i, 2] = f2
@@ -265,10 +288,10 @@ function _collect_surface_response_background(
         gradpsi_sq0[i] = gradpsi_sq
         h_theta0[i] = fy3 / (2pi)
         C_theta[i] = (Rpsitheta * Ztheta - Rtheta * Zpsitheta) / (Rpsi * Ztheta - Rtheta * Zpsi)
-        Iper0[i] = dot(q0 * grad_theta - grad_zeta, grad_psi) / gradpsi_sq
+        Iper0[i] = _ballooning_dot3(q0 * grad_theta - grad_zeta, grad_psi) / gradpsi_sq
         bsq0[i] = bsq
         jac0[i] = jac
-        bdot_theta_phi0[i] = dot(B_vec, v_theta_zeta)
+        bdot_theta_phi0[i] = _ballooning_dot3(B_vec, v_theta_zeta)
         v0[i, 1, 1] = v11
         v0[i, 1, 2] = v12
         v0[i, 1, 3] = v13
@@ -558,7 +581,7 @@ function _build_ballooning_surface_base(
         dB_dp = dbase_dp * chi_prime
         v_zeta_psi = SVector(bg.v_zeta_psi0[idx, 1], bg.v_zeta_psi0[idx, 2], bg.v_zeta_psi0[idx, 3])
         v_psi_theta = SVector(bg.v_psi_theta0[idx, 1], bg.v_psi_theta0[idx, 2], bg.v_psi_theta0[idx, 3])
-        bsq_psi[idx] = 2 * dot(v_zeta_psi + q * v_psi_theta, dB_dp) * chi_prime
+        bsq_psi[idx] = 2 * _ballooning_dot3(v_zeta_psi + q * v_psi_theta, dB_dp) * chi_prime
     end
 
     bmag = sqrt.(bsq)
@@ -605,13 +628,16 @@ function _build_ballooning_surface_base(
     )
 end
 
-# Reusable periodic cubic spline workspace for a surface scan: preserves the exact nodal `bf_fs`
-# evaluation and tridiagonal solve order (bit-exact with fresh `cubic_interp`) while reusing `y`,
-# `z`, the LU cache, and point-contiguous transpose buffers with zero per-trial heap allocations.
+# Reusable periodic cubic spline workspace bound to one surface's `theta_grid` and `(n_theta, 7)`
+# layout: preserves the exact nodal `bf_fs` evaluation and tridiagonal solve order (bit-exact with
+# fresh `cubic_interp`) while reusing `y`, `z`, the LU cache, and point-contiguous transpose buffers
+# with zero per-trial heap allocations. If a caller passes a different `theta_grid` object or shape,
+# the workspace safely rebuilds.
 mutable struct _BallooningSplineWorkspace
     itp::Any
+    theta_grid::Any
 end
-_BallooningSplineWorkspace() = _BallooningSplineWorkspace(nothing)
+_BallooningSplineWorkspace() = _BallooningSplineWorkspace(nothing, nothing)
 
 function _can_refit_series_spline(itp)
     return itp isa FastInterpolations.CubicSeriesInterpolant &&
@@ -619,16 +645,21 @@ function _can_refit_series_spline(itp)
            hasproperty(itp, :cache) && hasproperty(itp, :bc_for_solve) &&
            isdefined(FastInterpolations, :_solve_series_coefficients!) &&
            isdefined(FastInterpolations, :_ensure_point_layout!) &&
-           isdefined(FastInterpolations, :precompute_transpose!)
+           isdefined(FastInterpolations, :precompute_transpose!) &&
+           hasmethod(FastInterpolations._solve_series_coefficients!,
+               Tuple{typeof(itp.z),typeof(itp.y),typeof(itp.cache),typeof(itp.bc_for_solve)}) &&
+           hasmethod(FastInterpolations._ensure_point_layout!, Tuple{typeof(itp)}) &&
+           hasmethod(FastInterpolations.precompute_transpose!, Tuple{typeof(itp)})
 end
 
 function _fit_or_refit_ballooning_spline!(ws::_BallooningSplineWorkspace, theta_grid, bf_fs::Matrix{Float64})
     itp = ws.itp
-    if itp === nothing
+    if itp === nothing || ws.theta_grid !== theta_grid || size(itp.y) != size(bf_fs)
         itp = cubic_interp(theta_grid, Series(bf_fs); bc=PeriodicBC())
         if _can_refit_series_spline(itp)
             FastInterpolations.precompute_transpose!(itp)
             ws.itp = itp
+            ws.theta_grid = theta_grid
         end
         return itp
     end
@@ -717,7 +748,7 @@ function _prepare_ballooning_coefficients(
 
         @views n0_fs[end, :] .= n0_fs[1, :]
         n0_int = FastInterpolations.integrate(cubic_interp(theta_grid, Series(n0_fs); bc=PeriodicBC()))
-        di = n0_int[1] * n0_int[4] - n0_int[2] * n0_int[3]
+        di = _ballooning_det2x2(n0_int[1], n0_int[2], n0_int[3], n0_int[4])
     end
 
     @views bf_fs[end, :] .= bf_fs[1, :]
@@ -1456,12 +1487,57 @@ end
     return SVector(y[2] / f, g * y[1])
 end
 
+# FastPower.fastpower-equivalent approximate `x^y` (same Float32 log2 polynomial) used by
+# OrdinaryDiffEq's PI controller, avoiding a direct FastPower dependency. Falls back to exact
+# `x^y` for Float32 subnormals/overflow (`< floatmin(Float32)` or non-finite).
+@inline function _ballooning_fastlog2(x::Float32)::Float32
+    a = 0.338953f0
+    b = 1.8596461f0
+    c = 0.523692f0
+    ux1i = reinterpret(UInt32, x)
+    expo = Int32((ux1i & 0x7F800000) >> 23)
+    if iszero(ux1i & 0x00400000)
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f800000
+        expo -= 0x7f
+    else
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f000000
+        expo -= 0x7e
+    end
+    signif = reinterpret(Float32, ux2i)
+    quot = muladd(signif, a, b) / (signif + c)
+    return muladd(signif - 1.0f0, quot, expo)
+end
+
+@inline function _ballooning_fastpower(x::Float64, y::Float64)
+    if iszero(x)
+        return 0.0
+    elseif x < 0.0 || !isfinite(x) || !isfinite(y)
+        return x^y
+    else
+        xf = convert(Float32, x)
+        # Guard Float32 subnormal/underflow or overflow before bit-level log2 exponent unpack.
+        if !isfinite(xf) || xf < floatmin(Float32)
+            return x^y
+        end
+        return convert(Float64, @fastmath exp2(convert(Float32, y) * _ballooning_fastlog2(xf)))
+    end
+end
+
+# OrdinaryDiffEq's `ODE_DEFAULT_NORM` for an `SVector{2}`: RMS norm.
+@inline _ballooning_norm2(y::SVector{2,Float64}) =
+    sqrt((y[1] * y[1] + y[2] * y[2]) / 2)
+
 """
     _dp5_integrate_ballooning(itp, theta_min, theta_period, y0, t_start, t_end, tol, coeffs, hint)
 
 Integrate the ballooning ODE from `t_start` to `t_end` (either direction) with a
 self-contained Dormand-Prince 5(4) FSAL adaptive stepper. Returns `(ok, y_end)`; on
 failure `ok == false` and `y_end == (NaN, NaN)`.
+
+The tableau, `@muladd`-style FMA evaluation order, initial-step heuristic, tstop
+handling, residual norm, and FastPower PI controller mirror
+`OrdinaryDiffEqLowOrderRK.DP5()` while storing no trajectory (with an exact `x^y`
+fallback for Float32 subnormals/overflow in the controller).
 """
 function _dp5_integrate_ballooning(
     itp,
@@ -1472,42 +1548,47 @@ function _dp5_integrate_ballooning(
     t_end::Float64,
     tol::Float64,
     coeffs,
-    hint::Base.RefValue{Int}
+    hint::Base.RefValue{Int};
+    maxiters::Int=100_000
 )
     dtmin = 1e-10
-    maxiters = 100_000
 
     t_span = abs(t_end - t_start)
     t_span == 0.0 && return (true, y0)
     dir = t_end >= t_start ? 1.0 : -1.0
-    dtmin_eff = nextfloat(max(dtmin, eps(max(abs(t_start), abs(t_end)))))
+    dtmin_eff = nextfloat(max(dtmin, eps(t_start)))
+    smalldt = max(dtmin_eff, 1e-6)
 
     k1 = _ballooning_rhs(y0, itp, coeffs, theta_min, theta_period, hint, t_start)
     if !isfinite(k1[1]) || !isfinite(k1[2])
         return (false, SVector(NaN, NaN))
     end
 
-    # Starting step size: OrdinaryDiffEq's `ode_determine_initdt` for order 5 (component-wise sk),
-    # kept numerically identical so the adaptive step sequence matches `DP5()`.
-    sk1 = tol + abs(y0[1]) * tol
-    sk2 = tol + abs(y0[2]) * tol
-    d0 = sqrt(0.5 * ((y0[1] / sk1)^2 + (y0[2] / sk2)^2))
-    d1 = sqrt(0.5 * ((k1[1] / sk1)^2 + (k1[2] / sk2)^2))
-    h0 = (d0 < 1e-5 || d1 < 1e-5) ? 1e-6 : (d0 / d1) / 100.0
-    h0 = min(h0, t_span)
+    # OrdinaryDiffEq `ode_determine_initdt` (order 5). The `@..` broadcast inside its
+    # `sk` assignment applies the scalar norm elementwise, so `sk` is componentwise.
+    sk1 = muladd(abs(y0[1]), tol, tol)
+    sk2 = muladd(abs(y0[2]), tol, tol)
+    d0 = _ballooning_norm2(SVector(y0[1] / sk1, y0[2] / sk2))
+    d1 = _ballooning_norm2(SVector(k1[1] / sk1, k1[2] / sk2))
+    dt0 = (d0 < 1e-5 || d1 < 1e-5) ? smalldt : (d0 / d1) / 100
+    dt0 = min(dt0, t_span)
+    dt0_tdir = dir * dt0
 
-    y_trial = y0 + (dir * h0) * k1
-    k_trial = _ballooning_rhs(y_trial, itp, coeffs, theta_min, theta_period, hint, t_start + dir * h0)
+    y_trial = SVector(
+        muladd(dt0_tdir, k1[1], y0[1]),
+        muladd(dt0_tdir, k1[2], y0[2])
+    )
+    k_trial = _ballooning_rhs(y_trial, itp, coeffs, theta_min, theta_period, hint, t_start + dt0_tdir)
     if !isfinite(k_trial[1]) || !isfinite(k_trial[2])
         # Robustness beyond OrdinaryDiffEq: a non-finite trial stage only shrinks the start.
-        dt = dir * clamp(min(h0, 1e-4), dtmin_eff, t_span)
+        dt = dir * clamp(min(dt0, 1e-4), dtmin_eff, t_span)
     elseif k_trial == k1
-        dt = dir * max(dtmin_eff, min(100.0 * h0, t_span))
+        dt = dir * min(t_span, max(dtmin_eff, 100 * dt0))
     else
-        d2 = sqrt(0.5 * (((k_trial[1] - k1[1]) / sk1)^2 + ((k_trial[2] - k1[2]) / sk2)^2)) / h0
+        d2 = _ballooning_norm2(SVector((k_trial[1] - k1[1]) / sk1, (k_trial[2] - k1[2]) / sk2)) / dt0
         dmax = max(d1, d2)
-        h1 = dmax <= 1e-15 ? max(1e-6, h0 * 1e-3) : 10.0^(-(2.0 + log10(dmax)) / 5.0)
-        dt = dir * max(dtmin_eff, min(100.0 * h0, h1, t_span))
+        dt1 = dmax <= 1e-15 ? max(smalldt, dt0 * 1e-3) : 10.0^(-(2.0 + log10(dmax)) / 5.0)
+        dt = dir * max(dtmin_eff, min(100 * dt0, dt1, t_span))
     end
 
     t = t_start
@@ -1519,56 +1600,101 @@ function _dp5_integrate_ballooning(
     while iters < maxiters
         iters += 1
 
-        # OrdinaryDiffEq tstop handling: land exactly on `t_end` without overshooting.
+        # OrdinaryDiffEq tstop handling: land on `t_end` without overshooting.
         tstop_tol = 100.0 * eps(max(abs(t), abs(t_end)))
-        last_step = abs(dt) + tstop_tol >= abs(t_end - t)
-        h = last_step ? (t_end - t) : dt
+        distance = abs(t_end - t)
+        last_step = abs(dt) + tstop_tol >= distance
+        h = last_step ? dir * min(abs(dt), distance) : dt
 
-        # Dormand-Prince 1980 stages (c2..c7, a_ij); k7 is the FSAL stage.
-        k2 = _ballooning_rhs(y + h * (1 / 5 * k1), itp, coeffs, theta_min, theta_period, hint, t + 1 / 5 * h)
-        k3 = _ballooning_rhs(y + h * (3 / 40 * k1 + 9 / 40 * k2), itp, coeffs, theta_min, theta_period, hint, t + 3 / 10 * h)
+        # `handle_tstop_step!` skips a step below the time resolution.
+        if last_step && abs(h) < eps(abs(t))
+            return (true, y)
+        end
+
+        # Dormand-Prince stages with the exact `@muladd` fusion order used by
+        # `OrdinaryDiffEqLowOrderRK` (`a*b + c` -> `muladd(a,b,c)`).
+        a = h * 0.2
+        k2 = _ballooning_rhs(
+            SVector(muladd(a, k1[1], y[1]), muladd(a, k1[2], y[2])),
+            itp, coeffs, theta_min, theta_period, hint, muladd(0.2, h, t)
+        )
+        u31 = SVector(
+            muladd(0.225, k2[1], 0.075 * k1[1]),
+            muladd(0.225, k2[2], 0.075 * k1[2])
+        )
+        k3 = _ballooning_rhs(
+            SVector(muladd(h, u31[1], y[1]), muladd(h, u31[2], y[2])),
+            itp, coeffs, theta_min, theta_period, hint, muladd(0.3, h, t)
+        )
+        u41 = SVector(
+            muladd(3.5555555555555554, k3[1], muladd(-3.7333333333333334, k2[1], 0.9777777777777777 * k1[1])),
+            muladd(3.5555555555555554, k3[2], muladd(-3.7333333333333334, k2[2], 0.9777777777777777 * k1[2]))
+        )
         k4 = _ballooning_rhs(
-            y + h * (44 / 45 * k1 - 56 / 15 * k2 + 32 / 9 * k3),
-            itp, coeffs, theta_min, theta_period, hint, t + 4 / 5 * h
+            SVector(muladd(h, u41[1], y[1]), muladd(h, u41[2], y[2])),
+            itp, coeffs, theta_min, theta_period, hint, muladd(0.8, h, t)
+        )
+        u51 = SVector(
+            muladd(-0.2908093278463649, k4[1], muladd(9.822892851699436, k3[1], muladd(-11.595793324188385, k2[1], 2.9525986892242035 * k1[1]))),
+            muladd(-0.2908093278463649, k4[2], muladd(9.822892851699436, k3[2], muladd(-11.595793324188385, k2[2], 2.9525986892242035 * k1[2])))
         )
         k5 = _ballooning_rhs(
-            y + h * (19372 / 6561 * k1 - 25360 / 2187 * k2 + 64448 / 6561 * k3 - 212 / 729 * k4),
-            itp, coeffs, theta_min, theta_period, hint, t + 8 / 9 * h
+            SVector(muladd(h, u51[1], y[1]), muladd(h, u51[2], y[2])),
+            itp, coeffs, theta_min, theta_period, hint, muladd(0.8888888888888888, h, t)
         )
-        k6 = _ballooning_rhs(
-            y + h * (9017 / 3168 * k1 - 355 / 33 * k2 + 46732 / 5247 * k3 + 49 / 176 * k4 - 5103 / 18656 * k5),
-            itp, coeffs, theta_min, theta_period, hint, t + h
+        u61 = SVector(
+            muladd(-0.2735313036020583, k5[1], muladd(0.2784090909090909, k4[1], muladd(8.906422717743473, k3[1], muladd(-10.757575757575758, k2[1], 2.8462752525252526 * k1[1])))),
+            muladd(-0.2735313036020583, k5[2], muladd(0.2784090909090909, k4[2], muladd(8.906422717743473, k3[2], muladd(-10.757575757575758, k2[2], 2.8462752525252526 * k1[2]))))
         )
-        y_new = y + h * (35 / 384 * k1 + 500 / 1113 * k3 + 125 / 192 * k4 - 2187 / 6784 * k5 + 11 / 84 * k6)
+        g6 = SVector(muladd(h, u61[1], y[1]), muladd(h, u61[2], y[2]))
+        k6 = _ballooning_rhs(g6, itp, coeffs, theta_min, theta_period, hint, t + h)
+
+        update = SVector(
+            muladd(0.13095238095238096, k6[1], muladd(-0.322376179245283, k5[1], muladd(0.6510416666666666, k4[1], muladd(0.44923629829290207, k3[1], 0.09114583333333333 * k1[1])))),
+            muladd(0.13095238095238096, k6[2], muladd(-0.322376179245283, k5[2], muladd(0.6510416666666666, k4[2], muladd(0.44923629829290207, k3[2], 0.09114583333333333 * k1[2]))))
+        )
+        y_new = SVector(muladd(h, update[1], y[1]), muladd(h, update[2], y[2]))
         k7 = _ballooning_rhs(y_new, itp, coeffs, theta_min, theta_period, hint, t + h)
 
-        sc1 = tol + tol * max(abs(y[1]), abs(y_new[1]))
-        sc2 = tol + tol * max(abs(y[2]), abs(y_new[2]))
-        er = h * (71 / 57600 * k1 - 71 / 16695 * k3 + 71 / 1920 * k4 - 17253 / 339200 * k5 + 22 / 525 * k6 - 1 / 40 * k7)
-        err = sqrt(0.5 * ((er[1] / sc1)^2 + (er[2] / sc2)^2))
+        etmp = SVector(
+            muladd(0.025, k7[1], muladd(-0.0419047619047619, k6[1], muladd(0.05086379716981132, k5[1], muladd(-0.03697916666666667, k4[1], muladd(0.0042527702905061394, k3[1], -0.0012326388888888888 * k1[1]))))),
+            muladd(0.025, k7[2], muladd(-0.0419047619047619, k6[2], muladd(0.05086379716981132, k5[2], muladd(-0.03697916666666667, k4[2], muladd(0.0042527702905061394, k3[2], -0.0012326388888888888 * k1[2])))))
+        )
+        er = SVector(h * etmp[1], h * etmp[2])
+
+        sc1 = muladd(max(abs(y[1]), abs(y_new[1])), tol, tol)
+        sc2 = muladd(max(abs(y[2]), abs(y_new[2])), tol, tol)
+        err = _ballooning_norm2(SVector(er[1] / sc1, er[2] / sc2))
 
         if !isfinite(err) || !isfinite(y_new[1]) || !isfinite(y_new[2])
             dt = h * 0.25
             abs(dt) < dtmin_eff && return (false, SVector(NaN, NaN))
         elseif err <= 1.0
-            if last_step
-                return (true, y_new)
-            end
+            last_step && return (true, y_new)
             t += h
             y = y_new
             k1 = k7
-            # OrdinaryDiffEq PI controller: dt_new = dt / q with
-            # q = EEst^beta1 / qold^beta2, beta1 = 0.17, beta2 = 0.04, gamma = 0.9.
+            # PI controller: dt_new = dt / q, q = EEst^0.17 / (qold^0.04 * 0.9)
+            # (matches OrdinaryDiffEqCore.PIController's `q11 / (q2 * gamma)` division without `@fastmath`).
             inv_qmax = success_iter == 0 ? 1e-4 : 0.1
-            q = iszero(err) ? inv_qmax : max(inv_qmax, min(5.0, (err^0.17 / qold^0.04) / 0.9))
+            q = if iszero(err)
+                inv_qmax
+            else
+                q11 = _ballooning_fastpower(err, 0.17)
+                q2 = _ballooning_fastpower(qold, 0.04)
+                max(inv_qmax, min(5.0, q11 / (q2 * 0.9)))
+            end
             qold = max(err, 1e-4)
             success_iter += 1
             dt = h / q
             abs(dt) < dtmin_eff && return (false, SVector(NaN, NaN))
+            abs(dt) > t_span && (dt = dir * t_span)
         else
-            # Reject and retry with a smaller step (`step_reject_controller!`).
-            dt = h / min(5.0, err^0.17 / 0.9)
+            # Rejected step: `step_reject_controller!`.
+            q11 = _ballooning_fastpower(err, 0.17)
+            dt = h / min(5.0, q11 / 0.9)
             abs(dt) < dtmin_eff && return (false, SVector(NaN, NaN))
+            abs(dt) > t_span && (dt = dir * t_span)
         end
     end
 
@@ -1580,34 +1706,24 @@ end
 """
     compute_ballooning_ode(solution, parameters, poloidal_angle) -> SVector{2,Float64}
 
-Out-of-place RHS of the ideal marginal ballooning equation `d/dθ(f·dy/dθ) = g·y`, written as
-`dy₁/dθ = y₂/f`, `dy₂/dθ = g·y₁` with `y₁ = y` and `y₂ = f·dy/dθ`.
+Reference out-of-place RHS of the ideal marginal ballooning equation `d/dθ(f·dy/dθ) = g·y`,
+delegating directly to `_ballooning_rhs` so `OrdinaryDiffEq.DP5()` parity checks share one
+single physics formula.
 
 ## Arguments
 
-  - `solution`: State `[y₁, y₂]` as an `SVector{2}`.
-  - `parameters`: NamedTuple `(itp, coeffs, theta_min, theta_period, hint)` built by `integrate_ballooning_ode`.
+  - `solution`: State `[y₁, y₂]` as an `SVector{2}` (or 2-element vector).
+  - `parameters`: NamedTuple `(itp, coeffs, theta_min, theta_period, hint)`.
   - `poloidal_angle`: Extended poloidal angle θ.
 """
 function compute_ballooning_ode(solution, parameters, poloidal_angle)
-    itp = parameters.itp
-    coeffs = parameters.coeffs
-    theta_wrapped = mod(Float64(poloidal_angle) - parameters.theta_min, parameters.theta_period) + parameters.theta_min
-    # In-place evaluation into the reusable buffer; allocating here dominated the scan cost.
-    itp(coeffs, theta_wrapped; hint=parameters.hint)
-
-    periodic = coeffs[1]
-    peculiar_1st = coeffs[2]
-    peculiar_2nd = coeffs[3]
-    kappaw_periodic = coeffs[4]
-    kappaw_secular = coeffs[5]
-    jac_chiprime = coeffs[6]
-    pprime_chiprime = coeffs[7]
-
-    f = (periodic + poloidal_angle * peculiar_1st + poloidal_angle^2 * peculiar_2nd) / jac_chiprime
-    kappaw = kappaw_periodic - poloidal_angle * kappaw_secular
-    g = -2.0 * jac_chiprime * pprime_chiprime * kappaw
-
-    # SVector return keeps the DP5 state on the stack.
-    return SVector(solution[2] / f, g * solution[1])
+    return _ballooning_rhs(
+        SVector{2,Float64}(solution[1], solution[2]),
+        parameters.itp,
+        parameters.coeffs,
+        parameters.theta_min,
+        parameters.theta_period,
+        parameters.hint,
+        Float64(poloidal_angle)
+    )
 end

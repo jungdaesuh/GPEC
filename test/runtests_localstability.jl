@@ -148,4 +148,99 @@ using TOML
         @test ls.algorithm == Ballooning()
         @test ls.problem == Dict{Symbol,Any}(:theta_k => 0.25, :alpha_boundary_scan => false)
     end
+
+    @testset "ballooning parity primitives and spline fast-path activation" begin
+        # Positive fast-path activation check: spline refit workspace must fire on α-boundary scans.
+        LS._reset_ballooning_spline_hits!()
+        res_fp = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true), Ballooning())
+        @test LS._BALLOONING_SPLINE_HITS[] > 0
+        @test isequal(res_fp.D_I, res.D_I)
+        @test isequal(res_fp.alpha_critical, res.alpha_critical)
+
+        # Bit-exact spline refit check against fresh `cubic_interp`, plus grid-change rebuild safety.
+        theta_grid = collect(range(0.0, 1.0; length=65))
+        bf1 = [sin(2pi * k * th) + 0.3 * k for th in theta_grid, k in 1:7]
+        bf1[end, :] .= bf1[1, :]
+        bf2 = [cos(2pi * k * th) + 0.5 * k for th in theta_grid, k in 1:7]
+        bf2[end, :] .= bf2[1, :]
+        ws = LS._BallooningSplineWorkspace()
+        itp1 = LS._fit_or_refit_ballooning_spline!(ws, theta_grid, copy(bf1))
+        itp2 = LS._fit_or_refit_ballooning_spline!(ws, theta_grid, copy(bf2))
+        fresh2 = LS.cubic_interp(theta_grid, LS.Series(bf2); bc=LS.PeriodicBC())
+        @test itp2.z == fresh2.z
+        @test itp2(0.37) == fresh2(0.37)
+        theta_grid_alt = collect(range(0.0, 1.0; length=33))
+        bf3 = [sin(2pi * k * th) - 0.2 * k for th in theta_grid_alt, k in 1:7]
+        bf3[end, :] .= bf3[1, :]
+        itp3 = LS._fit_or_refit_ballooning_spline!(ws, theta_grid_alt, copy(bf3))
+        fresh3 = LS.cubic_interp(theta_grid_alt, LS.Series(bf3); bc=LS.PeriodicBC())
+        @test itp3.z == fresh3.z
+
+        # Near-axis dot3 and 2x2 determinant (including triangular short-circuit) match references.
+        for (a, b, c, d) in ((1.0, 2.0, 3.0, 4.0), (1e-8, 3.0, 5.0, 7.0), (0.0, 2.0, 0.0, 4.0),
+                             (1.0, 0.0, 3.0, 4.0), (2.0, 5.0, 0.0, 3.0), (-2.5, 1.3, 4.1, -0.7))
+            @test LS._ballooning_det2x2(a, b, c, d) == det([a b; c d])
+        end
+        v1 = LS.SVector(1.2345678901234567, -2.3456789012345678, 3.4567890123456789)
+        v2 = LS.SVector(-0.9876543210987654, 4.567890123456789, -1.1111111111111112)
+        @test LS._ballooning_dot3(v1, v2) == muladd(v1[3], v2[3], muladd(v1[2], v2[2], v1[1] * v2[1]))
+        @test isapprox(LS._ballooning_dot3(v1, v2), dot(collect(v1), collect(v2)); rtol=4 * eps(Float64))
+
+        # Fast-power domain/edge guards (0, subnormal Float32, normal, Inf).
+        @test LS._ballooning_fastpower(0.0, 0.17) == 0.0
+        @test isapprox(LS._ballooning_fastpower(1e-42, 0.17), (1e-42)^0.17; rtol=1e-12)
+        @test isapprox(LS._ballooning_fastpower(0.5, 0.17), 0.5^0.17; rtol=1e-3)
+        @test isinf(LS._ballooning_fastpower(Inf, 0.17))
+
+        # Direct parity against OrdinaryDiffEqLowOrderRK.DP5() via compute_ballooning_ode.
+        cd = LS.prepare_ballooning_coefficients(8, equil; theta_k=0.0)
+        ode_spec = cd.ode_coefficient_spline
+        got_dp = LS.integrate_ballooning_ode(ode_spec; theta_k=0.0, tol=1e-8).value
+        params_ref = (
+            itp=ode_spec.itp, coeffs=zeros(Float64, 7),
+            theta_min=first(ode_spec.xs), theta_period=last(ode_spec.xs) - first(ode_spec.xs),
+            hint=Ref(1)
+        )
+        prob_l = LS.OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
+        prob_r = LS.OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
+        sol_l = LS.OrdinaryDiffEqLowOrderRK.solve(prob_l, LS.OrdinaryDiffEqLowOrderRK.DP5(); reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+        sol_r = LS.OrdinaryDiffEqLowOrderRK.solve(prob_r, LS.OrdinaryDiffEqLowOrderRK.DP5(); reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+        ref_dp = (sol_r.u[end][2] / sol_r.u[end][1]) - (sol_l.u[end][2] / sol_l.u[end][1])
+        @test isapprox(got_dp, ref_dp; atol=1e-12, rtol=1e-12)
+
+        # Direct failure-path tests: initial NaN, late mid-trajectory NaN, minimum-step abort, and maxiters cap.
+        bad_init_itp = (out, th; hint=nothing) -> (fill!(out, NaN); out)
+        ok_init, y_init = LS._dp5_integrate_ballooning(bad_init_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -1.0, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test !ok_init && all(isnan, y_init)
+        @test isnan(LS.integrate_ballooning_ode((xs=theta_grid, itp=bad_init_itp, theta_max=1.0); theta_k=0.0, tol=1e-8).value)
+
+        late_nan_itp = (out, th; hint=nothing) -> begin
+            if abs(th - 0.5) < 0.1
+                fill!(out, NaN)
+            else
+                out[1] = 1.0; out[2] = 0.0; out[3] = 0.0
+                out[4] = 0.1; out[5] = 0.0; out[6] = 1.0; out[7] = 0.1
+            end
+            out
+        end
+        ok_late, y_late = LS._dp5_integrate_ballooning(late_nan_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -1.0, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test !ok_late && all(isnan, y_late)
+
+        sing_dtmin_itp = (out, th; hint=nothing) -> begin
+            # Sharp 1/(th - 0.5)^4 pole inside the interval forces step shrinking below dtmin_eff.
+            d = th - 0.5
+            out[1] = 1.0; out[2] = 0.0; out[3] = 0.0
+            out[4] = inv(d * d + 1e-30); out[5] = 0.0; out[6] = 1.0; out[7] = 1e6
+            out
+        end
+        ok_dtmin, y_dtmin = LS._dp5_integrate_ballooning(sing_dtmin_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -1.0, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test !ok_dtmin && all(isnan, y_dtmin)
+
+        ok_maxit, y_maxit = LS._dp5_integrate_ballooning(
+            ode_spec.itp, first(ode_spec.xs), last(ode_spec.xs) - first(ode_spec.xs),
+            LS.SVector(0.0, 1.0), -ode_spec.theta_max, -LS.MATCHING_POINT, 1e-8, zeros(7), Ref(1);
+            maxiters=2
+        )
+        @test !ok_maxit && all(isnan, y_maxit)
+    end
 end

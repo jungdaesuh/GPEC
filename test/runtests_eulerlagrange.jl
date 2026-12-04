@@ -833,7 +833,7 @@ end
     @test FFS.solve_el(calm, 1e-8).u[end] ≈ fill(exp(-1), 1, 1, 2) rtol = 1e-6
 end
 
-@testset "Fourfit build_matrix_splines bit-exact parity across need_primitives and upper Cholesky" begin
+@testset "Fourfit matrix splines and multi-n Euler-Lagrange reference parity" begin
     FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
     ex = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example")
     inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
@@ -861,7 +861,7 @@ end
         @test got_L == ref_L
     end
 
-    # Multi-n block-diagonal path (`blk < N`): need_primitives=false/true bit-exact and per-block Cholesky bit-exact.
+    # Multi-n full-matrix path: need_primitives=false/true bit-exact, full Cholesky bit-exact, and off-blocks zero.
     intr2 = FFS.ForceFreeStatesInternal(; mlow=-6, mhigh=12, mpert=19, nlow=1, nhigh=2, npert=2, numpert_total=38)
     m2_false = FFS.build_matrix_splines(equil, intr2, metric; need_primitives=false, need_abc=true, need_f_gal=false)
     m2_true = FFS.build_matrix_splines(equil, intr2, metric; need_primitives=true, need_abc=true, need_f_gal=true)
@@ -874,10 +874,100 @@ end
     for ipsi in axes(F2_gal, 1)
         Fmat = reshape(copy(@view(F2_gal[ipsi, :])), 2 * blk, 2 * blk)
         got_L = reshape(@view(F2_low[ipsi, :]), 2 * blk, 2 * blk)
-        for ib in 1:2
-            r = ((ib - 1) * blk + 1):(ib * blk)
-            @test got_L[r, r] == Matrix(cholesky(Hermitian(Fmat[r, r])).L)
-        end
+        @test got_L == Matrix(cholesky(Hermitian(Fmat)).L)
         @test iszero(got_L[1:blk, (blk+1):(2*blk)]) && iszero(got_L[(blk+1):(2*blk), 1:blk])
+    end
+
+    @testset "multi-n el_derivatives! matches the full-matrix reference" begin
+        N = intr2.numpert_total
+        # Pick a flux surface away from every m - n*q resonance so singfac stays finite.
+        psi = 0.0
+        for cand in range(0.2, 0.9; length=141)
+            qc = equil.profiles.q_spline(cand)
+            if all(abs(m - n * qc) > 1e-3 for n in intr2.nlow:intr2.nhigh, m in intr2.mlow:intr2.mhigh)
+                psi = cand
+                break
+            end
+        end
+        @test psi > 0
+
+        # Block-diagonal state: the exact axisymmetric start. The derivative must stay block diagonal
+        # and must equal the dense full-matrix solve, with no block shortcut changing the arithmetic.
+        u_block = zeros(ComplexF64, N, N, 2)
+        for ib in 1:intr2.npert
+            r = ((ib - 1) * blk + 1):(ib * blk)
+            for j in r, i in r
+                u_block[i, j, 1] = complex(sin(0.13 * (i + 2j)), cos(0.17 * (i - j)))
+                u_block[i, j, 2] = complex(cos(0.07 * (i * j)), sin(0.11 * (i + 3j)))
+            end
+        end
+        @test all(iszero, u_block[1:blk, (blk + 1):(2blk), :]) &&
+              all(iszero, u_block[(blk + 1):(2blk), 1:blk, :])
+
+        du_block = zeros(ComplexF64, N, N, 2)
+        q = FFS.el_derivatives!(du_block, u_block, false, equil, m2_false, intr2, psi, Ref(1), Ref(1))
+        qref = equil.profiles.q_spline(psi)
+        @test q == qref
+
+        singfac = zeros(Float64, N)
+        idx = 1
+        for n in intr2.nlow:intr2.nhigh, m in intr2.mlow:intr2.mhigh
+            singfac[idx] = inv(m - n * qref)
+            idx += 1
+        end
+        fmat = zeros(ComplexF64, N, N)
+        kmat = similar(fmat)
+        gmat = similar(fmat)
+        m2_false.ideal.F_spline_lower(vec(fmat), psi; hint=Ref(1))
+        m2_false.ideal.K_spline(vec(kmat), psi; hint=Ref(1))
+        m2_false.ideal.G_spline(vec(gmat), psi; hint=Ref(1))
+        function full_reference(u1, u2)
+            du1 = u2 .* singfac
+            mul!(du1, kmat, u1, -1.0, 1.0)
+            LAPACK.potrs!('L', fmat, du1)
+            du2 = similar(u2)
+            mul!(du2, gmat, u1)
+            mul!(du2, adjoint(kmat), du1, 1.0, 1.0)
+            du1 .*= singfac
+            return du1, du2
+        end
+        # Exact full-matrix N×N BLAS/LAPACK identity on a block-diagonal state: guards both
+        # removal of any per-n block shortcut (different M×M blocking) and activation of LAPACK.potrs!.
+        ref1, ref2 = full_reference(u_block[:, :, 1], u_block[:, :, 2])
+        @test du_block[:, :, 1] == ref1
+        @test du_block[:, :, 2] == ref2
+        @test all(iszero, du_block[1:blk, (blk + 1):(2blk), :]) &&
+              all(iszero, du_block[(blk + 1):(2blk), 1:blk, :])
+
+        # Dense state produced by the Gaussian fixups: every column must participate, so a
+        # block-diagonal-only shortcut is not allowed to discard the off-block contributions.
+        u_dense = copy(u_block)
+        for jb in 1:intr2.npert, ib in 1:intr2.npert
+            ib == jb && continue
+            ri = ((ib - 1) * blk + 1):(ib * blk)
+            rj = ((jb - 1) * blk + 1):(jb * blk)
+            for j in rj, i in ri
+                u_dense[i, j, 1] += complex(1e-3 * sin(0.31 * (i + 4j)), 1e-3 * cos(0.23 * (i - j)))
+                u_dense[i, j, 2] += complex(1e-3 * cos(0.19 * (2i + j)), 1e-3 * sin(0.29 * (i + j)))
+            end
+        end
+        du_dense = zeros(ComplexF64, N, N, 2)
+        FFS.el_derivatives!(du_dense, u_dense, false, equil, m2_false, intr2, psi, Ref(1), Ref(1))
+        ref1, ref2 = full_reference(u_dense[:, :, 1], u_dense[:, :, 2])
+        @test du_dense[:, :, 1] == ref1
+        @test du_dense[:, :, 2] == ref2
+        @test any(!iszero, du_dense[1:blk, (blk + 1):(2blk), :])
+
+        # Riccati-shaped state (2N right-hand sides) uses the same full-matrix solve.
+        u_riccati = zeros(ComplexF64, N, 2N, 2)
+        for j in 1:(2N), i in 1:N
+            u_riccati[i, j, 1] = complex(sin(0.05 * (i + 3j)), cos(0.09 * (i - j)))
+            u_riccati[i, j, 2] = complex(cos(0.03 * (2i + j)), sin(0.07 * (i + 2j)))
+        end
+        du_riccati = zeros(ComplexF64, N, 2N, 2)
+        FFS.el_derivatives!(du_riccati, u_riccati, false, equil, m2_false, intr2, psi, Ref(1), Ref(1))
+        ref1, ref2 = full_reference(u_riccati[:, :, 1], u_riccati[:, :, 2])
+        @test du_riccati[:, :, 1] == ref1
+        @test du_riccati[:, :, 2] == ref2
     end
 end
