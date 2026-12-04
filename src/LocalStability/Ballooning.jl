@@ -329,8 +329,9 @@ function _collect_surface_response_background(
     )
 end
 
-# FFTW plan creation is not thread-safe, so cache one real plan pair per transform length
-# under a lock. Executing a cached plan via `mul!` with per-call buffers is thread-safe.
+# FFTW plan creation is not thread-safe, so cache one complex FFT/IFFT plan pair per transform
+# length under a lock (matching the original complex-FFT derivative bit-for-bit). Executing a
+# cached plan via `mul!` with per-call buffers is thread-safe.
 # The cache is FIFO-bounded: `_BALLOONING_FFT_PLAN_ORDER` tracks insertion order and the
 # oldest plans are evicted once `MAX_FFT_PLAN_CACHE` is reached (bounded memory under the
 # arbitrary transform sizes of a scan). `empty!`/`clear!` on the cache stay safe: the order
@@ -347,8 +348,8 @@ function _ballooning_fft_plans(n::Int)
         cached === nothing || return cached
 
         plans = (
-            FFTW.plan_rfft(Vector{Float64}(undef, n)),
-            FFTW.plan_irfft(Vector{ComplexF64}(undef, n ÷ 2 + 1), n)
+            FFTW.plan_fft(Vector{ComplexF64}(undef, n)),
+            FFTW.plan_ifft(Vector{ComplexF64}(undef, n))
         )
         # An external `empty!` leaves stale keys in the order queue: prune them before appending.
         filter!(k -> haskey(_BALLOONING_FFT_PLAN_CACHE, k), _BALLOONING_FFT_PLAN_ORDER)
@@ -386,34 +387,33 @@ function _periodic_fft_lowpass_derivative(
     end
 
     maxmode = min(nkeep, fld(n, 2))
-    rplan, irplan = _ballooning_fft_plans(n)
+    fplan, ifplan = _ballooning_fft_plans(n)
 
-    in_buf = Vector{Float64}(undef, n)
-    coeffs = Vector{ComplexF64}(undef, n ÷ 2 + 1)
-    out_buf = Vector{Float64}(undef, n)
+    in_buf = Vector{ComplexF64}(undef, n)
+    coeffs = Vector{ComplexF64}(undef, n)
+    deriv_coeffs = zeros(ComplexF64, n)
+    out_buf = Vector{ComplexF64}(undef, n)
 
     @inbounds for j in 1:n
-        in_buf[j] = Float64(vals[j])
+        in_buf[j] = ComplexF64(vals[j])
     end
-    mul!(coeffs, rplan, in_buf)
+    mul!(coeffs, fplan, in_buf)
 
-    @inbounds for j in eachindex(coeffs)
-        mode = j - 1
-        if mode == 0 || mode > maxmode
-            coeffs[j] = 0.0 + 0.0im
-        else
-            coeffs[j] *= im * (2pi * mode / period)
+    half = div(n, 2) + 1
+    @inbounds for j in 1:n
+        mode = j <= half ? j - 1 : j - 1 - n
+        if abs(mode) <= maxmode
+            deriv_coeffs[j] = (im * 2pi * mode / period) * coeffs[j]
         end
     end
 
-    # The complex-FFT reference drops the purely imaginary Nyquist derivative term
-    # when taking the real part, so zero that bin explicitly for even transform lengths.
-    if iseven(n)
-        coeffs[n ÷ 2 + 1] = 0.0 + 0.0im
+    mul!(out_buf, ifplan, deriv_coeffs)
+    deriv = Vector{Float64}(undef, n + 1)
+    @inbounds for j in 1:n
+        deriv[j] = real(out_buf[j])
     end
-
-    mul!(out_buf, irplan, coeffs)
-    return vcat(out_buf, out_buf[1])
+    deriv[n + 1] = deriv[1]
+    return deriv
 end
 
 function _calculate_i_per_perturbed(

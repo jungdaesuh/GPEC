@@ -22,7 +22,7 @@ import ..Vacuum
 import ..InnerLayer
 using Printf
 using DoubleFloats
-import StaticArrays: @MMatrix
+import StaticArrays: @MMatrix, SVector
 
 # Public scripting helper for sharing one two-pass auto grid across toroidal modes.
 export refine_equilibrium

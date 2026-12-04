@@ -195,13 +195,15 @@ function make_metric(equil::Equilibrium.PlasmaEquilibrium, mpert::Int)
             v23 = fy3 * r_major / jac
             v33 = 2π * r_major / jac
 
-            # Store results
-            metric.fs[ipsi, jtheta, 1] = (v11 * v11 + v12 * v12 + v13 * v13) * jac
-            metric.fs[ipsi, jtheta, 2] = (v21 * v21 + v22 * v22 + v23 * v23) * jac
+            # Store results (StaticArrays.dot preserves the exact FMA rounding of the @MMatrix path)
+            v1 = SVector(v11, v12, v13)
+            v2 = SVector(v21, v22, v23)
+            metric.fs[ipsi, jtheta, 1] = dot(v1, v1) * jac
+            metric.fs[ipsi, jtheta, 2] = dot(v2, v2) * jac
             metric.fs[ipsi, jtheta, 3] = v33 * v33 * jac
             metric.fs[ipsi, jtheta, 4] = v23 * v33 * jac
             metric.fs[ipsi, jtheta, 5] = v33 * v13 * jac
-            metric.fs[ipsi, jtheta, 6] = (v11 * v21 + v12 * v22 + v13 * v23) * jac
+            metric.fs[ipsi, jtheta, 6] = dot(v1, v2) * jac
             metric.fs[ipsi, jtheta, 7] = jac
             metric.fs[ipsi, jtheta, 8] = jac1
         end
@@ -465,7 +467,9 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
     amat_buf = need_abc ? nothing : zeros(ComplexF64, N, N)
     bmat_buf = need_abc ? nothing : zeros(ComplexF64, N, N)
     cmat_buf = need_abc ? nothing : zeros(ComplexF64, N, N)
-    dmat_buf = need_primitives ? nothing : zeros(ComplexF64, N, N)
+    # 2-row scratch for `dmat` keeps `@view(dmat_buf[1, :])` strided like `dmats_flat[ipsi, :]`,
+    # so `need_primitives=false` matches `need_primitives=true` bit-for-bit without allocating `mpsi × N²`.
+    dmat_buf = need_primitives ? nothing : zeros(ComplexF64, 2, N2)
     emat_buf = need_primitives ? nothing : zeros(ComplexF64, N, N)
     hmat_buf = need_primitives ? nothing : zeros(ComplexF64, N, N)
     g11 = Vector{ComplexF64}(undef, 2 * intr.mpert - 1)
@@ -494,7 +498,7 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
         amats_flatview = need_abc ? @view(amats_flat[ipsi, :]) : vec(amat_buf)
         bmats_flatview = need_abc ? @view(bmats_flat[ipsi, :]) : vec(bmat_buf)
         cmats_flatview = need_abc ? @view(cmats_flat[ipsi, :]) : vec(cmat_buf)
-        dmats_flatview = need_primitives ? @view(dmats_flat[ipsi, :]) : vec(dmat_buf)
+        dmats_flatview = need_primitives ? @view(dmats_flat[ipsi, :]) : @view(dmat_buf[1, :])
         emats_flatview = need_primitives ? @view(emats_flat[ipsi, :]) : vec(emat_buf)
         hmats_flatview = need_primitives ? @view(hmats_flat[ipsi, :]) : vec(hmat_buf)
         fmats_lower_flatview = @view fmats_lower_flat[ipsi, :]
@@ -603,10 +607,18 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
             # Keep the full reduced F̄ before it is overwritten by its Cholesky factor below
             need_f_gal && (@views fmats_gal_flat[ipsi, :] .= vec(fmat))
 
-            # Store F̄ as its lower Cholesky factor; zero the strict upper triangle so it equals `.L`
-            cholesky!(Hermitian(fmat, :L))
-            @inbounds for j in 1:N, i in 1:(j-1)
-                fmat[i, j] = 0
+            # Store F̄ as its lower Cholesky factor via contiguous `amat_work` so LAPACK `potrf!('U', ...)`
+            # runs instead of the strided fallback, matching `cholesky(Hermitian(fmat)).L` bit-for-bit.
+            copyto!(amat_work, fmat)
+            cholesky!(Hermitian(amat_work, :U))
+            @inbounds for j in 1:N
+                for i in 1:(j-1)
+                    fmat[i, j] = 0
+                end
+                fmat[j, j] = amat_work[j, j]
+                for i in (j+1):N
+                    fmat[i, j] = conj(amat_work[j, i])
+                end
             end
         else
             # The primitive matrices are exactly block diagonal in the toroidal index `ib`, with
@@ -638,13 +650,20 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
             # Keep the full reduced F̄ before it is overwritten by its Cholesky factors below
             need_f_gal && (@views fmats_gal_flat[ipsi, :] .= vec(fmat))
 
-            # Store F̄ as its lower Cholesky factors; zero the strict upper triangle so it equals `.L`
+            # Store F̄ as its lower Cholesky factors via contiguous `amat_work` (matches `cholesky(Hermitian(fmat)).L` bit-for-bit)
             @inbounds for ib in 1:intr.npert
                 r = ((ib - 1) * blk + 1):(ib * blk)
                 fb = @view fmat[r, r]
-                cholesky!(Hermitian(fb, :L))
-                for j in 1:blk, i in 1:(j-1)
-                    fb[i, j] = 0
+                copyto!(amat_work, fb)
+                cholesky!(Hermitian(amat_work, :U))
+                for j in 1:blk
+                    for i in 1:(j-1)
+                        fb[i, j] = 0
+                    end
+                    fb[j, j] = amat_work[j, j]
+                    for i in (j+1):blk
+                        fb[i, j] = conj(amat_work[j, i])
+                    end
                 end
             end
         end

@@ -378,78 +378,10 @@ function sfl_sample_time(sol, ts::Vector{Float64}, sfl::AbstractVector{Float64},
     fhi == 0 && return ts[hi], lo
     flo < 0 < fhi || error("sfl_sample_time: SFL integral is not monotone across a solver step (x = $x)")
     if u_tmp === nothing
-        return _brent_sfl_sv(sol, sfl_index, target, ts[lo], ts[hi]), lo
+        return find_zero(t -> sol(t)[sfl_index] - target, (ts[lo], ts[hi]), Roots.Brent()), lo
     else
-        return _brent_sfl_vec!(sol, u_tmp, sfl_index, target, ts[lo], ts[hi]), lo
+        return find_zero(t -> (sol(u_tmp, t); u_tmp[sfl_index] - target), (ts[lo], ts[hi]), Roots.Brent()), lo
     end
-end
-
-# Dense-solution residual for an out-of-place (SVector) solver; `sol(t)` allocates nothing.
-function _brent_sfl_sv(sol, sfl_index::Int, target::Float64, a::Float64, b::Float64)
-    f = t -> sol(t)[sfl_index] - target
-    return _brent_root(f, a, b, f(a), f(b))
-end
-
-# Dense-solution residual for an in-place (Vector) solver, writing into the caller's concrete buffer.
-function _brent_sfl_vec!(sol, u_tmp::Vector{Float64}, sfl_index::Int, target::Float64, a::Float64, b::Float64)
-    f = t -> (sol(u_tmp, t); u_tmp[sfl_index] - target)
-    return _brent_root(f, a, b, f(a), f(b))
-end
-
-# Standard Brent (1973) bracketed root finder with a fixed iteration bound, allocation-free.
-function _brent_root(f::F, a::Float64, b::Float64, fa::Float64, fb::Float64) where {F}
-    fa == 0.0 && return a
-    fb == 0.0 && return b
-    (fa < 0.0) == (fb < 0.0) && error("_brent_root: the interval does not bracket a root")
-    c, fc = a, fa
-    d = b - a
-    e = d
-    for _ in 1:100
-        if (fb < 0.0) == (fc < 0.0)
-            c, fc = a, fa
-            d = b - a
-            e = d
-        end
-        if abs(fc) < abs(fb)
-            a, b, c = b, c, b
-            fa, fb, fc = fb, fc, fb
-        end
-        tol = 2.0 * eps(Float64) * abs(b) + eps(Float64)
-        m = 0.5 * (c - b)
-        (abs(m) <= tol || fb == 0.0) && return b
-        if abs(e) >= tol && abs(fa) > abs(fb)
-            s = fb / fa
-            if a == c
-                p = 2.0 * m * s
-                q = 1.0 - s
-            else
-                q = fa / fc
-                r = fb / fc
-                p = s * (2.0 * m * q * (q - r) - (b - a) * (r - 1.0))
-                q = (q - 1.0) * (r - 1.0) * (s - 1.0)
-            end
-            if p > 0.0
-                q = -q
-            else
-                p = -p
-            end
-            if 2.0 * p < min(3.0 * m * q - abs(tol * q), abs(e * q))
-                e = d
-                d = p / q
-            else
-                d = m
-                e = m
-            end
-        else
-            d = m
-            e = m
-        end
-        a, fa = b, fb
-        b += abs(d) > tol ? d : (m > 0.0 ? tol : -tol)
-        fb = f(b)
-        fb == 0.0 && return b
-    end
-    return b
 end
 
 """
@@ -581,39 +513,29 @@ function _direct_refine_affect!(integrator)
 end
 const _DIRECT_REFINE_CALLBACK = DiscreteCallback(_direct_always_true, _direct_refine_affect!; save_positions=(true, false))
 
-function _direct_refine_affect_oop!(integrator)
-    p = integrator.p
-    u = integrator.u
-    r_new = direct_refine(u[2], integrator.t, p.psi0[], p)
-    integrator.u = SVector{4,Float64}(u[1], r_new, u[3], u[4])
-    return nothing
-end
-const _DIRECT_REFINE_CALLBACK_OOP = DiscreteCallback(_direct_always_true, _direct_refine_affect_oop!; save_positions=(true, false))
-
 const _DIRECT_REINIT_HITS = Threads.Atomic{Int}(0)
 _reset_direct_reinit_hits!() = (_DIRECT_REINIT_HITS[] = 0)
 
 """
     _DirectTraceWorker
 
-Per-worker reusable state of the pooled direct field-line tracer: one integrator, its parameters and working
-field buffer, the start/label buffers, and the θ-fit buffers `equilibrium_solver` writes through. Allocated
-once per worker and reused across surfaces; never shared between workers.
+Per-worker reusable state of the pooled direct field-line tracer: one in-place `Vern9` integrator,
+its parameters and working field buffer, the start/label buffers, and the θ-fit buffers
+`equilibrium_solver` writes through. Allocated once per worker and reused across surfaces; never
+shared between workers.
 """
 mutable struct _DirectTraceWorker
     integrator::Any
     params::FieldLineDerivParams
     bfield::DirectBField
-    u0::SVector{4,Float64}
+    u0::Vector{Float64}
+    u_tmp::Vector{Float64}
     ff_fs_nodes::Matrix{Float64}
     ff_val::Vector{Float64}
     ff_deriv_val::Vector{Float64}
     theta_hint::Base.RefValue{Int}
     y_out::Matrix{Float64}
     samples::Matrix{Float64}
-    sol_capacity::Int
-    base_klen::Int
-    k_store::Vector{Vector{SVector{4,Float64}}}
 end
 
 function _direct_trace_worker(raw_profile::DirectRunInput, ro::Float64, zo::Float64, mtheta::Int)
@@ -622,77 +544,9 @@ function _direct_trace_worker(raw_profile::DirectRunInput, ro::Float64, zo::Floa
     params = FieldLineDerivParams(ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio,
         cfg.power_bp, cfg.power_b, cfg.power_r, cfg.power_rc, DirectBField(),
         (Ref(1), Ref(1)), Ref(1))
-    return _DirectTraceWorker(nothing, params, DirectBField(), SVector{4,Float64}(0.0, 0.0, 0.0, 0.0),
+    return _DirectTraceWorker(nothing, params, DirectBField(), zeros(Float64, 4), zeros(Float64, 4),
         Matrix{Float64}(undef, mtheta + 1, 4), Vector{Float64}(undef, 4), Vector{Float64}(undef, 4),
-        Ref(1), Matrix{Float64}(undef, 0, 5), Matrix{Float64}(undef, mtheta + 1, 5), 0, 0,
-        Vector{Vector{SVector{4,Float64}}}())
-end
-
-# `solve!` shrinks the solution arrays to their exact length in its postamble. Reserve capacity before the
-# next surface, and reuse the per-step dense-output `k` vectors rather than reallocating them every step.
-function _direct_reserve_solution!(integ, worker::_DirectTraceWorker)
-    cap = worker.sol_capacity
-    cap <= 0 && return nothing
-    sol = integ.sol
-    sizehint!(sol.u, cap)
-    sizehint!(sol.t, cap)
-    if length(worker.k_store) >= cap
-        klen = worker.base_klen
-        @inbounds for i in 1:cap
-            kvec = worker.k_store[i]
-            length(kvec) == klen || resize!(kvec, klen)
-        end
-        sizehint!(sol.k, cap)
-        if !isempty(sol.k) && sol.k[1] !== worker.k_store[1] && length(sol.k[1]) == klen
-            copyto!(worker.k_store[1], sol.k[1])
-        end
-        resize!(sol.k, cap)
-        @inbounds for i in 1:cap
-            sol.k[i] = worker.k_store[i]
-        end
-    end
-    return nothing
-end
-
-function _direct_capture_solution!(integ, worker::_DirectTraceWorker)
-    sol = integ.sol
-    n = length(sol.k)
-    n <= 0 && return nothing
-    klen = worker.base_klen
-    if isempty(worker.k_store)
-        cap = max(n + 256, (3 * n) ÷ 2)
-        worker.sol_capacity = cap
-        resize!(worker.k_store, cap)
-        # Take ownership of the first surface's `sol.k` vectors and preallocate spare tail slots.
-        @inbounds for i in 1:n
-            sizehint!(sol.k[i], klen + 16)
-            worker.k_store[i] = sol.k[i]
-        end
-        for i in (n+1):cap
-            kvec = Vector{SVector{4,Float64}}(undef, klen)
-            # Lazy Vern9 appends its extra dense-output stages on the first `sol(t)` of each step.
-            sizehint!(kvec, klen + 16)
-            worker.k_store[i] = kvec
-        end
-    elseif n > length(worker.k_store)
-        cap = n + 128
-        resize!(worker.k_store, cap)
-        @inbounds for i in 1:n
-            sizehint!(sol.k[i], klen + 16)
-            worker.k_store[i] = sol.k[i]
-        end
-        for i in (n+1):cap
-            kvec = Vector{SVector{4,Float64}}(undef, klen)
-            sizehint!(kvec, klen + 16)
-            worker.k_store[i] = kvec
-        end
-        worker.sol_capacity = max(worker.sol_capacity, cap)
-    else
-        @inbounds for i in 1:n
-            worker.k_store[i] = sol.k[i]
-        end
-    end
-    return nothing
+        Ref(1), Matrix{Float64}(undef, 0, 5), Matrix{Float64}(undef, mtheta + 1, 5))
 end
 
 # Function barrier: `integ` is concretely typed here even though the worker's field is `Any`.
@@ -701,19 +555,17 @@ function _solve_and_sample_direct!(integ, worker::_DirectTraceWorker, psifac::Fl
     if do_reinit
         reinit!(integ, worker.u0; t0=0.0, tf=2π, erase_sol=true, reset_dt=false)
         integ.dt = 2π / 200
-        _direct_reserve_solution!(integ, worker)
         solve!(integ)
         Threads.atomic_add!(_DIRECT_REINIT_HITS, 1)
     else
         solve!(integ)
     end
-    _direct_capture_solution!(integ, worker)
     sol = integ.sol
     _direct_check_solution(sol, psifac)
     y_out, n = _direct_fill_y_out!(worker.y_out, sol)
     worker.y_out = y_out
     samples = _sample_trace_at_sfl_angles!(sol, worker.y_out, n, 4, theta_nodes,
-        _direct_state_row, nothing, worker.samples)
+        _direct_state_row, worker.u_tmp, worker.samples)
     return samples, worker.bfield
 end
 
@@ -732,16 +584,17 @@ function _direct_trace_surface!(worker::_DirectTraceWorker, psifac::Float64, raw
     worker.params.psi_hint[1][] = 1
     worker.params.psi_hint[2][] = 1
     worker.params.sq_hint[] = 1
-    worker.u0 = SVector{4,Float64}(0.0, sqrt((r - ro)^2 + (z - zo)^2), 0.0, 0.0)
+    worker.u0[1] = 0.0
+    worker.u0[2] = sqrt((r - ro)^2 + (z - zo)^2)
+    worker.u0[3] = 0.0
+    worker.u0[4] = 0.0
 
     if worker.integrator === nothing
-        prob = ODEProblem{false,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
-            direct_fieldline_der, worker.u0, (0.0, 2π), worker.params)
+        prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+            direct_fieldline_der!, worker.u0, (0.0, 2π), worker.params)
         # Dense output so the surface can be sampled at prescribed SFL angles between solver steps.
-        worker.integrator = init(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK_OOP, reltol=rtol,
+        worker.integrator = init(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK, reltol=rtol,
             abstol=equil_abstol(rtol), dt=2π / 200, adaptive=true, dense=true)
-        # Capture the solver's base stage count once before any lazy dense interpolation extends `k`.
-        worker.base_klen = length(worker.integrator.k)
         return _solve_and_sample_direct!(worker.integrator, worker, psifac, theta_nodes, false)
     else
         return _solve_and_sample_direct!(worker.integrator, worker, psifac, theta_nodes, true)
@@ -791,7 +644,8 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
     psi0 = bfield.psi
 
     # Initial state [∫dl/Bp, rfac, ∫dl/(R²Bp), ∫jac·dl/Bp]
-    u0_sv = SVector{4,Float64}(0.0, sqrt((r - ro)^2 + (z - zo)^2), 0.0, 0.0)
+    u0 = zeros(Float64, 4)
+    u0[2] = sqrt((r - ro)^2 + (z - zo)^2)
 
     # The ODE right-hand side overwrites its own field buffer, so keep `bfield` at the start point (F, P at ψ₀).
     bfield_ode = DirectBField()
@@ -800,18 +654,18 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
         equil_config.power_bp, equil_config.power_b, equil_config.power_r, equil_config.power_rc, bfield_ode,
         (Ref(1), Ref(1)), Ref(1), Ref(psi0))
 
-    prob = ODEProblem{false,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
-        direct_fieldline_der, u0_sv, (0.0, 2π), params)
+    prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+        direct_fieldline_der!, u0, (0.0, 2π), params)
     # Dense output so the surface can be sampled at prescribed SFL angles between solver steps.
     rtol = equil_config.flux_surface_rtol
-    sol = solve(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK_OOP, reltol=rtol, abstol=equil_abstol(rtol),
+    sol = solve(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK, reltol=rtol, abstol=equil_abstol(rtol),
         dt=2π / 200, adaptive=true, dense=true)
 
     _direct_check_solution(sol, psifac)
     y_out, n = _direct_fill_y_out!(Matrix{Float64}(undef, 0, 5), sol)
     # State is [∫dl/Bp, rfac, ∫dl/(R²Bp), ∫jac·dl/Bp] and the integration variable is η itself.
     return _sample_trace_at_sfl_angles!(sol, y_out, n, 4, theta_nodes,
-        _direct_state_row, nothing, nothing), bfield
+        _direct_state_row, zeros(Float64, 4), nothing), bfield
 end
 
 """
@@ -853,72 +707,11 @@ function direct_fieldline_der!(dy, y, params::FieldLineDerivParams, eta)
 end
 
 """
-    direct_fieldline_der(y, params, eta) -> SVector{4,Float64}
-
-Out-of-place form of [`direct_fieldline_der!`](@ref) for the `SVector` dense solver path, with the same equations
-evaluated in the same order.
-"""
-function direct_fieldline_der(y::SVector{4,Float64}, params::FieldLineDerivParams, eta::Float64)::SVector{4,Float64}
-
-    sin_eta, cos_eta = sincos(eta)
-    r = params.ro + y[2] * cos_eta
-    z = params.zo + y[2] * sin_eta
-    direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in, params.sq_in_deriv, params.psio;
-        derivs=1, hint=params.psi_hint, sq_hint=params.sq_hint, need_profile_derivs=false)
-
-    bp = sqrt(params.bfield.br^2 + params.bfield.bz^2)
-    bt = params.bfield.f / r
-    b = sqrt(bp^2 + bt^2)
-    rfac = y[2]
-    jac = (bp^params.power_bp) * (b^params.power_b) / (r^params.power_r * rfac^params.power_rc)
-
-    # Denominator for d(l_pol)/d(eta) = rfac |B_pol|/denominator
-    denominator = params.bfield.bz * cos_eta - params.bfield.br * sin_eta
-    if abs(denominator) < 1e-14
-        @warn "Denominator in direct_fieldline_der! near zero at eta=$eta."
-        return SVector{4,Float64}(1e20, 1e20, 1e20, 1e20)
-    end
-
-    dy1 = y[2] / denominator
-    dy2 = dy1 * (params.bfield.br * cos_eta + params.bfield.bz * sin_eta)
-    dy3 = dy1 / (r^2)
-    dy4 = dy1 * jac
-    return SVector{4,Float64}(dy1, dy2, dy3, dy4)
-end
-
-"""
     direct_refine(rfac, eta, psi0, params) -> Float64
 
 Newton-refines the distance `rfac` from the axis at geometric angle `eta` so the point lies on the surface ψ = `psi0`.
 """
 function direct_refine(rfac::Float64, eta::Float64, psi0::Float64, params::FieldLineDerivParams)::Float64
-    sin_eta, cos_eta = sincos(eta)
-    atol = 1e-12 * abs(psi0)
-    r_cur = rfac
-
-    for _ in 1:50
-        r = params.ro + r_cur * cos_eta
-        z = params.zo + r_cur * sin_eta
-        direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in,
-            params.sq_in_deriv, params.psio; derivs=1, hint=params.psi_hint,
-            sq_hint=params.sq_hint, need_profiles=false)
-        fv = params.bfield.psi - psi0
-        abs(fv) <= atol && return r_cur
-        fpv = params.bfield.psir * cos_eta + params.bfield.psiz * sin_eta
-        if !isfinite(fpv) || fpv == 0.0
-            return _direct_refine_roots(rfac, eta, psi0, params)
-        end
-        delta = fv / fpv
-        r_next = r_cur - delta
-        isfinite(r_next) || return _direct_refine_roots(rfac, eta, psi0, params)
-        abs(delta) <= 4 * eps(Float64) * max(abs(r_next), 1.0) && return r_next
-        r_cur = r_next
-    end
-    return _direct_refine_roots(rfac, eta, psi0, params)
-end
-
-# Original Roots.Newton fallback, kept for edge cases where the inline iteration cannot converge.
-function _direct_refine_roots(rfac::Float64, eta::Float64, psi0::Float64, params::FieldLineDerivParams)::Float64
     sin_eta, cos_eta = sincos(eta)
 
     function f(rfac_inner)

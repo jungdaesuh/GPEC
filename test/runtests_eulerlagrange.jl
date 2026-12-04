@@ -832,3 +832,32 @@ end
     calm = FFS.ODEProblem((du, u, p, t) -> (du .= -u), ones(ComplexF64, 1, 1, 2), (0.0, 1.0))
     @test FFS.solve_el(calm, 1e-8).u[end] ≈ fill(exp(-1), 1, 1, 2) rtol = 1e-6
 end
+
+@testset "Fourfit build_matrix_splines bit-exact parity across need_primitives and upper Cholesky" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    ex = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example")
+    inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+    equil = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+        GeneralizedPerturbedEquilibrium.equilibrium_config(inputs, ex),
+        GeneralizedPerturbedEquilibrium.analytic_config(inputs))
+    intr = FFS.ForceFreeStatesInternal(; mlow=-6, mhigh=12, mpert=19, nlow=1, nhigh=1, npert=1, numpert_total=19)
+    metric = FFS.make_metric(equil, intr.mpert)
+    m_false = FFS.build_matrix_splines(equil, intr, metric; need_primitives=false, need_abc=true, need_f_gal=false)
+    m_true = FFS.build_matrix_splines(equil, intr, metric; need_primitives=true, need_abc=true, need_f_gal=true)
+    @test m_false.ideal.F_spline_lower.y == m_true.ideal.F_spline_lower.y
+    @test m_false.ideal.G_spline.y == m_true.ideal.G_spline.y
+    @test m_false.ideal.K_spline.y == m_true.ideal.K_spline.y
+    @test m_false.ideal.A_spline.y == m_true.ideal.A_spline.y
+    @test m_false.ideal.C_spline.y == m_true.ideal.C_spline.y
+
+    # Verify stored lower factor matches `cholesky(Hermitian(F_gal)).L` bit-for-bit on every surface.
+    F_gal = m_true.ideal.F_spline_gal.y
+    F_low = m_false.ideal.F_spline_lower.y
+    N = intr.numpert_total
+    for ipsi in axes(F_gal, 1)
+        Fmat = reshape(copy(@view(F_gal[ipsi, :])), N, N)
+        ref_L = Matrix(cholesky(Hermitian(Fmat)).L)
+        got_L = reshape(@view(F_low[ipsi, :]), N, N)
+        @test got_L == ref_L
+    end
+end

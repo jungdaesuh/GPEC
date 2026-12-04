@@ -31,13 +31,14 @@ const _BLAS_SAVED_ORIG = Ref{Int}(0)
 """
     with_blas_threads(f, n::Int=1)
 
-Execute `f()` with `LinearAlgebra.BLAS` configured to at most `n` threads, restoring the
-previous BLAS thread count on normal return or exception. Skips calling
+Execute `f()` with `LinearAlgebra.BLAS` set to `n` threads on the first active call, or capped at
+the minimum of all active `n` values while nested or concurrent calls overlap, restoring the entry
+BLAS thread count when the last active call exits (normally or on exception). Skips calling
 `BLAS.set_num_threads` when the current thread count already equals the target.
 
 Nested and concurrent calls share one process-wide guard: the active caps form a multiset and
-the BLAS thread count is the minimum of them, so every task sees at most its own `n` threads
-(`NoOversubscription`) and the count returns to the entry value when the last call leaves
+the active BLAS thread count is `minimum(active_caps)`, so every task sees at most its own `n`
+threads (`NoOversubscription`) and the count returns to the entry value when the last call leaves
 (`ExactRestore`). `f()` always runs outside the lock.
 """
 function with_blas_threads(f::F, n::Int=1) where {F}
