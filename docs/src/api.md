@@ -195,3 +195,11 @@ applies, is documented with the [Perturbed Equilibrium](perturbed_equilibrium.md
 Modules = [GeneralizedPerturbedEquilibrium.ForceFreeStates]
 Pages = ["Integrators.jl"]
 ```
+
+## Batch runner
+
+Persistent multi-process batch driver for independent multi-`n` equilibrium sweeps; see `scripts/run_batch.jl` for the CLI wrapper.
+
+```@autodocs
+Modules = [GeneralizedPerturbedEquilibrium.BatchRunner]
+```

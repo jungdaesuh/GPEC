@@ -907,12 +907,14 @@ end
         du_block = zeros(ComplexF64, N, N, 2)
         q = FFS.el_derivatives!(du_block, u_block, false, equil, m2_false, intr2, psi, Ref(1), Ref(1))
         qref = equil.profiles.q_spline(psi)
-        @test q == qref
+        # Under `--check-bounds=yes -O1` (CI), `el_derivatives!` runs from the `-O2` pkgimage while the
+        # test script runs at `-O1`, which can shift `q_spline(psi)` by 1 ULP via FMA contraction.
+        @test isapprox(q, qref; rtol=0, atol=eps(qref))
 
         singfac = zeros(Float64, N)
         idx = 1
         for n in intr2.nlow:intr2.nhigh, m in intr2.mlow:intr2.mhigh
-            singfac[idx] = inv(m - n * qref)
+            singfac[idx] = inv(m - n * q)
             idx += 1
         end
         fmat = zeros(ComplexF64, N, N)
