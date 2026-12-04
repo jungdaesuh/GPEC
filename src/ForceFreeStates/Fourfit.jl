@@ -650,7 +650,7 @@ function build_matrix_splines(equil::Equilibrium.PlasmaEquilibrium, intr::ForceF
             # Keep the full reduced F̄ before it is overwritten by its Cholesky factors below
             need_f_gal && (@views fmats_gal_flat[ipsi, :] .= vec(fmat))
 
-            # Store F̄ as its lower Cholesky factors via contiguous `amat_work` (matches `cholesky(Hermitian(fmat)).L` bit-for-bit)
+            # Store F̄ as its lower Cholesky factors via contiguous `amat_work` (matches per-block `cholesky(Hermitian(fb)).L` bit-for-bit)
             @inbounds for ib in 1:intr.npert
                 r = ((ib - 1) * blk + 1):(ib * blk)
                 fb = @view fmat[r, r]

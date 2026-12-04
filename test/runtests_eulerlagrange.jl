@@ -860,4 +860,24 @@ end
         got_L = reshape(@view(F_low[ipsi, :]), N, N)
         @test got_L == ref_L
     end
+
+    # Multi-n block-diagonal path (`blk < N`): need_primitives=false/true bit-exact and per-block Cholesky bit-exact.
+    intr2 = FFS.ForceFreeStatesInternal(; mlow=-6, mhigh=12, mpert=19, nlow=1, nhigh=2, npert=2, numpert_total=38)
+    m2_false = FFS.build_matrix_splines(equil, intr2, metric; need_primitives=false, need_abc=true, need_f_gal=false)
+    m2_true = FFS.build_matrix_splines(equil, intr2, metric; need_primitives=true, need_abc=true, need_f_gal=true)
+    @test m2_false.ideal.F_spline_lower.y == m2_true.ideal.F_spline_lower.y
+    @test m2_false.ideal.G_spline.y == m2_true.ideal.G_spline.y
+    @test m2_false.ideal.K_spline.y == m2_true.ideal.K_spline.y
+    F2_gal = m2_true.ideal.F_spline_gal.y
+    F2_low = m2_false.ideal.F_spline_lower.y
+    blk = intr2.mpert
+    for ipsi in axes(F2_gal, 1)
+        Fmat = reshape(copy(@view(F2_gal[ipsi, :])), 2 * blk, 2 * blk)
+        got_L = reshape(@view(F2_low[ipsi, :]), 2 * blk, 2 * blk)
+        for ib in 1:2
+            r = ((ib - 1) * blk + 1):(ib * blk)
+            @test got_L[r, r] == Matrix(cholesky(Hermitian(Fmat[r, r])).L)
+        end
+        @test iszero(got_L[1:blk, (blk+1):(2*blk)]) && iszero(got_L[(blk+1):(2*blk), 1:blk])
+    end
 end
