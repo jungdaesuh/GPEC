@@ -214,6 +214,113 @@ function make_metric(equil::Equilibrium.PlasmaEquilibrium, mpert::Int)
     return metric
 end
 
+const _KINETIC_METRIC_TOEPLITZ = 0x01
+const _KINETIC_METRIC_Y        = 0x02
+const _KINETIC_METRIC_Z        = 0x03
+
+"""
+    KineticMetricBandInterp{S}
+
+Toeplitz half-band spline interpolant for kinetic geometric matrices (`S, T, X, Y, Z`).
+Stores `mpert` (`S, T, X`) or `3*mpert` (`Y, Z`) half-band columns in a `CubicSeriesInterpolant`
+over ψ and reconstructs dense `mpert × mpert` toroidal blocks on demand (`< 1e-14` vs dense
+splines). Supports `itp(psi; hint)`, `itp(out, psi; hint)`, and `kinetic_metric_block(itp, psi, mpert, k)`.
+"""
+struct KineticMetricBandInterp{S}
+    bands::S
+    kind::UInt8
+    mpert::Int
+    mlow::Int
+    nlow::Int
+    npert::Int
+end
+
+function _fill_kinetic_metric_block!(
+    block::AbstractMatrix{ComplexF64},
+    bands::AbstractVector{ComplexF64},
+    kind::UInt8,
+    mpert::Int,
+    mlow::Int,
+    n::Int
+)
+    if kind == _KINETIC_METRIC_TOEPLITZ
+        @inbounds for jpert in 1:mpert
+            for ipert in 1:(jpert-1)
+                block[ipert, jpert] = conj(bands[jpert - ipert + 1])
+            end
+            for ipert in jpert:mpert
+                block[ipert, jpert] = bands[ipert - jpert + 1]
+            end
+        end
+    elseif kind == _KINETIC_METRIC_Y
+        @inbounds for jpert in 1:mpert
+            m2 = mlow + jpert - 1
+            for ipert in 1:(jpert-1)
+                idx = jpert - ipert + 1
+                y1 = conj(bands[idx])
+                y2 = conj(bands[mpert + idx])
+                qy2 = conj(bands[2 * mpert + idx])
+                block[ipert, jpert] = y1 + im * (m2 * y2 - n * qy2)
+            end
+            for ipert in jpert:mpert
+                idx = ipert - jpert + 1
+                y1 = bands[idx]
+                y2 = bands[mpert + idx]
+                qy2 = bands[2 * mpert + idx]
+                block[ipert, jpert] = y1 + im * (m2 * y2 - n * qy2)
+            end
+        end
+    else # _KINETIC_METRIC_Z
+        @inbounds for jpert in 1:mpert
+            m2 = mlow + jpert - 1
+            for ipert in 1:(jpert-1)
+                idx = jpert - ipert + 1
+                z1 = conj(bands[idx])
+                z2 = conj(bands[mpert + idx])
+                z3 = conj(bands[2 * mpert + idx])
+                block[ipert, jpert] = z1 + im * (m2 * z2 + n * z3)
+            end
+            for ipert in jpert:mpert
+                idx = ipert - jpert + 1
+                z1 = bands[idx]
+                z2 = bands[mpert + idx]
+                z3 = bands[2 * mpert + idx]
+                block[ipert, jpert] = z1 + im * (m2 * z2 + n * z3)
+            end
+        end
+    end
+    return block
+end
+
+function (itp::KineticMetricBandInterp)(out::AbstractVector{ComplexF64}, psi::Real;
+    hint=nothing, buf::Union{Nothing,Vector{ComplexF64}}=nothing)
+    mpert = itp.mpert
+    n2 = mpert * mpert
+    expected = n2 * itp.npert
+    length(out) == expected || throw(DimensionMismatch("expected output vector of length $expected, got $(length(out))"))
+    nband = itp.kind == _KINETIC_METRIC_TOEPLITZ ? mpert : 3 * mpert
+    if buf !== nothing && length(buf) != nband
+        throw(DimensionMismatch("expected band scratch buffer of length $nband, got $(length(buf))"))
+    end
+    b = buf === nothing ? Vector{ComplexF64}(undef, nband) : buf
+    if hint === nothing
+        itp.bands(b, psi)
+    else
+        itp.bands(b, psi; hint=hint)
+    end
+    for k in 1:itp.npert
+        n = itp.nlow + k - 1
+        blk = reshape(view(out, ((k - 1) * n2 + 1):(k * n2)), mpert, mpert)
+        _fill_kinetic_metric_block!(blk, b, itp.kind, mpert, itp.mlow, n)
+    end
+    return out
+end
+
+function (itp::KineticMetricBandInterp)(psi::Real; hint=nothing)
+    out = Vector{ComplexF64}(undef, itp.mpert * itp.mpert * itp.npert)
+    return itp(out, psi; hint=hint)
+end
+
 """
     build_kinetic_metric_matrices(equil, intr, metric) → NamedTuple
 
@@ -224,7 +331,7 @@ repeated in each block so all five share one layout.
 
 # Returns
 
-NamedTuple `(smats, tmats, xmats, ymats, zmats)` of `CubicSeriesInterpolant`s, each mapping
+NamedTuple `(smats, tmats, xmats, ymats, zmats)` of [`KineticMetricBandInterp`](@ref)s, each mapping
 ψ → a complex vector of `npert` stacked mpert×mpert blocks (column-major, length mpert²·npert);
 block k holds n = nlow + k - 1. Use `kinetic_metric_block` to extract one block.
 
@@ -319,89 +426,61 @@ function build_kinetic_metric_matrices(equil::Equilibrium.PlasmaEquilibrium,
     # Fourier decompose (same approach as metric)
     fmodb_fc = Utilities.FourierCoefficients(metric.xs, metric.ys, fmodb_fs, mpert - 1)
 
-    # Allocate flat storage for mpert×mpert matrices at each ψ
+    # Spline only the 9 Toeplitz half-bands (length mpert each): cubic spline interpolation
+    # is linear in nodal values and commutes with complex conjugation on real knots, so
+    # reconstructing the dense mpert×mpert blocks on demand is algebraically exact.
     npert = nhigh - nlow + 1
-    smats_flat = zeros(ComplexF64, mpsi, mpert^2 * npert)
-    tmats_flat = zeros(ComplexF64, mpsi, mpert^2 * npert)
-    xmats_flat = zeros(ComplexF64, mpsi, mpert^2 * npert)
-    ymats_flat = zeros(ComplexF64, mpsi, mpert^2 * npert)
-    zmats_flat = zeros(ComplexF64, mpsi, mpert^2 * npert)
+    sband_mat = Matrix{ComplexF64}(undef, mpsi, mpert)
+    tband_mat = Matrix{ComplexF64}(undef, mpsi, mpert)
+    xband_mat = Matrix{ComplexF64}(undef, mpsi, mpert)
+    yband_mat = Matrix{ComplexF64}(undef, mpsi, 3 * mpert)
+    zband_mat = Matrix{ComplexF64}(undef, mpsi, 3 * mpert)
 
-    # Fourier band storage
-    sband = Vector{ComplexF64}(undef, 2 * mpert - 1)
-    tband = Vector{ComplexF64}(undef, 2 * mpert - 1)
-    xband = Vector{ComplexF64}(undef, 2 * mpert - 1)
-    yband1 = Vector{ComplexF64}(undef, 2 * mpert - 1)
-    yband2 = Vector{ComplexF64}(undef, 2 * mpert - 1)
-    zband1 = Vector{ComplexF64}(undef, 2 * mpert - 1)
-    zband2 = Vector{ComplexF64}(undef, 2 * mpert - 1)
-    zband3 = Vector{ComplexF64}(undef, 2 * mpert - 1)
-
-    for ipsi in 1:mpsi
-        q = equil.profiles.q_spline.y[ipsi]
-
-        # Fourier bands, conjugate-symmetric for ± modes
-        for m in 0:(mpert-1)
-            sband[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 1)
-            tband[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 2)
-            xband[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 3)
-            yband1[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 4)
-            yband2[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 5)
-            zband1[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 6)
-            zband2[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 7)
-            zband3[mpert-m] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 8)
-        end
-        for k in 1:(mpert-1)
-            sband[k+mpert] = conj(sband[mpert-k])
-            tband[k+mpert] = conj(tband[mpert-k])
-            xband[k+mpert] = conj(xband[mpert-k])
-            yband1[k+mpert] = conj(yband1[mpert-k])
-            yband2[k+mpert] = conj(yband2[mpert-k])
-            zband1[k+mpert] = conj(zband1[mpert-k])
-            zband2[k+mpert] = conj(zband2[mpert-k])
-            zband3[k+mpert] = conj(zband3[mpert-k])
-        end
-
-        # Assemble the mpert×mpert block of each n
-        for n in nlow:nhigh
-            block_offset = (n - nlow) * mpert^2
-            for m1 in mlow:mhigh
-                ipert = m1 - mlow + 1
-                nq = n * q
-                for dm in (1-ipert):(mpert-ipert)
-                    m2 = m1 + dm
-                    singfac2 = m2 - nq
-                    jpert = ipert + dm
-                    dmidx = dm + mpert
-                    iflat = block_offset + ipert + (jpert - 1) * mpert
-
-                    smats_flat[ipsi, iflat] = sband[dmidx]
-                    tmats_flat[ipsi, iflat] = tband[dmidx]
-                    xmats_flat[ipsi, iflat] = xband[dmidx]
-                    ymats_flat[ipsi, iflat] = yband1[dmidx] + im * singfac2 * yband2[dmidx]
-                    zmats_flat[ipsi, iflat] = zband1[dmidx] + im * (m2 * zband2[dmidx] + n * zband3[dmidx])
-                end
-            end
+    q_y = equil.profiles.q_spline.y
+    @inbounds for m in 0:(mpert-1)
+        col = m + 1
+        for ipsi in 1:mpsi
+            q = q_y[ipsi]
+            sband_mat[ipsi, col] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 1)
+            tband_mat[ipsi, col] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 2)
+            xband_mat[ipsi, col] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 3)
+            y1 = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 4)
+            y2 = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 5)
+            yband_mat[ipsi, col] = y1
+            yband_mat[ipsi, mpert + col] = y2
+            yband_mat[ipsi, 2 * mpert + col] = q * y2
+            zband_mat[ipsi, col] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 6)
+            zband_mat[ipsi, mpert + col] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 7)
+            zband_mat[ipsi, 2 * mpert + col] = Utilities.get_complex_coeff(fmodb_fc, ipsi, m, 8)
         end
     end
 
-    # Create CubicSeriesInterpolants over ψ
+    # Create half-band CubicSeriesInterpolants over ψ wrapped in KineticMetricBandInterp
     itp_opts = (; extrap=ExtendExtrap())
-    smats = cubic_interp(metric.xs, Series(smats_flat); itp_opts...)
-    tmats = cubic_interp(metric.xs, Series(tmats_flat); itp_opts...)
-    xmats = cubic_interp(metric.xs, Series(xmats_flat); itp_opts...)
-    ymats = cubic_interp(metric.xs, Series(ymats_flat); itp_opts...)
-    zmats = cubic_interp(metric.xs, Series(zmats_flat); itp_opts...)
+    smats = KineticMetricBandInterp(cubic_interp(metric.xs, Series(sband_mat); itp_opts...), _KINETIC_METRIC_TOEPLITZ, mpert, mlow, nlow, npert)
+    tmats = KineticMetricBandInterp(cubic_interp(metric.xs, Series(tband_mat); itp_opts...), _KINETIC_METRIC_TOEPLITZ, mpert, mlow, nlow, npert)
+    xmats = KineticMetricBandInterp(cubic_interp(metric.xs, Series(xband_mat); itp_opts...), _KINETIC_METRIC_TOEPLITZ, mpert, mlow, nlow, npert)
+    ymats = KineticMetricBandInterp(cubic_interp(metric.xs, Series(yband_mat); itp_opts...), _KINETIC_METRIC_Y, mpert, mlow, nlow, npert)
+    zmats = KineticMetricBandInterp(cubic_interp(metric.xs, Series(zband_mat); itp_opts...), _KINETIC_METRIC_Z, mpert, mlow, nlow, npert)
 
     return (; smats, tmats, xmats, ymats, zmats)
 end
 
 """
-    kinetic_metric_block(itp, psi, mpert, k) → Matrix{ComplexF64}
+    kinetic_metric_block(itp, psi, mpert, k; hint=nothing) → Matrix{ComplexF64}
 
 The mpert×mpert block `k` (toroidal mode n = nlow + k - 1) at ψ of a geometric-matrix
 interpolant from `build_kinetic_metric_matrices`.
 """
+function kinetic_metric_block(itp::KineticMetricBandInterp, psi::Real, mpert::Int, k::Int; hint=nothing)
+    mpert == itp.mpert || throw(DimensionMismatch("expected mpert=$(itp.mpert), got $mpert"))
+    1 <= k <= itp.npert || throw(BoundsError(1:itp.npert, k))
+    b = hint === nothing ? itp.bands(psi) : itp.bands(psi; hint=hint)
+    out = Matrix{ComplexF64}(undef, mpert, mpert)
+    _fill_kinetic_metric_block!(out, b, itp.kind, mpert, itp.mlow, itp.nlow + k - 1)
+    return out
+end
+
 function kinetic_metric_block(itp, psi::Real, mpert::Int, k::Int)
     v = itp(psi)
     n2 = mpert * mpert

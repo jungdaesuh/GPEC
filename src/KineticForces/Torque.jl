@@ -3,6 +3,24 @@ const SurfaceSeriesInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), Series(ze
 const SurfaceScalarInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), zeros(Float64, 5); bc=PeriodicBC()))
 
 """
+    SurfaceGeometry
+
+Species-independent equilibrium geometry at one ψ: the periodic θ-grid splines (`tspl`, `B_vpar`),
+decomposed field `bf`, bounce extrema, safety factor `q`, and inverse aspect ratio `epsr`.
+Shared across all species on a flux surface by [`_species_surface_state`](@ref).
+"""
+struct SurfaceGeometry
+    tspl::SurfaceSeriesInterp
+    B_vpar::SurfaceScalarInterp
+    bf::SurfaceBField
+    bmax::Float64
+    bmin::Float64
+    theta_bmax::Float64
+    q::Float64
+    epsr::Float64
+end
+
+"""
     SurfaceState
 
 Concrete per-surface setup shared by the torque and calculated-matrix paths. Returned by
@@ -32,7 +50,8 @@ end
     TorqueSurface
 
 Everything `tpsi!` needs at one ψ: the [`SurfaceState`](@ref), the perturbation Fourier modes,
-the geometric matrices (matrix path only) and the harmonic-free bounce geometry. Returned by
+the geometric matrices (matrix path only), the harmonic-free bounce geometry, and optional
+pre-batched per-harmonic `BounceData` for `ℓ ∈ -harmonics_nl:harmonics_nl`. Returned by
 [`_torque_surface`](@ref) and shared across the bounce harmonics of the surface.
 """
 struct TorqueSurface
@@ -60,6 +79,8 @@ struct TorqueSurface
     ymat_f::Union{Nothing,Matrix{ComplexF64}}
     zmat_f::Union{Nothing,Matrix{ComplexF64}}
     geometry::Union{Nothing,BounceGeometry}
+    harmonics::Union{Nothing,Vector{BounceData}}
+    harmonics_nl::Int
 end
 
 """
@@ -134,6 +155,11 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
             n_s, T_s, equil, intr)
 
     else  # :gar — fgar/tgar/pgar + all *mm matrix methods
+        bd = if surf isa TorqueSurface && surf.harmonics !== nothing && abs(l) <= surf.harmonics_nl
+            surf.harmonics[l + surf.harmonics_nl + 1]
+        else
+            nothing
+        end
         tpsi_var[] = calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec,
             nuk, intr.bo, bmax, bmin, n_s, T_s, mass, chrg,
             tspl, dbob_m_f, divx_m_f, divxfac, wdfac,
@@ -147,7 +173,8 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
             energy_atol=atol_energy, energy_rtol=rtol_energy,
             pitch_atol=atol_xlmda, pitch_rtol=rtol_xlmda,
             rex_override=rex_override, imx_override=imx_override,
-            bounce_geometry=surf isa TorqueSurface ? surf.geometry : get(surf, :geometry, nothing))
+            bounce_geometry=surf isa TorqueSurface ? surf.geometry : get(surf, :geometry, nothing),
+            bounce_data=bd)
     end
 
     return nothing
@@ -257,17 +284,21 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
     rex_override::Union{Nothing,Float64}=nothing,
     imx_override::Union{Nothing,Float64}=nothing,
     surface_field::Union{Nothing,SurfaceBField}=nothing,
-    bounce_geometry::Union{Nothing,BounceGeometry}=nothing)::ComplexF64
+    bounce_geometry::Union{Nothing,BounceGeometry}=nothing,
+    bounce_data::Union{Nothing,BounceData}=nothing)::ComplexF64
 
-    # Bounce-averaged quantities per pitch angle; the harmonic-free geometry is shared across ℓ when given.
-    bounce =
-        bounce_geometry === nothing ?
+    # Bounce-averaged quantities per pitch angle; reuse pre-batched BounceData or shared BounceGeometry when given.
+    bounce = if bounce_data !== nothing
+        bounce_data
+    elseif bounce_geometry === nothing
         compute_bounce_data(
             psi, n, l, q, bo, bmax, bmin, theta_bmax,
             tspl, B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f, divxfac, wdfac,
             mass, chrg, T_s, method;
-            nlmda, ntheta, smat, tmat, xmat, ymat, zmat, surface_field) :
+            nlmda, ntheta, smat, tmat, xmat, ymat, zmat, surface_field)
+    else
         bounce_harmonic(bounce_geometry, l, n, q, ro, mpert; smat, tmat, xmat, ymat, zmat)
+    end
 
     if bounce.nlmda == 0
         return ComplexF64(0.0, 0.0)
@@ -419,27 +450,14 @@ end
 
 
 """
-    _setup_surface_state(psi, zi, mi, electron, equil, intr, kinetic_profiles) → SurfaceState
+    _setup_surface_geometry(psi, equil, intr) → SurfaceGeometry
 
-Per-surface setup shared by the torque and calculated-matrix paths: θ-grid sampling of B and
-the Jacobian, the periodic fits (`tspl`, `B_vpar`) and the decomposed field `bf`, bounce
-extrema, flux-function values and the diamagnetic/drift frequencies. Nothing here depends on
-the toroidal mode or the bounce harmonic, so one bundle serves every (n, ℓ) at a ψ. Reads `intr`
-only (own θ buffers and search hints), so surfaces of different ψ may be built concurrently.
+Species-independent equilibrium setup at one ψ: θ-grid sampling of B and the Jacobian,
+periodic fits (`tspl`, `B_vpar`), decomposed field `bf`, bounce extrema, `q`, and `epsr`.
 """
-function _setup_surface_state(
-    psi::Float64, zi::Int, mi::Int,
-    electron::Bool, equil, intr::KineticForcesInternal,
-    kinetic_profiles::Equilibrium.KineticProfileSplines
-)
-    if electron
-        chrg = -1 * e
-        mass = me
-    else
-        chrg = zi * e
-        mass = mi * mp
-    end
-
+function _setup_surface_geometry(
+    psi::Float64, equil, intr::KineticForcesInternal
+)::SurfaceGeometry
     mthsurf_local = intr.mthsurf
     xs = intr.tpsi_xs
     B_vals = Vector{Float64}(undef, mthsurf_local + 1)
@@ -506,24 +524,6 @@ function _setup_surface_state(
     end
 
     q = equil.profiles.q_spline(psi)
-    if electron
-        n_s = kinetic_profiles.ne_spline(psi)
-        T_s = kinetic_profiles.Te_spline(psi)
-        dn_s_dpsi = kinetic_profiles.ne_deriv(psi)
-        dT_s_dpsi = kinetic_profiles.Te_deriv(psi)
-        nu_s = kinetic_profiles.nue_spline(psi)
-    else
-        n_s = kinetic_profiles.ni_spline(psi)
-        T_s = kinetic_profiles.Ti_spline(psi)
-        dn_s_dpsi = kinetic_profiles.ni_deriv(psi)
-        dT_s_dpsi = kinetic_profiles.Ti_deriv(psi)
-        nu_s = kinetic_profiles.nui_spline(psi)
-    end
-    welec = kinetic_profiles.omegaE_spline(psi)
-
-    wdian = -twopi * T_s * dn_s_dpsi / (chrg * intr.chi1 * n_s)
-    wdiat = -twopi * dT_s_dpsi / (chrg * intr.chi1)
-    nuk = nu_s
 
     rsquared_bmin = equil.rzphi_rsquared((psi, theta_bmin))
     rsquared_bmin > 0 ||
@@ -536,27 +536,84 @@ function _setup_surface_state(
     # Cells and stationary points of B(θ), reused by every λ of every harmonic.
     bf = _surface_b_field(B_vpar)
 
+    return SurfaceGeometry(tspl, B_vpar, bf, bmax, bmin, theta_bmax, q, epsr)
+end
+
+"""
+    _species_surface_state(geom::SurfaceGeometry, psi, zi, mi, electron, intr, kinetic_profiles) → SurfaceState
+
+Combine prebuilt species-independent [`SurfaceGeometry`](@ref) with species-specific kinetic
+profiles and diamagnetic/drift frequencies at ψ.
+"""
+function _species_surface_state(
+    geom::SurfaceGeometry, psi::Float64, zi::Int, mi::Int,
+    electron::Bool, intr::KineticForcesInternal,
+    kinetic_profiles::Equilibrium.KineticProfileSplines
+)::SurfaceState
+    if electron
+        chrg = -1 * e
+        mass = me
+        n_s = kinetic_profiles.ne_spline(psi)
+        T_s = kinetic_profiles.Te_spline(psi)
+        dn_s_dpsi = kinetic_profiles.ne_deriv(psi)
+        dT_s_dpsi = kinetic_profiles.Te_deriv(psi)
+        nu_s = kinetic_profiles.nue_spline(psi)
+    else
+        chrg = zi * e
+        mass = mi * mp
+        n_s = kinetic_profiles.ni_spline(psi)
+        T_s = kinetic_profiles.Ti_spline(psi)
+        dn_s_dpsi = kinetic_profiles.ni_deriv(psi)
+        dT_s_dpsi = kinetic_profiles.Ti_deriv(psi)
+        nu_s = kinetic_profiles.nui_spline(psi)
+    end
+    welec = kinetic_profiles.omegaE_spline(psi)
+
+    wdian = -twopi * T_s * dn_s_dpsi / (chrg * intr.chi1 * n_s)
+    wdiat = -twopi * dT_s_dpsi / (chrg * intr.chi1)
+    nuk = nu_s
+
     return SurfaceState(
         chrg, mass,
-        tspl, B_vpar, bf, bmax, bmin, theta_bmax,
-        q, n_s, T_s, welec,
+        geom.tspl, geom.B_vpar, geom.bf, geom.bmax, geom.bmin, geom.theta_bmax,
+        geom.q, n_s, T_s, welec,
         wdian, wdiat, nuk,
-        epsr
+        geom.epsr
     )
 end
 
 """
+    _setup_surface_state(psi, zi, mi, electron, equil, intr, kinetic_profiles) → SurfaceState
+
+Per-surface setup shared by the torque and calculated-matrix paths: θ-grid sampling of B and
+the Jacobian, the periodic fits (`tspl`, `B_vpar`) and the decomposed field `bf`, bounce
+extrema, flux-function values and the diamagnetic/drift frequencies. Nothing here depends on
+the toroidal mode or the bounce harmonic, so one bundle serves every (n, ℓ) at a ψ. Reads `intr`
+only (own θ buffers and search hints), so surfaces of different ψ may be built concurrently.
+"""
+function _setup_surface_state(
+    psi::Float64, zi::Int, mi::Int,
+    electron::Bool, equil, intr::KineticForcesInternal,
+    kinetic_profiles::Equilibrium.KineticProfileSplines
+)
+    geom = _setup_surface_geometry(psi, equil, intr)
+    return _species_surface_state(geom, psi, zi, mi, electron, intr, kinetic_profiles)
+end
+
+"""
     _torque_surface(psi, zi, mi, electron, method, equil, intr, kinetic_profiles;
-                    need_matrices=false, n=nothing, wdfac=1.0, divxfac=1.0) → TorqueSurface
+                    need_matrices=false, n=nothing, nl=nothing, wdfac=1.0, divxfac=1.0) → TorqueSurface
 
 `_setup_surface_state` plus the perturbation modes and, when `need_matrices`, the geometric
 matrices at ψ: everything `tpsi!` needs before its method dispatch. With the toroidal mode `n`
-given, a GAR-family method also gets its harmonic-free bounce geometry (`geometry`), shared by
-every bounce harmonic of the surface; otherwise `geometry` is `nothing`. Reads `intr` only.
+given, a GAR-family method also gets its harmonic-free bounce geometry (`geometry`), and when
+`nl` is given, all `2*nl + 1` harmonics precomputed in one batched `bounce_harmonics` pass.
+Reads `intr` only.
 """
 function _torque_surface(psi::Float64, zi::Int, mi::Int, electron::Bool, method::String,
     equil, intr::KineticForcesInternal, kinetic_profiles::Equilibrium.KineticProfileSplines;
-    need_matrices::Bool=false, n::Union{Nothing,Int}=nothing, wdfac::Float64=1.0, divxfac::Float64=1.0)
+    need_matrices::Bool=false, n::Union{Nothing,Int}=nothing, nl::Union{Nothing,Int}=nothing,
+    wdfac::Float64=1.0, divxfac::Float64=1.0)
     state = _setup_surface_state(psi, zi, mi, electron, equil, intr, kinetic_profiles)
 
     # Matrix-only methods build their operator from the geometric matrices; dbob_m / divx_m
@@ -589,11 +646,20 @@ function _torque_surface(psi::Float64, zi::Int, mi::Int, electron::Bool, method:
         nothing
     end
 
+    harmonics = if nl !== nothing && geometry !== nothing
+        bounce_harmonics(geometry, nl, n, state.q, intr.ro, intr.mpert;
+            smat=smat_f, tmat=tmat_f, xmat=xmat_f, ymat=ymat_f, zmat=zmat_f)
+    else
+        nothing
+    end
+    harmonics_nl = harmonics === nothing ? -1 : nl
+
     return TorqueSurface(
         state.chrg, state.mass, state.tspl, state.B_vpar, state.bf,
         state.bmax, state.bmin, state.theta_bmax, state.q, state.n_s, state.T_s,
         state.welec, state.wdian, state.wdiat, state.nuk, state.epsr,
-        dbob_m_f, divx_m_f, smat_f, tmat_f, xmat_f, ymat_f, zmat_f, geometry)
+        dbob_m_f, divx_m_f, smat_f, tmat_f, xmat_f, ymat_f, zmat_f, geometry,
+        harmonics, harmonics_nl)
 end
 
 """
@@ -613,70 +679,45 @@ end
 
 
 """
-    kinetic_energy_matrices_for_euler_lagrange!(kwmat, ktmat, state, psi, n, l, wdfac, intr;
-                                                kwargs...) → nothing
+    _ScaledSpeciesFbnce{F,C}
 
-Compute the six kinetic Euler-Lagrange coefficient matrices (A, B, C, D, E, H) of Logan 2015
-Eqs 7.30–7.35 at one (ψ, n, ℓ) into pre-allocated `kwmat[mpert, mpert, 6]` (fwmm half, Fortran
-rex=0, imx=1) and `ktmat[mpert, mpert, 6]` (ftmm half, rex=1, imx=0). One energy integration per
-(λ, E) via `integrate_pitch_gar_quadgk_wt` yields both halves. The upper-triangle-stored A/D/H
-blocks mirror as Hermitian in `kwmat` (`kwmat[j,i] = conj(kwmat[i,j])`) and anti-Hermitian in
-`ktmat` (`ktmat[j,i] = -conj(ktmat[i,j])`).
+Thin species-scaling wrapper over a shared species-independent `CubicSeriesInterpolant` `base`
+whose columns `1:2` store normalized `(wbbar, wdbar)` and columns `3:end` store normalized
+`wmats_vs_lambda`. Scales `(wb, wd)` linearly by `(bhat, dhat)` on evaluation so multi-species
+runs build the `nqty_matrix`-column cubic spline once per `(ψ, n, ℓ)` instead of once per species.
 """
-function kinetic_energy_matrices_for_euler_lagrange!(
-    kwmat::Array{ComplexF64,3},
-    ktmat::Array{ComplexF64,3},
-    state::Union{SurfaceState,NamedTuple},
-    psi::Float64, n::Int, l::Int, wdfac::Float64,
-    intr::KineticForcesInternal;
-    nlmda::Int=128, ntheta::Int=128,
-    nutype::String="harmonic", f0type::String="maxwellian",
-    nufac::Float64=1.0,
-    energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
-    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6,
-    geometry::Union{Nothing,BounceGeometry}=nothing
-)
-    mpert = intr.mpert
-    mfac = intr.mfac
-    chi1 = intr.chi1
-    ro = intr.ro
-    bo = intr.bo
+struct _ScaledSpeciesFbnce{F,C}
+    base::F
+    cache::C
+    bhat::Float64
+    dhat::Float64
+end
 
-    # Geometric matrices of this n at this ψ
-    k = n - intr.nlow + 1
-    smat_f = ForceFreeStates.kinetic_metric_block(intr.smats, psi, mpert, k)
-    tmat_f = ForceFreeStates.kinetic_metric_block(intr.tmats, psi, mpert, k)
-    xmat_f = ForceFreeStates.kinetic_metric_block(intr.xmats, psi, mpert, k)
-    ymat_f = ForceFreeStates.kinetic_metric_block(intr.ymats, psi, mpert, k)
-    zmat_f = ForceFreeStates.kinetic_metric_block(intr.zmats, psi, mpert, k)
+_ScaledSpeciesFbnce(base, bhat::Float64, dhat::Float64) =
+    _ScaledSpeciesFbnce(base, base.cache, bhat, dhat)
 
-    # Matrix-only path: dbob/divx perturbation coefficients are not used
-    # (compute_bounce_data folds them into the scalar dJdJ we discard).
-    dbob_m_f = zeros(ComplexF64, mpert)
-    divx_m_f = zeros(ComplexF64, mpert)
-
-    bounce =
-        geometry === nothing ?
-        compute_bounce_data(
-            psi, n, l, state.q, bo, state.bmax, state.bmin, state.theta_bmax,
-            state.tspl, state.B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f, 1.0, wdfac,
-            state.mass, state.chrg, state.T_s, "fwmm";
-            nlmda, ntheta, smat=smat_f, tmat=tmat_f, xmat=xmat_f, ymat=ymat_f, zmat=zmat_f,
-            surface_field=state.bf) :
-        bounce_harmonic(geometry, l, n, state.q, ro, mpert; smat=smat_f, tmat=tmat_f, xmat=xmat_f, ymat=ymat_f, zmat=zmat_f)
-
-    if bounce.nlmda == 0
-        fill!(kwmat, 0)
-        fill!(ktmat, 0)
-        return nothing
+@inline function (s::_ScaledSpeciesFbnce)(out::Vector{ComplexF64}, lambda::Float64; hint)
+    s.base(out, lambda; hint=hint)
+    @inbounds begin
+        out[1] *= s.bhat
+        out[2] *= s.dhat
     end
+    return out
+end
 
-    # Pack wb, wd and the matrix block (no scalar slot); complex because B/C/E carry genuine phase.
+function _build_matrix_fbnce(bounce::BounceData, mpert::Int;
+    use_bar::Bool=false,
+    wbbar::Union{Nothing,Vector{Float64}}=nothing,
+    wdbar::Union{Nothing,Vector{Float64}}=nothing)
     nqty = nqty_matrix(mpert)
     fbnce_data = Matrix{ComplexF64}(undef, bounce.nlmda, 2 + nqty)
-    fbnce_data[:, 1] .= bounce.wb
-    fbnce_data[:, 2] .= bounce.wd
-    # wmats_vs_lambda is already (nlmda, nqty) in the packed layout.
+    if use_bar
+        fbnce_data[:, 1] .= wbbar
+        fbnce_data[:, 2] .= wdbar
+    else
+        fbnce_data[:, 1] .= bounce.wb
+        fbnce_data[:, 2] .= bounce.wd
+    end
     fbnce_data[:, 3:end] .= bounce.wmats_vs_lambda
 
     # Column-wise median normalization for numerical stability. `med_buf` avoids one
@@ -697,6 +738,27 @@ function kinetic_energy_matrices_for_euler_lagrange!(
 
     # CubicFit endpoint BC matches the extrap fit.
     fbnce = cubic_interp(bounce.lambda, Series(fbnce_data); bc=CubicFit())
+    return fbnce, fbnce_norm
+end
+
+function _kinetic_matrices_from_fbnce!(
+    kwmat::Array{ComplexF64,3},
+    ktmat::Array{ComplexF64,3},
+    fbnce,
+    fbnce_norm::Vector{Float64},
+    state::Union{SurfaceState,NamedTuple},
+    psi::Float64, n::Int, l::Int,
+    intr::KineticForcesInternal;
+    nutype::String="harmonic", f0type::String="maxwellian",
+    nufac::Float64=1.0,
+    energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
+    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
+)
+    mpert = intr.mpert
+    chi1 = intr.chi1
+    ro = intr.ro
+    bo = intr.bo
+    nqty = length(fbnce_norm)
 
     # One energy sweep per (λ, E) gives both halves, packed as [wmm | tmm], each length nqty.
     lxint = integrate_pitch_gar_quadgk_wt(
@@ -757,6 +819,81 @@ function kinetic_energy_matrices_for_euler_lagrange!(
     return nothing
 end
 
+"""
+    kinetic_energy_matrices_for_euler_lagrange!(kwmat, ktmat, state, psi, n, l, wdfac, intr;
+                                                kwargs...) → nothing
+
+Compute the six kinetic Euler-Lagrange coefficient matrices (A, B, C, D, E, H) of Logan 2015
+Eqs 7.30–7.35 at one (ψ, n, ℓ) into pre-allocated `kwmat[mpert, mpert, 6]` (fwmm half, Fortran
+rex=0, imx=1) and `ktmat[mpert, mpert, 6]` (ftmm half, rex=1, imx=0). One energy integration per
+(λ, E) via `integrate_pitch_gar_quadgk_wt` yields both halves. The upper-triangle-stored A/D/H
+blocks mirror as Hermitian in `kwmat` (`kwmat[j,i] = conj(kwmat[i,j])`) and anti-Hermitian in
+`ktmat` (`ktmat[j,i] = -conj(ktmat[i,j])`).
+"""
+function kinetic_energy_matrices_for_euler_lagrange!(
+    kwmat::Array{ComplexF64,3},
+    ktmat::Array{ComplexF64,3},
+    state::Union{SurfaceState,NamedTuple},
+    psi::Float64, n::Int, l::Int, wdfac::Float64,
+    intr::KineticForcesInternal;
+    nlmda::Int=128, ntheta::Int=128,
+    nutype::String="harmonic", f0type::String="maxwellian",
+    nufac::Float64=1.0,
+    energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
+    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6,
+    geometry::Union{Nothing,BounceGeometry}=nothing,
+    bounce_data::Union{Nothing,BounceData}=nothing,
+    smat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    tmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    xmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    ymat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    zmat::Union{Nothing,Matrix{ComplexF64}}=nothing
+)
+    mpert = intr.mpert
+    mfac = intr.mfac
+    chi1 = intr.chi1
+    ro = intr.ro
+    bo = intr.bo
+
+    bounce = if bounce_data !== nothing
+        bounce_data
+    else
+        # Geometric matrices of this n at this ψ (reused when hoisted by caller)
+        k = n - intr.nlow + 1
+        smat_f = smat === nothing ? ForceFreeStates.kinetic_metric_block(intr.smats, psi, mpert, k) : smat
+        tmat_f = tmat === nothing ? ForceFreeStates.kinetic_metric_block(intr.tmats, psi, mpert, k) : tmat
+        xmat_f = xmat === nothing ? ForceFreeStates.kinetic_metric_block(intr.xmats, psi, mpert, k) : xmat
+        ymat_f = ymat === nothing ? ForceFreeStates.kinetic_metric_block(intr.ymats, psi, mpert, k) : ymat
+        zmat_f = zmat === nothing ? ForceFreeStates.kinetic_metric_block(intr.zmats, psi, mpert, k) : zmat
+
+        if geometry === nothing
+            # Matrix-only path: dbob/divx perturbation coefficients are not used
+            # (compute_bounce_data folds them into the scalar dJdJ we discard).
+            dbob_m_f = zeros(ComplexF64, mpert)
+            divx_m_f = zeros(ComplexF64, mpert)
+            compute_bounce_data(
+                psi, n, l, state.q, bo, state.bmax, state.bmin, state.theta_bmax,
+                state.tspl, state.B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f, 1.0, wdfac,
+                state.mass, state.chrg, state.T_s, "fwmm";
+                nlmda, ntheta, smat=smat_f, tmat=tmat_f, xmat=xmat_f, ymat=ymat_f, zmat=zmat_f,
+                surface_field=state.bf)
+        else
+            bounce_harmonic(geometry, l, n, state.q, ro, mpert; smat=smat_f, tmat=tmat_f, xmat=xmat_f, ymat=ymat_f, zmat=zmat_f)
+        end
+    end
+
+    if bounce.nlmda == 0
+        fill!(kwmat, 0)
+        fill!(ktmat, 0)
+        return nothing
+    end
+
+    fbnce, fbnce_norm = _build_matrix_fbnce(bounce, mpert)
+    return _kinetic_matrices_from_fbnce!(
+        kwmat, ktmat, fbnce, fbnce_norm, state, psi, n, l, intr;
+        nutype, f0type, nufac, energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+end
+
 
 """
     compute_kinetic_matrices_at_psi!(kwmat, ktmat, psi, n, l, zi, mi,
@@ -793,7 +930,13 @@ function compute_kinetic_matrices_at_psi!(
     atol_x::Float64=NaN, rtol_x::Float64=NaN,
     nested_tolerance_margin::Float64=1e-2,
     state::Union{Nothing,SurfaceState,NamedTuple}=nothing,
-    geometry::Union{Nothing,BounceGeometry}=nothing)
+    geometry::Union{Nothing,BounceGeometry}=nothing,
+    bounce_data::Union{Nothing,BounceData}=nothing,
+    smat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    tmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    xmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    ymat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    zmat::Union{Nothing,Matrix{ComplexF64}}=nothing)
 
     # Bypass ψ > 1 (no kinetic contribution outside plasma)
     if psi > 1
@@ -813,7 +956,8 @@ function compute_kinetic_matrices_at_psi!(
         kwmat, ktmat, surf, psi, n, l, wdfac, intr;
         nutype, f0type, nufac,
         energy_atol=atol_energy, energy_rtol=rtol_energy,
-        pitch_atol=atol_xlmda, pitch_rtol=rtol_xlmda, geometry)
+        pitch_atol=atol_xlmda, pitch_rtol=rtol_xlmda,
+        geometry, bounce_data, smat, tmat, xmat, ymat, zmat)
 
     return nothing
 end

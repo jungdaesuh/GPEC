@@ -105,15 +105,16 @@ function integrate_psi_quadgk(
     end
     psi_c > 0 && @info "Kinetic axis-validity suppression in ψ torque quadrature: domain starts at psi_c=$(round(psi_c; sigdigits=3))"
 
-    # Each batch is threaded in two passes, `chunk` nodes at a time: per-node surface setup, then every
-    # (node, ℓ) pitch quadrature. Harmonics are reduced in fixed ℓ order, so the sum is independent of
-    # thread count. `:static` keeps the threadid()-indexed slots sound; never nest it.
+    # Each batch is threaded in two passes, `chunk` nodes at a time: per-node surface setup
+    # (including batched ±ℓ bounce harmonics), then every (node, ℓ) pitch quadrature. Harmonics
+    # are reduced in fixed ℓ order, so the sum is independent of thread count. `:greedy` with a
+    # checked-out scratch pool avoids both threadid() indexing and static-partition barrier stalls.
     nharm = 1 + 2 * nl
     rtol_pitch = torque_pitch_rtol(ctrl)
-    nth = Threads.maxthreadid()
+    nth = Threads.nthreads()
     chunk = is_matrix_method ? nth : 2 * nth
-    thread_tpsi = [Ref{ComplexF64}(0.0im) for _ in 1:nth]
-    thread_wtw = is_matrix_method ? [zeros(ComplexF64, mpert, mpert, 6) for _ in 1:nth] : nothing
+    tpsi_pool_lock = ReentrantLock()
+    tpsi_pool = [Ref{ComplexF64}(0.0im) for _ in 1:nth]
 
     logged_psi = Float64[]
     logged_dtdpsi = ComplexF64[]
@@ -126,28 +127,30 @@ function integrate_psi_quadgk(
             nc = length(idx)
 
             surfaces = Vector{TorqueSurface}(undef, nc)
-            Threads.@threads :static for j in 1:nc
+            Threads.@threads :greedy for j in 1:nc
                 surfaces[j] = _torque_surface(Float64(x[idx[j]]), zi, mi, electron, method, equil, intr, kinetic_profiles;
-                    need_matrices=is_matrix_method, n, wdfac, divxfac)
+                    need_matrices=is_matrix_method, n, nl, wdfac, divxfac)
             end
 
             harm_vals = Matrix{ComplexF64}(undef, nharm, nc)
             harm_elems = is_matrix_method ? [zeros(ComplexF64, mpert, mpert, 6) for _ in 1:nharm, _ in 1:nc] : nothing
-            Threads.@threads :static for item in 1:(nc*nharm)
+            Threads.@threads :greedy for item in 1:(nc*nharm)
                 j, ell_idx = divrem(item - 1, nharm) .+ 1
-                tid = Threads.threadid()
                 l = ell_idx - 1 - nl
-                w = is_matrix_method ? thread_wtw[tid] : nothing
-                is_matrix_method && fill!(w, 0)
-                tpsi!(thread_tpsi[tid], Float64(x[idx[j]]), n, l, zi, mi, wdfac, divxfac,
-                    electron, method, equil, intr, kinetic_profiles;
-                    op_wmats=w, surface=surfaces[j],
-                    nutype=ctrl.nutype, f0type=ctrl.f0type, nufac=ctrl.collisionality_factor,
-                    atol_xlmda=ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
-                    atol_x=ctrl.atol_x, rtol_x=ctrl.rtol_x,
-                    nested_tolerance_margin=ctrl.nested_tolerance_margin)
-                harm_vals[ell_idx, j] = thread_tpsi[tid][]
-                is_matrix_method && (harm_elems[ell_idx, j] .= w)
+                w = is_matrix_method ? harm_elems[ell_idx, j] : nothing
+                tpsi_ref = @lock tpsi_pool_lock (isempty(tpsi_pool) ? Ref{ComplexF64}(0.0im) : pop!(tpsi_pool))
+                try
+                    tpsi!(tpsi_ref, Float64(x[idx[j]]), n, l, zi, mi, wdfac, divxfac,
+                        electron, method, equil, intr, kinetic_profiles;
+                        op_wmats=w, surface=surfaces[j],
+                        nutype=ctrl.nutype, f0type=ctrl.f0type, nufac=ctrl.collisionality_factor,
+                        atol_xlmda=ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
+                        atol_x=ctrl.atol_x, rtol_x=ctrl.rtol_x,
+                        nested_tolerance_margin=ctrl.nested_tolerance_margin)
+                    harm_vals[ell_idx, j] = tpsi_ref[]
+                finally
+                    @lock tpsi_pool_lock push!(tpsi_pool, tpsi_ref)
+                end
             end
 
             for j in 1:nc

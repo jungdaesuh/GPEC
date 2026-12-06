@@ -7,6 +7,20 @@ the force-balance problem's `kinetic` source is a `KineticForcesControl` (via th
 `calculated_source` callback injected by the force-balance solve).
 """
 
+struct _CKMTaskScratch
+    full_w::Array{ComplexF64,3}
+    full_t::Array{ComplexF64,3}
+    block_w::Array{ComplexF64,3}
+    block_t::Array{ComplexF64,3}
+end
+
+_CKMTaskScratch(mpert::Int) = _CKMTaskScratch(
+    zeros(ComplexF64, mpert, mpert, 6),
+    zeros(ComplexF64, mpert, mpert, 6),
+    zeros(ComplexF64, mpert, mpert, 6),
+    zeros(ComplexF64, mpert, mpert, 6)
+)
+
 """
     compute_calculated_kinetic_matrices(ffs_ctrl, equil, ffs_intr, metric, mats;
                                         kf_ctrl=KineticForcesControl(), kinetic_profiles,
@@ -86,22 +100,22 @@ function compute_calculated_kinetic_matrices(
     kf_intr.ymats = geom_mats.ymats
     kf_intr.zmats = geom_mats.zmats
 
-    # Loop over flux surfaces and n-blocks, accumulating bounce harmonics into
-    # per-n blocks placed on the diagonal of the full np×np block-diagonal matrix.
-    # The ψ-loop is embarrassingly parallel: each iteration writes its own ipsi row of
-    # kw_flat/kt_flat, and the kernel only reads kf_intr, so it is shared across threads.
+    # Loop over flux surfaces, n-blocks, and bounce harmonics, sharing the species-independent
+    # surface geometry, geometric-matrix blocks, bounce geometry, harmonic outer products, and
+    # fbnce spline across all species. The ψ-loop is embarrassingly parallel: each iteration
+    # writes its own ipsi row of kw_flat/kt_flat using a checked-out task scratch buffer.
     nl = kf_ctrl.bounce_harmonic_max
+    nharm = 2 * nl + 1
     rtol_pitch = matrix_pitch_rtol(kf_ctrl)
-    nthreads = Threads.maxthreadid()
-    thread_full_w = [zeros(ComplexF64, mpert, mpert, 6) for _ in 1:nthreads]
-    thread_full_t = [zeros(ComplexF64, mpert, mpert, 6) for _ in 1:nthreads]
-    thread_block_w = [zeros(ComplexF64, mpert, mpert, 6) for _ in 1:nthreads]
-    thread_block_t = [zeros(ComplexF64, mpert, mpert, 6) for _ in 1:nthreads]
+    atol_energy = isnan(kf_ctrl.atol_x) ? kf_ctrl.nested_tolerance_margin * kf_ctrl.atol_pitch : kf_ctrl.atol_x
+    rtol_energy = isnan(kf_ctrl.rtol_x) ? kf_ctrl.nested_tolerance_margin * rtol_pitch : kf_ctrl.rtol_x
 
-    # Species summed into the matrices (additive over species): the resolved set, else the main ion alone.
+    # Concrete vector of species summed into the matrices (additive over species).
     splist = species === nothing ?
-             [Equilibrium.ResolvedNTVSpecies(main_ion(equil)..., kf_ctrl.electron, "single", kinetic_profiles)] : species
-
+             Equilibrium.ResolvedNTVSpecies[Equilibrium.ResolvedNTVSpecies(main_ion(equil)..., kf_ctrl.electron, "single", kinetic_profiles)] :
+             collect(Equilibrium.ResolvedNTVSpecies, species)
+    isempty(splist) && return kw_flat, kt_flat
+    multi_sp = length(splist) > 1
 
     # Near-axis validity envelope: suppresses the drift-kinetic increments where the zero-orbit-width
     # ordering fails (kernel evaluation skipped where it is 0). The same real scalar must scale kw and
@@ -116,56 +130,89 @@ function compute_calculated_kinetic_matrices(
         end
     end
 
-    for sp in splist
-        # Hoisted per-species scalars: the closure then captures concrete values, not a
-        # union-typed `sp` (the ternary above mixes the resolved vector with the fallback).
-        z_s, m_s, el_s, prof_s = sp.z, sp.m, sp.electron, sp.profiles
-        # :static pins one task per thread so the threadid() buffer indexing below is sound
-        # (dynamic scheduling may migrate tasks at yield points, silently sharing buffers).
-        # BLAS is pinned to one thread for the whole batch so the small per-ψ products do
-        # not oversubscribe when OPENBLAS_NUM_THREADS is unset.
-        Utilities.with_blas_threads(1) do
-            Threads.@threads :static for ipsi in 1:mpsi
-                tid = Threads.threadid()
-                full_w = thread_full_w[tid]
-                full_t = thread_full_t[tid]
-                block_w = thread_block_w[tid]
-                block_t = thread_block_t[tid]
-                psi = xs[ipsi]
-                env[ipsi] == 0.0 && continue   # inside the near-axis validity band: kernel skipped
-                # (n, ℓ)-independent surface setup, built once per ψ.
-                state = _setup_surface_state(psi, z_s, m_s, el_s, equil, kf_intr, prof_s)
+    nthreads = Threads.nthreads()
+    scratch_lock = ReentrantLock()
+    scratch_pool = [_CKMTaskScratch(mpert) for _ in 1:nthreads]
+
+    # BLAS is pinned to one thread for the whole batch so the small per-ψ products do
+    # not oversubscribe when OPENBLAS_NUM_THREADS is unset.
+    Utilities.with_blas_threads(1) do
+        Threads.@threads :greedy for ipsi in 1:mpsi
+            psi = xs[ipsi]
+            (env[ipsi] == 0.0 || psi > 1.0) && continue   # outside plasma or inside near-axis validity band
+            scr = @lock scratch_lock (isempty(scratch_pool) ? _CKMTaskScratch(mpert) : pop!(scratch_pool))
+            try
+                full_w = scr.full_w
+                full_t = scr.full_t
+                block_w = scr.block_w
+                block_t = scr.block_t
+
+                # Species-independent surface geometry built once per ψ; lightweight scalar profiles per species.
+                surf_geom = _setup_surface_geometry(psi, equil, kf_intr)
+                sp_states = SurfaceState[
+                    _species_surface_state(surf_geom, psi, sp.z, sp.m, sp.electron, kf_intr, sp.profiles)
+                    for sp in splist
+                ]
+
                 for in_idx in 1:npert
                     n = ffs_intr.nlow + in_idx - 1
                     fill!(full_w, 0)
                     fill!(full_t, 0)
-                    # The bounce geometry depends on (ψ, n) only; the harmonics share it.
-                    geometry = _matrix_bounce_geometry(state, psi, n, kf_ctrl.magnetic_drift_factor, kf_intr)
-                    for ell in -nl:nl
-                        fill!(block_w, 0)
-                        fill!(block_t, 0)
-                        compute_kinetic_matrices_at_psi!(
-                            block_w, block_t, psi, n, ell,
-                            z_s, m_s, kf_ctrl.magnetic_drift_factor,
-                            el_s, equil, kf_intr, prof_s;
-                            nutype=kf_ctrl.nutype, f0type=kf_ctrl.f0type, nufac=kf_ctrl.collisionality_factor,
-                            atol_xlmda=kf_ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
-                            atol_x=kf_ctrl.atol_x, rtol_x=kf_ctrl.rtol_x,
-                            nested_tolerance_margin=kf_ctrl.nested_tolerance_margin,
-                            state, geometry
-                        )
-                        full_w .+= block_w
-                        full_t .+= block_t
+
+                    # Hoist the geometric metric blocks, bounce geometry, and batched ±ℓ harmonics
+                    # out of both the harmonic and species loops (all are species-independent).
+                    smat_f = ForceFreeStates.kinetic_metric_block(kf_intr.smats, psi, mpert, in_idx)
+                    tmat_f = ForceFreeStates.kinetic_metric_block(kf_intr.tmats, psi, mpert, in_idx)
+                    xmat_f = ForceFreeStates.kinetic_metric_block(kf_intr.xmats, psi, mpert, in_idx)
+                    ymat_f = ForceFreeStates.kinetic_metric_block(kf_intr.ymats, psi, mpert, in_idx)
+                    zmat_f = ForceFreeStates.kinetic_metric_block(kf_intr.zmats, psi, mpert, in_idx)
+
+                    geometry = _matrix_bounce_geometry(sp_states[1], psi, n, kf_ctrl.magnetic_drift_factor, kf_intr)
+                    harmonics = bounce_harmonics(geometry, nl, n, surf_geom.q, kf_intr.ro, mpert;
+                        smat=smat_f, tmat=tmat_f, xmat=xmat_f, ymat=ymat_f, zmat=zmat_f)
+
+                    for ell_idx in 1:nharm
+                        ell = ell_idx - 1 - nl
+                        bd = harmonics[ell_idx]
+                        bd.nlmda == 0 && continue
+                        fbnce_base, fbnce_norm = _build_matrix_fbnce(bd, mpert;
+                            use_bar=multi_sp, wbbar=geometry.wbbar, wdbar=geometry.wdbar)
+
+                        for sp_idx in eachindex(sp_states)
+                            st = sp_states[sp_idx]
+                            fbnce_sp = if multi_sp
+                                bhat_s = sqrt(2 * st.T_s / st.mass) / kf_intr.ro
+                                dhat_s = (st.T_s / st.chrg) / (kf_intr.bo * kf_intr.ro^2)
+                                _ScaledSpeciesFbnce(fbnce_base, bhat_s, dhat_s)
+                            else
+                                fbnce_base
+                            end
+                            fill!(block_w, 0)
+                            fill!(block_t, 0)
+                            _kinetic_matrices_from_fbnce!(
+                                block_w, block_t, fbnce_sp, fbnce_norm,
+                                st, psi, n, ell, kf_intr;
+                                nutype=kf_ctrl.nutype, f0type=kf_ctrl.f0type,
+                                nufac=kf_ctrl.collisionality_factor,
+                                energy_atol=atol_energy, energy_rtol=rtol_energy,
+                                pitch_atol=kf_ctrl.atol_pitch, pitch_rtol=rtol_pitch
+                            )
+                            full_w .+= block_w
+                            full_t .+= block_t
+                        end
                     end
 
                     # Place the n-block on the diagonal of the full np×np matrix and accumulate.
                     row_offset = (in_idx - 1) * mpert
-                    for k in 1:6, j in 1:mpert, i in 1:mpert
+                    ev = env[ipsi]
+                    @inbounds for k in 1:6, j in 1:mpert, i in 1:mpert
                         idx = (row_offset + j - 1) * np + (row_offset + i)
-                        kw_flat[ipsi, idx, k] += env[ipsi] * full_w[i, j, k]
-                        kt_flat[ipsi, idx, k] += env[ipsi] * full_t[i, j, k]
+                        kw_flat[ipsi, idx, k] += ev * full_w[i, j, k]
+                        kt_flat[ipsi, idx, k] += ev * full_t[i, j, k]
                     end
                 end
+            finally
+                @lock scratch_lock push!(scratch_pool, scr)
             end
         end
     end

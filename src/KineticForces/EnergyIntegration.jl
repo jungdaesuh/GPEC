@@ -441,12 +441,12 @@ end
 """
     _fast_exp_neg(x::Float64) → Float64
 
-Cody–Waite degree-13 polynomial approximation of `exp(-x)` on `[0, 700]`.  The argument
-reduction `x = k·ln2 + r` uses a split `ln2_hi + ln2_lo` and the degree-13 Taylor polynomial
-is evaluated with `muladd` (FMA), so the maximum relative error is `5.679e-18` — below one
-Float64 ulp — while remaining branch-free and SIMD-vectorizable.  The caller guarantees
-`0 ≤ x = u² ≤ 26² = 676`, hence `k ≤ 976` and the power-of-two `scale` exponent stays in
-`[1023 − 976, 1023] ⊂ [47, 1023]`: never subnormal and never overflowing.
+Cody–Waite degree-13 polynomial approximation of `exp(-x)` on `[0, 700]`, evaluated with a
+4-level Estrin tree of `muladd` (FMA) instructions so the critical path is 4 FMA latencies
+instead of 13 while preserving exact `_fast_exp_neg(0.0) === 1.0` and `< 4e-16` (< 2 ulp)
+relative error against 50-digit `exp(-x)`.  The caller guarantees `0 ≤ x = u² ≤ 26² = 676`,
+hence `k ≤ 976` and the power-of-two `scale` exponent stays in `[47, 1023]`: never subnormal
+and never overflowing.
 """
 @inline function _fast_exp_neg(x::Float64)::Float64
     inv_ln2 = 1.4426950408889634
@@ -454,19 +454,22 @@ Float64 ulp — while remaining branch-free and SIMD-vectorizable.  The caller g
     ln2_lo = 1.9082149292705877e-10
     kf = round(x * inv_ln2)
     r = muladd(kf, ln2_lo, muladd(kf, ln2_hi, -x))
-    p = muladd(r, 1.0 / 6227020800.0, 1.0 / 479001600.0)
-    p = muladd(r, p, 1.0 / 39916800.0)
-    p = muladd(r, p, 1.0 / 3628800.0)
-    p = muladd(r, p, 1.0 / 362880.0)
-    p = muladd(r, p, 1.0 / 40320.0)
-    p = muladd(r, p, 1.0 / 5040.0)
-    p = muladd(r, p, 1.0 / 720.0)
-    p = muladd(r, p, 1.0 / 120.0)
-    p = muladd(r, p, 1.0 / 24.0)
-    p = muladd(r, p, 1.0 / 6.0)
-    p = muladd(r, p, 0.5)
-    p = muladd(r, p, 1.0)
-    p = muladd(r, p, 1.0)
+    r2 = r * r
+    r4 = r2 * r2
+    r8 = r4 * r4
+    p01 = muladd(r, 1.0, 1.0)
+    p23 = muladd(r, 1.0 / 6.0, 0.5)
+    p45 = muladd(r, 1.0 / 120.0, 1.0 / 24.0)
+    p67 = muladd(r, 1.0 / 5040.0, 1.0 / 720.0)
+    p89 = muladd(r, 1.0 / 362880.0, 1.0 / 40320.0)
+    p1011 = muladd(r, 1.0 / 39916800.0, 1.0 / 3628800.0)
+    p1213 = muladd(r, 1.0 / 6227020800.0, 1.0 / 479001600.0)
+    q0 = muladd(r2, p23, p01)
+    q1 = muladd(r2, p67, p45)
+    q2 = muladd(r2, p1011, p89)
+    s0 = muladd(r4, q1, q0)
+    s1 = muladd(r4, p1213, q2)
+    p = muladd(r8, s1, s0)
     ki = unsafe_trunc(Int64, kf)
     scale = reinterpret(Float64, (Int64(1023) - ki) << 52)
     return p * scale
@@ -495,6 +498,118 @@ const _SIMD_UMAX = 26.0
 const _SIMD_D_LO = 1e-140
 const _SIMD_D_HI = 1e140
 
+# Fast ComplexF64 modulus for SIMD error/norm checks: uses a single `sqrt(re² + im²)` when
+# `re² + im² ∈ [_SIMD_D_LO, _SIMD_D_HI]` (or exact zero), falling back to `hypot` otherwise.
+@inline function _fast_abs_complex(z::ComplexF64)::Float64
+    zr = real(z)
+    zi = imag(z)
+    z2 = zr * zr + zi * zi
+    return ((_SIMD_D_LO <= z2 <= _SIMD_D_HI) | ((zr == 0.0) & (zi == 0.0))) ? sqrt(z2) : hypot(zr, zi)
+end
+
+# Panel-invariant precomputed scalars for `_gk15_segment_simd`, validated once per energy integral.
+struct _GK15SimdPrecomp
+    ok::Bool
+    is_maxw::Bool
+    qt::Bool
+    wn_we::Float64
+    wt::Float64
+    wn_we2::Float64
+    we::Float64
+    wd::Float64
+    n_f::Float64
+    leff_wb::Float64
+    a_d::Float64
+    a_d2::Float64
+    xp1_r::Float64
+    dy1::Float64
+    dy1_sq::Float64
+    r1_r::Float64
+    r1_i::Float64
+    r1i_dy1::Float64
+    r1r_dy1::Float64
+    xp2_r::Float64
+    dy2::Float64
+    dy2_sq::Float64
+    r2_r::Float64
+    r2_i::Float64
+    r2i_dy2::Float64
+    r2r_dy2::Float64
+end
+
+@assert isbitstype(_GK15SimdPrecomp)
+
+@inline function _prep_gk15_simd(f::ResonantIntegrandU, ::Val{NP}, ::Val{HARM})::_GK15SimdPrecomp where {NP,HARM}
+    bad_ret = _GK15SimdPrecomp(false, false, false,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    p = f.p
+    (p.f0type_id == 1 || p.f0type_id == 2) || return bad_ret
+    nuid = p.nutype_id
+    (1 <= nuid <= 4) || return bad_ret
+    wn = p.wn
+    wt = p.wt
+    we = p.we
+    wd = p.wd
+    leff = p.leff
+    wb = p.wb
+    nuk = p.nuk
+    nufac = p.nufac
+    n = p.n
+    (isfinite(wn) && isfinite(wt) && isfinite(we) && isfinite(wd) && isfinite(leff) &&
+     isfinite(wb) && isfinite(nuk) && isfinite(nufac)) || return bad_ret
+    n_f = Float64(n)
+    leff_wb = leff * wb
+    wn_we = we + wn
+    wn_we2 = wn_we + 2.0 * wt
+    (isfinite(leff_wb) && isfinite(wn_we) && isfinite(wn_we2) &&
+     isfinite(n_f * we) && isfinite(n_f * wd)) || return bad_ret
+    a_d = if HARM
+        -(nufac * nuk * (1 + 0.25 * leff * leff))
+    elseif nuid == 1
+        -(nufac * 0.0)
+    elseif nuid == 2
+        -(nufac * (1e-5 * abs(we)))
+    else
+        -(nufac * nuk)
+    end
+    (isfinite(a_d) && _in_safe_div_range(a_d)) || return bad_ret
+    a_d2 = a_d * a_d
+    xp1_r = 0.0; dy1 = 0.0; dy1_sq = 0.0; r1_r = 0.0; r1_i = 0.0; r1i_dy1 = 0.0; r1r_dy1 = 0.0
+    if NP >= 1
+        xp1_r = real(f.xp1)
+        xp1_i = imag(f.xp1)
+        r1_r = real(f.r1)
+        r1_i = imag(f.r1)
+        (isfinite(xp1_r) && _in_safe_div_range(xp1_r) && isfinite(xp1_i) &&
+         _in_safe_div_range(xp1_i) && isfinite(r1_r) && _in_safe_div_range(r1_r) &&
+         isfinite(r1_i) && _in_safe_div_range(r1_i)) || return bad_ret
+        dy1 = -xp1_i
+        dy1_sq = dy1 * dy1
+        r1i_dy1 = r1_i * dy1
+        r1r_dy1 = r1_r * dy1
+    end
+    xp2_r = 0.0; dy2 = 0.0; dy2_sq = 0.0; r2_r = 0.0; r2_i = 0.0; r2i_dy2 = 0.0; r2r_dy2 = 0.0
+    if NP >= 2
+        xp2_r = real(f.xp2)
+        xp2_i = imag(f.xp2)
+        r2_r = real(f.r2)
+        r2_i = imag(f.r2)
+        (isfinite(xp2_r) && _in_safe_div_range(xp2_r) && isfinite(xp2_i) &&
+         _in_safe_div_range(xp2_i) && isfinite(r2_r) && _in_safe_div_range(r2_r) &&
+         isfinite(r2_i) && _in_safe_div_range(r2_i)) || return bad_ret
+        dy2 = -xp2_i
+        dy2_sq = dy2 * dy2
+        r2i_dy2 = r2_i * dy2
+        r2r_dy2 = r2_r * dy2
+    end
+    return _GK15SimdPrecomp(true, p.f0type_id == 1, p.qt,
+        wn_we, wt, wn_we2, we, wd, n_f, leff_wb, a_d, a_d2,
+        xp1_r, dy1, dy1_sq, r1_r, r1_i, r1i_dy1, r1r_dy1,
+        xp2_r, dy2, dy2_sq, r2_r, r2_i, r2i_dy2, r2r_dy2)
+end
+
 """
     _gk15_segment_simd(f, a, b) → (ok, seg)
 
@@ -508,80 +623,51 @@ not bit-for-bit.
 """
 @inline function _gk15_segment_simd(f::ResonantIntegrandU, a::Float64, b::Float64)
     np = f.npole
-    np == 0 && return _gk15_segment_simd(f, a, b, Val(0))
-    np == 1 && return _gk15_segment_simd(f, a, b, Val(1))
-    np == 2 && return _gk15_segment_simd(f, a, b, Val(2))
+    if f.p.nutype_id == 4
+        np == 0 && return _gk15_segment_simd(f, a, b, Val(0), Val(true))
+        np == 1 && return _gk15_segment_simd(f, a, b, Val(1), Val(true))
+        np == 2 && return _gk15_segment_simd(f, a, b, Val(2), Val(true))
+    else
+        np == 0 && return _gk15_segment_simd(f, a, b, Val(0), Val(false))
+        np == 1 && return _gk15_segment_simd(f, a, b, Val(1), Val(false))
+        np == 2 && return _gk15_segment_simd(f, a, b, Val(2), Val(false))
+    end
     return false, QuadGK.Segment{Float64,ComplexF64,Float64}(a, b, zero(ComplexF64), 0.0)
 end
 
 @inline function _gk15_segment_simd(f::ResonantIntegrandU, a::Float64, b::Float64,
-    ::Val{NP})::Tuple{Bool,QuadGK.Segment{Float64,ComplexF64,Float64}} where {NP}
-    p = f.p
+    ::Val{NP}, ::Val{HARM})::Tuple{Bool,QuadGK.Segment{Float64,ComplexF64,Float64}} where {NP,HARM}
+    pre = _prep_gk15_simd(f, Val(NP), Val(HARM))
+    return _gk15_segment_simd_pre(pre, a, b, Val(NP), Val(HARM))
+end
+
+@inline function _gk15_segment_simd_pre(pre::_GK15SimdPrecomp, a::Float64, b::Float64,
+    ::Val{NP}, ::Val{HARM})::Tuple{Bool,QuadGK.Segment{Float64,ComplexF64,Float64}} where {NP,HARM}
     dummy = QuadGK.Segment{Float64,ComplexF64,Float64}(a, b, zero(ComplexF64), 0.0)
-    (p.f0type_id == 1 || p.f0type_id == 2) || return false, dummy
-    nuid = p.nutype_id
-    (1 <= nuid <= 4) || return false, dummy
+    pre.ok || return false, dummy
     (0.0 <= a && a < b && b <= _SIMD_UMAX) || return false, dummy
     s = 0.5 * (b - a)
-    # The harmonic collision frequency divides by x·u; keep the leftmost node off the pole.
-    if nuid == 4 && !(a + (1.0 + _GK15_X[1]) * s > 0.0)
-        return false, dummy
+    # For harmonic ν = ν_c / u³, keep u³ >= _FAST_DIV_LO on the leftmost node so clearing u³
+    # together with `_in_safe_div_range(num_re)` / `_in_safe_div_range(b_d)` guarantees no
+    # nonzero product (`num_re * u³`, `b_d * u³`) can underflow to 0.0 (since 1e-140 >> floatmin).
+    if HARM
+        u_lo = a + (1.0 + _GK15_X[1]) * s
+        (u_lo * u_lo * u_lo >= _FAST_DIV_LO) || return false, dummy
     end
-    wn = p.wn
-    wt = p.wt
-    we = p.we
-    wd = p.wd
-    leff = p.leff
-    wb = p.wb
-    nuk = p.nuk
-    nufac = p.nufac
-    n = p.n
-    (isfinite(wn) && isfinite(wt) && isfinite(we) && isfinite(wd) && isfinite(leff) &&
-     isfinite(wb) && isfinite(nuk) && isfinite(nufac)) || return false, dummy
-    n_f = Float64(n)
-    leff_wb = leff * wb
-    wn_we = we + wn
-    wn_we2 = wn_we + 2.0 * wt
-    (isfinite(leff_wb) && isfinite(wn_we) && isfinite(wn_we2) &&
-     isfinite(n_f * we) && isfinite(n_f * wd)) || return false, dummy
-    nu_const = if nuid == 1
-        nufac * 0.0
-    elseif nuid == 2
-        nufac * (1e-5 * abs(we))
-    else
-        nufac * nuk
-    end
-    nu_harm_c = nufac * nuk * (1 + 0.25 * leff * leff)
-    (isfinite(nu_const) && isfinite(nu_harm_c)) || return false, dummy
-    xp1_r = 0.0
-    xp1_i = 0.0
-    r1_r = 0.0
-    r1_i = 0.0
-    if NP >= 1
-        xp1_r = real(f.xp1)
-        xp1_i = imag(f.xp1)
-        r1_r = real(f.r1)
-        r1_i = imag(f.r1)
-        (isfinite(xp1_r) && _in_safe_div_range(xp1_r) && isfinite(xp1_i) &&
-         _in_safe_div_range(xp1_i) && isfinite(r1_r) && _in_safe_div_range(r1_r) &&
-         isfinite(r1_i) && _in_safe_div_range(r1_i)) || return false, dummy
-    end
-    xp2_r = 0.0
-    xp2_i = 0.0
-    r2_r = 0.0
-    r2_i = 0.0
-    if NP >= 2
-        xp2_r = real(f.xp2)
-        xp2_i = imag(f.xp2)
-        r2_r = real(f.r2)
-        r2_i = imag(f.r2)
-        (isfinite(xp2_r) && _in_safe_div_range(xp2_r) && isfinite(xp2_i) &&
-         _in_safe_div_range(xp2_i) && isfinite(r2_r) && _in_safe_div_range(r2_r) &&
-         isfinite(r2_i) && _in_safe_div_range(r2_i)) || return false, dummy
-    end
-    is_maxw = p.f0type_id == 1
-    is_harm = nuid == 4
-    qt = p.qt
+    is_maxw = pre.is_maxw
+    qt = pre.qt
+    wn_we = pre.wn_we
+    wt = pre.wt
+    wn_we2 = pre.wn_we2
+    we = pre.we
+    wd = pre.wd
+    n_f = pre.n_f
+    leff_wb = pre.leff_wb
+    a_d = pre.a_d
+    a_d2 = pre.a_d2
+    xp1_r = pre.xp1_r; dy1_sq = pre.dy1_sq; r1_r = pre.r1_r; r1_i = pre.r1_i; r1i_dy1 = pre.r1i_dy1; r1r_dy1 = pre.r1r_dy1
+    xp2_r = pre.xp2_r; dy2_sq = pre.dy2_sq; r2_r = pre.r2_r; r2_i = pre.r2_i; r2i_dy2 = pre.r2i_dy2; r2r_dy2 = pre.r2r_dy2
+
     ik_re = 0.0
     ik_im = 0.0
     ig_re = 0.0
@@ -595,39 +681,43 @@ end
         x25 = x * x * u
         num_re = (ifelse(is_maxw, wn_we + wt * (x - 1.5), wn_we2)) * x25
         num_re = ifelse(qt, num_re * (x - 2.5), num_re) * emx
-        nux = ifelse(is_harm, nu_harm_c / (x * u), nu_const)
-        a_d = -nux
         b_d = leff_wb * u + n_f * (we + wd * x)
-        d2 = a_d * a_d + b_d * b_d
-        bad = !(d2 >= _SIMD_D_LO) | !(d2 <= _SIMD_D_HI) | !_in_safe_div_range(num_re) |
-              !_in_safe_div_range(a_d) | !_in_safe_div_range(b_d)
-        inv_d2 = num_re / ifelse(d2 >= _SIMD_D_LO, d2, 1.0)
+        if HARM
+            # Multiply numerator and denominator by u³ = x·u: eliminates ν_c / u³ division.
+            u3 = x * u
+            b_eff = b_d * u3
+            num_eff = num_re * u3
+        else
+            b_eff = b_d
+            num_eff = num_re
+        end
+        d2 = a_d2 + b_eff * b_eff
+        bad = !(d2 >= _SIMD_D_LO) | !(d2 <= _SIMD_D_HI) | !_in_safe_div_range(num_eff) |
+              !_in_safe_div_range(b_eff) |
+              (HARM & (!_in_safe_div_range(num_re) | !_in_safe_div_range(b_d)))
+        inv_d2 = num_eff / ifelse(d2 >= _SIMD_D_LO, d2, 1.0)
         vr = a_d * inv_d2
-        vi = -b_d * inv_d2
+        vi = -b_eff * inv_d2
         w2 = 2.0 * u
         wk = _GK15_WK16[k]
         if NP >= 1
             lane_norm = abs(vr) + abs(vi)
             dx1 = x - xp1_r
-            dy1 = -xp1_i
-            d1 = dx1 * dx1 + dy1 * dy1
-            bad |= !(d1 >= _SIMD_D_LO) | !(d1 <= _SIMD_D_HI) |
-                   !_in_safe_div_range(dx1) | !_in_safe_div_range(dy1)
+            d1 = dx1 * dx1 + dy1_sq
+            bad |= !(d1 >= _SIMD_D_LO) | !(d1 <= _SIMD_D_HI) | !_in_safe_div_range(dx1)
             id1 = 1.0 / ifelse(d1 >= _SIMD_D_LO, d1, 1.0)
-            p1_r = (r1_r * dx1 + r1_i * dy1) * id1
-            p1_i = (r1_i * dx1 - r1_r * dy1) * id1
+            p1_r = (r1_r * dx1 + r1i_dy1) * id1
+            p1_i = (r1_i * dx1 - r1r_dy1) * id1
             lane_norm += abs(p1_r) + abs(p1_i)
             vr -= p1_r
             vi -= p1_i
             if NP >= 2
                 dx2 = x - xp2_r
-                dy2 = -xp2_i
-                d2p = dx2 * dx2 + dy2 * dy2
-                bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) |
-                       !_in_safe_div_range(dx2) | !_in_safe_div_range(dy2)
+                d2p = dx2 * dx2 + dy2_sq
+                bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) | !_in_safe_div_range(dx2)
                 id2 = 1.0 / ifelse(d2p >= _SIMD_D_LO, d2p, 1.0)
-                p2_r = (r2_r * dx2 + r2_i * dy2) * id2
-                p2_i = (r2_i * dx2 - r2_r * dy2) * id2
+                p2_r = (r2_r * dx2 + r2i_dy2) * id2
+                p2_i = (r2_i * dx2 - r2r_dy2) * id2
                 lane_norm += abs(p2_r) + abs(p2_i)
                 vr -= p2_r
                 vi -= p2_i
@@ -651,7 +741,7 @@ end
     end
     Ik_s = ComplexF64(ik_re * s, ik_im * s)
     Ig_s = ComplexF64(ig_re * s, ig_im * s)
-    E = abs(Ik_s - Ig_s)
+    E = _fast_abs_complex(Ik_s - Ig_s)
     (isfinite(E) && isfinite(real(Ik_s)) && isfinite(imag(Ik_s))) || return false, dummy
     return true, QuadGK.Segment(a, b, Ik_s, E)
 end
@@ -739,6 +829,17 @@ end
     return nothing
 end
 
+@inline function _gk15_segment_pre(f::ResonantIntegrandU, pre::_GK15SimdPrecomp,
+    a::Float64, b::Float64, ::Val{NP}, ::Val{HARM},
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing) where {NP,HARM}
+    ok, seg = _gk15_segment_simd_pre(pre, a, b, Val(NP), Val(HARM))
+    if ok
+        simd_hits === nothing || (simd_hits[] += 1)
+        return seg
+    end
+    return _gk15_segment_scalar(f, a, b)
+end
+
 @inline _gk15_eval_segment(::Val{true}, f::ResonantIntegrandU, a::Float64, b::Float64,
     simd_hits) = _gk15_segment(f, a, b, simd_hits)
 
@@ -765,18 +866,79 @@ remain bounded by the requested quadrature tolerance).  A non-`nothing`
 """
 @inline function _gk15_integrate_u(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
     atol::Float64, rtol::Float64, segbuf,
-    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)
-    return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(true), simd_hits)
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)::Tuple{ComplexF64,Float64}
+    np = f.npole
+    if f.p.nutype_id == 4
+        np == 0 && return _gk15_integrate_u_simd(f, pts, npts, atol, rtol, segbuf, Val(0), Val(true), simd_hits)
+        np == 1 && return _gk15_integrate_u_simd(f, pts, npts, atol, rtol, segbuf, Val(1), Val(true), simd_hits)
+        np == 2 && return _gk15_integrate_u_simd(f, pts, npts, atol, rtol, segbuf, Val(2), Val(true), simd_hits)
+    else
+        np == 0 && return _gk15_integrate_u_simd(f, pts, npts, atol, rtol, segbuf, Val(0), Val(false), simd_hits)
+        np == 1 && return _gk15_integrate_u_simd(f, pts, npts, atol, rtol, segbuf, Val(1), Val(false), simd_hits)
+        np == 2 && return _gk15_integrate_u_simd(f, pts, npts, atol, rtol, segbuf, Val(2), Val(false), simd_hits)
+    end
+    return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(false), nothing)
 end
 
 @inline function _gk15_integrate_u_scalar(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
-    atol::Float64, rtol::Float64, segbuf)
+    atol::Float64, rtol::Float64, segbuf)::Tuple{ComplexF64,Float64}
     return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(false), nothing)
+end
+
+function _gk15_integrate_u_simd(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+    atol::Float64, rtol::Float64, segbuf, ::Val{NP}, ::Val{HARM},
+    simd_hits::Union{Nothing,Base.RefValue{Int}})::Tuple{ComplexF64,Float64} where {NP,HARM}
+    pre = _prep_gk15_simd(f, Val(NP), Val(HARM))
+    pre.ok || return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(false), nothing)
+    segs = segbuf === nothing ?
+        Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}(undef, max(npts - 1, 1)) : segbuf
+    nseg = npts - 1
+    nseg >= 1 || return zero(ComplexF64), 0.0
+    resize!(segs, nseg)
+    @inbounds for i in 1:nseg
+        segs[i] = _gk15_segment_pre(f, pre, pts[i], pts[i+1], Val(NP), Val(HARM), simd_hits)
+    end
+    I = segs[1].I
+    E = segs[1].E
+    @inbounds for i in 2:nseg
+        I += segs[i].I
+        E += segs[i].E
+    end
+
+    maxevals = 10^7
+    numevals = 15 * nseg
+    if numevals >= maxevals || E <= atol || E <= rtol * _fast_abs_complex(I)
+        return I, E
+    end
+
+    _gk15_heapify!(segs)
+    while E > atol && E > rtol * _fast_abs_complex(I) && numevals < maxevals
+        s = _gk15_heappop!(segs)
+        mid = (s.a + s.b) / 2
+        if _gk15_endpoint_roundoff(s.a, mid) || _gk15_endpoint_roundoff(mid, s.b)
+            _gk15_heappush!(segs, s)
+            break
+        end
+        s1 = _gk15_segment_pre(f, pre, s.a, mid, Val(NP), Val(HARM), simd_hits)
+        s2 = _gk15_segment_pre(f, pre, mid, s.b, Val(NP), Val(HARM), simd_hits)
+        I = (I - s.I) + s1.I + s2.I
+        E = (E - s.E) + s1.E + s2.E
+        numevals += 30
+        _gk15_heappush!(segs, s1)
+        _gk15_heappush!(segs, s2)
+    end
+    I = segs[1].I
+    E = segs[1].E
+    @inbounds for i in 2:length(segs)
+        I += segs[i].I
+        E += segs[i].E
+    end
+    return I, E
 end
 
 function _gk15_integrate_u_impl(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
     atol::Float64, rtol::Float64, segbuf, use_simd::Val{SIMD},
-    simd_hits::Union{Nothing,Base.RefValue{Int}}) where {SIMD}
+    simd_hits::Union{Nothing,Base.RefValue{Int}})::Tuple{ComplexF64,Float64} where {SIMD}
     segs = segbuf === nothing ?
         Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}(undef, max(npts - 1, 1)) : segbuf
     nseg = npts - 1

@@ -157,9 +157,11 @@ matrix_pitch_rtol(ctrl::KineticForcesControl) = isnan(ctrl.rtol_pitch) ? MATRIX_
 
 # Internal state
 
-# Concrete type of the `ForceFreeStates.build_kinetic_metric_matrices` interpolants, so the smats..zmats
-# fields below are concretely typed and their per-ψ reads in `Torque.jl` dispatch statically.
+# Concrete type of perturbation mode interpolants (`dbob_m`, `divx_m`, `xs_m`).
 const GeomInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), Series(zeros(ComplexF64, 5, 1)); extrap=ExtendExtrap()))
+# Concrete type of `ForceFreeStates.build_kinetic_metric_matrices` interpolants (`smats..zmats`),
+# so their per-ψ reads in `Torque.jl` dispatch statically.
+const KineticMetricInterp = ForceFreeStates.KineticMetricBandInterp{GeomInterp}
 
 """
     KineticForcesInternal
@@ -209,11 +211,11 @@ perturbation and geometric-matrix interpolants. Equilibrium and kinetic profiles
     tpsi_xs::Vector{Float64} = Float64[]
 
     # Geometric matrices s/t/x/y/z for the kinetic W vectors (not the DCON a/b/c/d/e/h matrices)
-    smats::Union{Nothing,GeomInterp} = nothing   # CubicSeriesInterpolant over ψ, one mpert² block per n
-    tmats::Union{Nothing,GeomInterp} = nothing
-    xmats::Union{Nothing,GeomInterp} = nothing
-    ymats::Union{Nothing,GeomInterp} = nothing
-    zmats::Union{Nothing,GeomInterp} = nothing
+    smats::Union{Nothing,KineticMetricInterp} = nothing   # 9-band Toeplitz spline wrapper over ψ, one mpert² block per n
+    tmats::Union{Nothing,KineticMetricInterp} = nothing
+    xmats::Union{Nothing,KineticMetricInterp} = nothing
+    ymats::Union{Nothing,KineticMetricInterp} = nothing
+    zmats::Union{Nothing,KineticMetricInterp} = nothing
 
     # Clebsch displacement vectors for mode-coupled dW contraction
     xs_m::Union{Nothing,Vector{GeomInterp}} = nothing  # [ξ^ψ, ∂ξ^ψ/∂ψ, ξ^α] CubicSeriesInterpolants
@@ -313,16 +315,21 @@ function set_perturbation_data!(kf_intr::KineticForcesInternal, pe_state::Pertur
     xmat_flat = Vector{ComplexF64}(undef, mpert^2)
     ymat_flat = Vector{ComplexF64}(undef, mpert^2)
     zmat_flat = Vector{ComplexF64}(undef, mpert^2)
+    band_buf_1 = Vector{ComplexF64}(undef, mpert)
+    band_buf_3 = Vector{ComplexF64}(undef, 3 * mpert)
     jbb_kapx = Vector{ComplexF64}(undef, mpert)
     jbb_divx = Vector{ComplexF64}(undef, mpert)
     jbb_dbob = Vector{ComplexF64}(undef, mpert)
     theta_buf = Vector{ComplexF64}(undef, mthsurf)
+    inv_jbb = Vector{Float64}(undef, mthsurf)
 
     hint_s = Ref(1)
     hint_t = Ref(1)
     hint_x = Ref(1)
     hint_y = Ref(1)
     hint_z = Ref(1)
+    hint_J = (Ref(1), Ref(1))
+    hint_B = (Ref(1), Ref(1))
 
     # Small mpert×mpert products: keep BLAS single-threaded so the per-ψ loop does not
     # oversubscribe when OPENBLAS_NUM_THREADS is unset.
@@ -336,11 +343,11 @@ function set_perturbation_data!(kf_intr::KineticForcesInternal, pe_state::Pertur
             xms = view(clebsch_alpha_mat, ipsi, :)            # ξ^α [mpert]
 
             # Evaluate geometric matrices at ψ → mpert² flat vectors, reshape to mpert×mpert
-            geom_mats.smats(smat_flat, psi; hint=hint_s)
-            geom_mats.tmats(tmat_flat, psi; hint=hint_t)
-            geom_mats.xmats(xmat_flat, psi; hint=hint_x)
-            geom_mats.ymats(ymat_flat, psi; hint=hint_y)
-            geom_mats.zmats(zmat_flat, psi; hint=hint_z)
+            geom_mats.smats(smat_flat, psi; hint=hint_s, buf=band_buf_1)
+            geom_mats.tmats(tmat_flat, psi; hint=hint_t, buf=band_buf_1)
+            geom_mats.xmats(xmat_flat, psi; hint=hint_x, buf=band_buf_1)
+            geom_mats.ymats(ymat_flat, psi; hint=hint_y, buf=band_buf_3)
+            geom_mats.zmats(zmat_flat, psi; hint=hint_z, buf=band_buf_3)
 
             smat = reshape(smat_flat, mpert, mpert)
             tmat = reshape(tmat_flat, mpert, mpert)
@@ -356,9 +363,19 @@ function set_perturbation_data!(kf_intr::KineticForcesInternal, pe_state::Pertur
             mul!(jbb_divx, zmat, xms, 1.0 + 0.0im, 1.0 + 0.0im)  # += zmat * xms
             @. jbb_dbob = -(jbb_divx + jbb_kapx)
 
-            # Inverse DFT to θ-space, divide by J·B², forward DFT back
-            _jbb_deweight!(view(dbob_m_data, ipsi, :), jbb_dbob, ft, psi, equil, mthsurf, theta_buf)
-            _jbb_deweight!(view(divx_m_data, ipsi, :), jbb_divx, ft, psi, equil, mthsurf, theta_buf)
+            # Evaluate 1/(J·B²) once per ψ with sticky hints and reuse for both dbob and divx.
+            hint_J[2][] = 1
+            hint_B[2][] = 1
+            @inbounds for j in 1:mthsurf
+                pt = (psi, (j - 1) / mthsurf)
+                jac = equil.rzphi_jac(pt; hint=hint_J)
+                B = equil.eqfun_B(pt; hint=hint_B)
+                inv_jbb[j] = 1.0 / (jac * B * B)
+            end
+
+            # Inverse DFT to θ-space, multiply by 1/(J·B²), forward DFT back
+            _jbb_deweight!(view(dbob_m_data, ipsi, :), jbb_dbob, ft, inv_jbb, theta_buf)
+            _jbb_deweight!(view(divx_m_data, ipsi, :), jbb_divx, ft, inv_jbb, theta_buf)
         end
     end
 
@@ -373,28 +390,38 @@ function set_perturbation_data!(kf_intr::KineticForcesInternal, pe_state::Pertur
 end
 
 """
+    _jbb_deweight!(out, jbb_modes, ft, inv_jbb, theta_buf)
     _jbb_deweight!(out, jbb_modes, ft, psi, equil, mthsurf, theta_buf)
 
-Remove the J·B² weight from m-space modes: inverse DFT, divide by J(ψ,θ)·B(ψ,θ)², forward DFT into `out`.
+Remove the J·B² weight from m-space modes: inverse DFT, divide by J(ψ,θ)·B(ψ,θ)² (or multiply by
+precomputed `inv_jbb = 1/(J·B²)`), and forward DFT into `out`.
 """
+function _jbb_deweight!(out::AbstractVector{ComplexF64}, jbb_modes::Vector{ComplexF64},
+    ft::Utilities.FourierTransforms.FourierTransform,
+    inv_jbb::Vector{Float64}, theta_buf::Vector{ComplexF64})
+    Utilities.FourierTransforms.inverse_transform!(theta_buf, ft, jbb_modes)
+    @inbounds for j in eachindex(theta_buf, inv_jbb)
+        theta_buf[j] *= inv_jbb[j]
+    end
+    Utilities.FourierTransforms.transform!(out, ft, theta_buf)
+    return nothing
+end
+
 function _jbb_deweight!(out::AbstractVector{ComplexF64}, jbb_modes::Vector{ComplexF64},
     ft::Utilities.FourierTransforms.FourierTransform,
     psi::Float64, equil::Equilibrium.PlasmaEquilibrium,
     mthsurf::Int, theta_buf::Vector{ComplexF64})
-    # Inverse DFT: m-space → θ-space
-    theta_buf .= Utilities.FourierTransforms.inverse(ft, jbb_modes)
-
-    # Divide by J·B² at each θ point
-    for j in 1:mthsurf
+    Utilities.FourierTransforms.inverse_transform!(theta_buf, ft, jbb_modes)
+    hint_J = (Ref(1), Ref(1))
+    hint_B = (Ref(1), Ref(1))
+    @inbounds for j in 1:mthsurf
         theta_norm = (j - 1) / mthsurf   # θ ∈ [0, 1)
         pt = (psi, theta_norm)
-        jac = equil.rzphi_jac(pt)
-        B = equil.eqfun_B(pt)
+        jac = equil.rzphi_jac(pt; hint=hint_J)
+        B = equil.eqfun_B(pt; hint=hint_B)
         theta_buf[j] /= jac * B^2
     end
-
-    # Forward DFT: θ-space → m-space
-    out .= ft(theta_buf)
+    Utilities.FourierTransforms.transform!(out, ft, theta_buf)
     return nothing
 end
 
