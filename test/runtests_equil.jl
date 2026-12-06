@@ -1288,11 +1288,18 @@ end
         for pf in (0.15, 0.85, 0.9999)
             s_oracle = ode_vern9_surface_oracle(pf)
             s_ode, _ = Eq._direct_trace_surface!(worker, pf, raw, ro, zo, rs2, theta_nodes)
-            if VERSION >= v"1.13"
+            cpu_target_env = lowercase(strip(get(ENV, "JULIA_CPU_TARGET", "")))
+            cpu_target_opt = let p = Base.JLOptions().cpu_target
+                p == C_NULL ? "" : lowercase(strip(unsafe_string(p)))
+            end
+            native_target = (isempty(cpu_target_env) || cpu_target_env == "native") &&
+                            (isempty(cpu_target_opt) || cpu_target_opt == "native")
+            if VERSION >= v"1.13" && native_target
                 @test s_ode == s_oracle
             else
-                # On LLVM 16 (Julia 1.11), FastBroadcast @muladd in OrdinaryDiffEqVerner may drop one FMA
-                # contraction in `utilde` (~1e-17), shifting adaptive step count well inside `rtol = 1e-7`.
+                # Under JULIA_CPU_TARGET=generic (CI, where pkgimages omit FMA while host JIT uses FMA)
+                # or LLVM 16 (Julia 1.11), FastBroadcast @muladd in OrdinaryDiffEqVerner may differ by
+                # one FMA contraction (~1e-17) in `utilde`, shifting adaptive step count well inside `rtol = 1e-7`.
                 scale_o = max(maximum(abs, s_oracle), 1.0)
                 @test maximum(abs.(s_ode .- s_oracle)) / scale_o < 1e-8
             end
@@ -1302,6 +1309,12 @@ end
             @test maximum(abs.(samples_self .- s_ode)) / scale < 1e-12
             @test samples_self[end, :] == s_ode[end, :]
         end
+        # Verify the default production fallback emits a warning when `_ode_interpolant!` is unavailable.
+        samples_warn = similar(samples_self)
+        @test_logs (:warn, r"_ode_interpolant!") Eq._direct_sample_sfl!(
+            samples_warn, worker.trace, Eq._direct_fieldline_rhs, worker.params, theta_nodes;
+            has_ode_interp=false)
+        @test samples_warn == samples_self
 
         # Pass callees as concrete positional arguments (no captured closure, no kwarg tuple) so
         # `@optlevel 0` in `test/runtests.jl` does not allocate wrapper/closure boxes.

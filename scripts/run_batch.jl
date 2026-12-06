@@ -130,7 +130,9 @@ end
 function json_escape(s::AbstractString)
     io = IOBuffer()
     for c in String(s)
-        if c == '\\'
+        if !isvalid(c)
+            write(io, "\\ufffd")
+        elseif c == '\\'
             write(io, "\\\\")
         elseif c == '"'
             write(io, "\\\"")

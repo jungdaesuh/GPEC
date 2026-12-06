@@ -638,13 +638,16 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         end
 
         # Real GPEC worker multi-slot timeout test: 1 slow DIII-D multi-n task + fast Solov'ev tasks on 1 worker (2 slots).
+        # Use 6 unshared modes on DIII-D (>30 s even on fast CPUs) with a 15 s timeout so cold Solov'ev
+        # siblings reliably complete well inside the budget on slower CI runners (--check-bounds=yes).
         slow_deck = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
         real_tasks = [
-            BatchTask(slow_deck; id="real_timeout_diiid", nn_modes=[1, 2, 3]),
+            BatchTask(slow_deck; id="real_timeout_diiid", nn_modes=[1, 2, 3, 4, 5, 6],
+                shared_auto_grid=false),
             BatchTask(_BATCH_SOLOVEV; id="real_sib_1"),
             BatchTask(_BATCH_SOLOVEV; id="real_sib_2"),
         ]
-        real_res = run_batch(real_tasks; nworkers=1, slots_per_worker=2, task_timeout_s=2.0,
+        real_res = run_batch(real_tasks; nworkers=1, slots_per_worker=2, task_timeout_s=15.0,
             worker_startup_timeout_s=300.0)
         @test !real_res[1].ok && occursin("timed out", real_res[1].error)
         @test real_res[2].ok && isfinite(Float64(real_res[2].metrics["et1"]))
@@ -936,9 +939,30 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         Base.include(sandbox, script)
         escaped = Base.invokelatest(sandbox.json_escape, "a\x00b\x07c\nd\"e\\f")
         @test escaped == "a\\u0000b\\u0007c\\nd\\\"e\\\\f"
+        bad_utf8 = String(UInt8[0x61, 0xff, 0x62])
+        @test Base.invokelatest(sandbox.json_escape, bad_utf8) == "a\\ufffdb"
+        @test BatchRunner._json_escape(bad_utf8) == "a\\ufffdb"
     end
 
     if Sys.islinux()
+        @testset "forking julia_exe wrapper reports clear parent PID diagnostic" begin
+            project = abspath(joinpath(@__DIR__, ".."))
+            julia_exe = joinpath(Sys.BINDIR, "julia")
+            mktempdir() do dir
+                wrapper = joinpath(dir, "fork_julia.sh")
+                write(wrapper, "#!/bin/sh\n\"$julia_exe\" \"\$@\" &\nwait \$!\n")
+                chmod(wrapper, 0o755)
+                res = run_batch([BatchTask(_BATCH_SOLOVEV; id="fork_check")];
+                    nworkers=1, threads_per_worker=1, blas_threads=1,
+                    julia_exe=wrapper, project=project, log_dir=dir,
+                    task_timeout_s=60.0, worker_startup_timeout_s=30.0)
+                @test length(res) == 1
+                @test !res[1].ok
+                @test res[1].error !== nothing
+                @test occursin("parent PID mismatch", res[1].error)
+            end
+        end
+
         @testset "coordinator death (SIGKILL and SIGTERM) leaves zero orphan workers" begin
             project = abspath(joinpath(@__DIR__, ".."))
             julia_exe = joinpath(Sys.BINDIR, "julia")
@@ -947,6 +971,8 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
                 mktempdir() do dir
                     out1 = joinpath(dir, "out1")
                     out2 = joinpath(dir, "out2")
+                    ipc_parent = joinpath(dir, "ipc_tmp")
+                    mkdir(ipc_parent)
                     driver = joinpath(dir, "coord.jl")
                     # Run a fast Solovev task first (writing out1/gpec.h5 as a deterministic barrier
                     # proving the worker booted, installed PR_SET_PDEATHSIG, and loaded GPEC), then
@@ -962,10 +988,12 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
                         project=$(repr(project)), log_dir=$(repr(dir)),
                         task_timeout_s=300.0, worker_startup_timeout_s=180.0)
                     """)
-                    coord = open(pipeline(Cmd([julia_exe, "--startup-file=no", "--project=$project", driver]);
-                        stdout=devnull, stderr=devnull), "r")
+                    coord_cmd = addenv(Cmd([julia_exe, "--startup-file=no", "--project=$project", driver]),
+                        "TMPDIR" => ipc_parent)
+                    coord = open(pipeline(coord_cmd; stdout=devnull, stderr=devnull), "r")
                     coord_pid = Int(getpid(coord))
                     worker_pid = 0
+                    ipc_dir_path = ""
                     try
                         barrier = joinpath(out1, "gpec.h5")
                         deadline = time() + 90.0
@@ -992,10 +1020,18 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
                             sleep(0.1)
                         end
                         @test worker_pid > 0
+                        ipc_dirs = filter(d -> isfile(joinpath(ipc_parent, d, "worker.jl")), readdir(ipc_parent))
+                        @test length(ipc_dirs) == 1
+                        ipc_dir_path = length(ipc_dirs) == 1 ? joinpath(ipc_parent, only(ipc_dirs)) : ""
                         # Give the worker a brief moment to begin the slow DIII-D solve.
                         sleep(0.3)
                         # Kill coordinator abruptly while worker is mid-solve.
                         ccall(:kill, Cint, (Cint, Cint), Cint(coord_pid), Cint(sig))
+                        Base.timedwait(() -> !Base.process_running(coord), 15.0; pollint=0.05)
+                        if Base.process_running(coord)
+                            # Guard against rare upstream Julia SIGTERM signal-exit stalls after atexit runs.
+                            ccall(:kill, Cint, (Cint, Cint), Cint(coord_pid), Cint(Base.SIGKILL))
+                        end
                         try
                             wait(coord)
                         catch
@@ -1014,6 +1050,10 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
                         end
                         @test !alive
                         @test !isfile(joinpath(out2, "gpec_n4.h5"))
+                        if sig == Base.SIGTERM && !isempty(ipc_dir_path)
+                            # Proves the coordinator's atexit reaper executed (distinct from Linux PR_SET_PDEATHSIG).
+                            @test !isdir(ipc_dir_path)
+                        end
                     finally
                         if worker_pid > 0
                             ccall(:kill, Cint, (Cint, Cint), Cint(-worker_pid), Cint(Base.SIGKILL))

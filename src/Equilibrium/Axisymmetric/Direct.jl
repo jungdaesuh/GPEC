@@ -1416,10 +1416,11 @@ function _direct_sample_sfl!(
     rhs::F,
     params,
     theta_nodes;
-    use_ode_interp::Bool=_VERN9_HAS_ODE_INTERP
+    use_ode_interp::Bool=true,
+    has_ode_interp::Bool=_VERN9_HAS_ODE_INTERP
 )::Matrix{Float64} where {F}
     if use_ode_interp
-        if _VERN9_HAS_ODE_INTERP
+        if has_ode_interp
             return _direct_sample_sfl_ode!(samples, trace, rhs, params, theta_nodes)
         end
         @warn "OrdinaryDiffEqVerner._ode_interpolant! is unavailable; falling back to the self-contained Verner-9 dense evaluator (may differ by >1e-10 near Θ = 1)" maxlog = 1

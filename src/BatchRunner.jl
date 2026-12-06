@@ -145,15 +145,31 @@ const _LIVE_STATE_LOCK = ReentrantLock()
 const _LIVE_PGIDS = Set{Int}()
 const _LIVE_IPC_DIRS = Set{String}()
 const _ATEXIT_REGISTERED = Threads.Atomic{Bool}(false)
+const _EXITING = Threads.Atomic{Bool}(false)
 
 function _reap_live_workers_atexit()
+    _EXITING[] = true
     pgids = Int[]
     dirs = String[]
-    lock(_LIVE_STATE_LOCK) do
-        append!(pgids, _LIVE_PGIDS)
-        empty!(_LIVE_PGIDS)
-        append!(dirs, _LIVE_IPC_DIRS)
-        empty!(_LIVE_IPC_DIRS)
+    if trylock(_LIVE_STATE_LOCK)
+        try
+            append!(pgids, _LIVE_PGIDS)
+            empty!(_LIVE_PGIDS)
+            append!(dirs, _LIVE_IPC_DIRS)
+            empty!(_LIVE_IPC_DIRS)
+        finally
+            unlock(_LIVE_STATE_LOCK)
+        end
+    else
+        # Best-effort snapshot without deadlocking if SIGTERM interrupted a holder of _LIVE_STATE_LOCK.
+        try
+            append!(pgids, collect(_LIVE_PGIDS))
+        catch
+        end
+        try
+            append!(dirs, collect(_LIVE_IPC_DIRS))
+        catch
+        end
     end
     if Sys.isunix()
         for pgid in pgids
@@ -182,6 +198,7 @@ end
 
 function __init__()
     _ATEXIT_REGISTERED[] = false
+    _EXITING[] = false
     _ensure_atexit_reaper!()
     return nothing
 end
@@ -210,7 +227,9 @@ end
 function _json_escape(s::AbstractString)::String
     io = IOBuffer()
     for c in s
-        if c == '"'
+        if !isvalid(c)
+            write(io, "\\ufffd")
+        elseif c == '"'
             write(io, "\\\"")
         elseif c == '\\'
             write(io, "\\\\")
@@ -547,12 +566,20 @@ function _parent_alive()::Bool
     return Int(ccall(:getppid, Cint, ())) == _PARENT_PID
 end
 
-# On Linux, bind worker lifetime to coordinator process death via PR_SET_PDEATHSIG(SIGKILL)
-# and immediately recheck getppid() to close the startup race if the coordinator already died.
-if Sys.islinux() && _PARENT_PID > 0
-    ccall(:prctl, Cint, (Cint, Culong, Culong, Culong, Culong),
-        Cint(1), Culong(9), Culong(0), Culong(0), Culong(0))
-    _parent_alive() || ccall(:_exit, Cvoid, (Cint,), Cint(1))
+# On Unix, bind worker lifetime on Linux via PR_SET_PDEATHSIG(SIGKILL) and verify getppid()
+# at boot to close the startup race and fail fast if a wrapper julia_exe forked instead of exec'ing.
+if Sys.isunix() && _PARENT_PID > 0
+    if Sys.islinux()
+        rc = ccall(:prctl, Cint, (Cint, Culong...),
+            Cint(1), Culong(9), Culong(0), Culong(0), Culong(0))
+        rc == 0 || println(stderr, "BatchRunner worker $(_WID): prctl(PR_SET_PDEATHSIG) failed (rc=$rc)")
+    end
+    if !_parent_alive()
+        actual_ppid = Int(ccall(:getppid, Cint, ()))
+        println(stderr, "BatchRunner worker $(_WID): parent PID mismatch (expected $(_PARENT_PID), got $(actual_ppid)); ensure julia_exe execs the Julia binary directly")
+        flush(stderr)
+        ccall(:_exit, Cvoid, (Cint,), Cint(1))
+    end
 end
 
 using TOML, Printf, Dates, LinearAlgebra, Logging
@@ -1315,6 +1342,11 @@ dirty memory when using a custom image built via `scripts/build_sysimage.jl`. `e
 names optional packages (for example `["IMASdd"]`) to load inside each worker after GPEC.
 `load_paths` are inserted into `JULIA_LOAD_PATH` before `@stdlib`, preserving `@`, `@v#.#`
 and any inherited entries, so optional packages can live in an external environment.
+`julia_exe` selects the Julia executable spawned for each worker; on Unix it must `exec` the
+Julia binary directly (rather than forking a child) because workers verify their parent PID
+against the coordinator to avoid orphans. On Linux, workers also arm
+`PR_SET_PDEATHSIG(SIGKILL)` and the coordinator registers an `atexit` process-group reaper so
+`SIGKILL` or `SIGTERM` of the coordinator does not leave orphaned worker processes behind.
 """
 function run_batch(
     tasks::AbstractVector{BatchTask};
@@ -1393,7 +1425,7 @@ function run_batch(
     n_active = min(nworkers_eff, length(tasks))
     total_slots = min(n_active * slots_per_worker, length(tasks))
     task_order = _schedule_order(tasks, total_slots)
-    ipc_dir = mktempdir()
+    ipc_dir = mktempdir(; cleanup=false)
     lock(_LIVE_STATE_LOCK) do
         push!(_LIVE_IPC_DIRS, ipc_dir)
     end
@@ -1426,7 +1458,7 @@ function run_batch(
 
     function try_take_task!(worker_empty::Bool, worker_has_solo::Bool)
         return lock(state_lock) do
-            shutdown[] && return nothing
+            (shutdown[] || _EXITING[]) && return nothing
             worker_has_solo && return nothing
             isempty(pending) && return nothing
             for k in eachindex(pending)
@@ -1462,7 +1494,7 @@ function run_batch(
 
     function register_worker!(w::_Worker)
         return lock(state_lock) do
-            shutdown[] && return false
+            (shutdown[] || _EXITING[]) && return false
             push!(workers, w)
             return true
         end
@@ -1477,7 +1509,7 @@ function run_batch(
 
     function spawn_worker(wid::Int)
         gen = lock(state_lock) do
-            shutdown[] && return 0
+            (shutdown[] || _EXITING[]) && return 0
             worker_gens[wid] += 1
             return worker_gens[wid]
         end
@@ -1656,7 +1688,7 @@ function run_batch(
                 if isempty(in_flight)
                     should_exit = lock(state_lock) do
                         while true
-                            (shutdown[] || remaining_unfinished[] <= 0) && return true
+                            (shutdown[] || _EXITING[] || remaining_unfinished[] <= 0) && return true
                             !isempty(pending) && return false
                             wait(work_cond)
                         end
