@@ -97,20 +97,22 @@ function _galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSpline
 
     intr.verbose && @info "Starting outer-region Galerkin Δ′ solve (msing=$msing, automatic factorization)"
 
-    # Per-surface two-sided asymptotic series (sig = ±1). Each side uses its own resonant block.
+    # Per-surface two-sided asymptotic series (sig = ±1). Each side uses its own resonant block,
+    # sharing one set of F, G, K spline derivatives 0..3 per surface.
     asymps = GalSingAsymp[]
     for s in sings
         sing_order = ctrl.frobenius_order
-        ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order)
+        derivs = _eval_surface_matrix_derivs(mats, s.psifac, mpert)
+        ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order, surface_derivs=derivs)
         if ctrl.algorithm.frobenius_order_ceiling
             # The order is raised for high-Mercier-index surfaces
             order = ctrl.frobenius_order + ceil(Int, 2 * real(ar.alpha[1]))
             if order > ctrl.frobenius_order
                 sing_order = order
-                ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order)
+                ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order, surface_derivs=derivs)
             end
         end
-        al = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=-1.0, sing_order=sing_order)
+        al = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=-1.0, sing_order=sing_order, surface_derivs=derivs)
         push!(asymps, GalSingAsymp(ar, al))
     end
 
@@ -430,7 +432,7 @@ function gal_zpbtrf!(AB::Matrix{ComplexF64}, kd::Int)
     return info[] == 0
 end
 
-# Direct LAPACK zpbtrs call on one contiguous block of RHS columns.
+# Direct LAPACK zpbtrs call on one contiguous block of RHS columns (retained as reference for tests).
 function _gal_zpbtrs_lapack!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
     info = Ref{LinearAlgebra.BlasInt}()
     ccall((LinearAlgebra.BLAS.@blasfunc(zpbtrs_), LinearAlgebra.libblastrampoline), Cvoid,
@@ -441,25 +443,139 @@ function _gal_zpbtrs_lapack!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMa
     return B
 end
 
+# Blocked BLAS-3 kernel for `gal_zpbtrs_blocked!` on a unit-stride matrix `B` (`kl >= 1`, `n >= 1`).
+# Partitions the lower-band Cholesky factor `L` into `kl × kl` diagonal (`L_kk`, lower triangular) and
+# subdiagonal (`E_k`, upper triangular) tiles using one reusable `min(kl, n) × min(kl, n)` scratch tile,
+# streaming `AB` only twice via `BLAS.trsm!` + `BLAS.gemm!` instead of `2 * nrhs` BLAS-2 `ztbsv` passes.
+@with_pool pool function _gal_zpbtrs_blocked_mat!(AB::Matrix{ComplexF64}, kl::Int, B::StridedMatrix{ComplexF64})
+    n = size(AB, 2)
+    bsize = min(kl, n)
+    T = acquire!(pool, ComplexF64, bsize, bsize)
+
+    # Forward solve: L * Y = B
+    i0 = 1
+    while i0 <= n
+        i1 = min(i0 + kl - 1, n)
+        m = i1 - i0 + 1
+        @inbounds for j_loc in 1:m
+            j = i0 + j_loc - 1
+            for i_loc in j_loc:m
+                T[i_loc, j_loc] = AB[1 + i_loc - j_loc, j]
+            end
+        end
+        Bk = @view B[i0:i1, :]
+        BLAS.trsm!('L', 'L', 'N', 'N', one(ComplexF64), @view(T[1:m, 1:m]), Bk)
+        if i1 < n
+            j0 = i1 + 1
+            j1 = min(j0 + kl - 1, n)
+            m2 = j1 - j0 + 1
+            # Subdiagonal block E_k[r, c] = L[j0+r-1, i0+c-1] is nonzero only for r <= c (upper triangular).
+            @inbounds for c_loc in 1:m
+                j = i0 + c_loc - 1
+                rmax = min(m2, c_loc)
+                for r_loc in 1:rmax
+                    T[r_loc, c_loc] = AB[1 + (j0 + r_loc - 1) - j, j]
+                end
+                for r_loc in (rmax+1):m2
+                    T[r_loc, c_loc] = zero(ComplexF64)
+                end
+            end
+            BLAS.gemm!('N', 'N', -one(ComplexF64), @view(T[1:m2, 1:m]), Bk, one(ComplexF64), @view(B[j0:j1, :]))
+        end
+        i0 += kl
+    end
+
+    # Backward solve: L^H * X = Y
+    nblk = cld(n, kl)
+    for blk in nblk:-1:1
+        i0 = (blk - 1) * kl + 1
+        i1 = min(i0 + kl - 1, n)
+        m = i1 - i0 + 1
+        Bk = @view B[i0:i1, :]
+        if i1 < n
+            j0 = i1 + 1
+            j1 = min(j0 + kl - 1, n)
+            m2 = j1 - j0 + 1
+            @inbounds for c_loc in 1:m
+                j = i0 + c_loc - 1
+                rmax = min(m2, c_loc)
+                for r_loc in 1:rmax
+                    T[r_loc, c_loc] = AB[1 + (j0 + r_loc - 1) - j, j]
+                end
+                for r_loc in (rmax+1):m2
+                    T[r_loc, c_loc] = zero(ComplexF64)
+                end
+            end
+            BLAS.gemm!('C', 'N', -one(ComplexF64), @view(T[1:m2, 1:m]), @view(B[j0:j1, :]), one(ComplexF64), Bk)
+        end
+        @inbounds for j_loc in 1:m
+            j = i0 + j_loc - 1
+            for i_loc in j_loc:m
+                T[i_loc, j_loc] = AB[1 + i_loc - j_loc, j]
+            end
+        end
+        BLAS.trsm!('L', 'L', 'C', 'N', one(ComplexF64), @view(T[1:m, 1:m]), Bk)
+    end
+    return B
+end
+
+"""
+    gal_zpbtrs_blocked!(AB, kl, B) -> B
+
+Solve `L * Lᴴ * X = B` in place for a lower-band Cholesky factor `AB` (`(ldab, n)` with `ldab >= kl + 1`,
+`L[j + d, j] = AB[1 + d, j]`) using blocked `kl × kl` BLAS-3 `trsm!` + `gemm!` forward/back substitution
+with a single reusable `min(kl, n) × min(kl, n)` scratch tile. Handles `kl == 0`, `n < kl`, `nrhs == 1`,
+and partial last blocks. Caller owns BLAS thread count (`Utilities.with_blas_threads(1)`).
+"""
+function gal_zpbtrs_blocked!(AB::Matrix{ComplexF64}, kl::Int, B::AbstractVecOrMat{ComplexF64})
+    n = size(AB, 2)
+    kl >= 0 || throw(ArgumentError("gal_zpbtrs_blocked!: kl must be non-negative (got $kl)"))
+    size(AB, 1) >= kl + 1 ||
+        throw(DimensionMismatch("gal_zpbtrs_blocked!: AB requires at least $(kl + 1) rows, got $(size(AB, 1))"))
+    size(B, 1) == n ||
+        throw(DimensionMismatch("gal_zpbtrs_blocked!: AB has $n columns, B has $(size(B, 1)) rows"))
+    (n == 0 || size(B, 2) == 0) && return B
+
+    if kl == 0
+        @inbounds for c in axes(B, 2), j in 1:n
+            d = AB[1, j]
+            B[j, c] = (B[j, c] / d) / conj(d)
+        end
+        return B
+    end
+
+    if B isa StridedVector{ComplexF64} && stride(B, 1) == 1
+        _gal_zpbtrs_blocked_mat!(AB, kl, reshape(B, n, 1))
+    elseif B isa StridedMatrix{ComplexF64} && stride(B, 1) == 1
+        _gal_zpbtrs_blocked_mat!(AB, kl, B)
+    else
+        Btmp = B isa AbstractVector ? reshape(collect(ComplexF64, B), n, 1) : Matrix{ComplexF64}(B)
+        _gal_zpbtrs_blocked_mat!(AB, kl, Btmp)
+        copyto!(B, Btmp)
+    end
+    return B
+end
+
 """
     gal_zpbtrs!(AB, kd, B) -> B
 
-Solve the factored compact lower-band Hermitian system in place. Multiple RHS columns are independent:
-with more than one Julia thread they are split into contiguous column chunks and solved in parallel,
-while BLAS itself stays single-threaded so the two levels cannot oversubscribe.
+Solve the factored compact lower-band Hermitian system in place using blocked BLAS-3 substitution
+(`gal_zpbtrs_blocked!`). Multiple RHS columns are independent: with more than one Julia thread they
+are split into contiguous column chunks and solved in parallel via `:greedy` scheduling, while BLAS
+itself stays single-threaded so the two levels cannot oversubscribe.
 """
 function gal_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
     return Utilities.with_blas_threads(1) do
         ncol = size(B, 2)
-        if B isa StridedMatrix{ComplexF64} && ncol > 1 && Threads.nthreads() > 1
+        if B isa StridedMatrix{ComplexF64} && stride(B, 1) == 1 && ncol > 1 && Threads.nthreads() > 1
             nchunk = min(Threads.nthreads(), ncol)
-            Threads.@threads for t in 1:nchunk
+            Threads.@threads :greedy for t in 1:nchunk
                 c1 = div((t - 1) * ncol, nchunk) + 1
                 c2 = div(t * ncol, nchunk)
-                _gal_zpbtrs_lapack!(AB, kd, @view B[:, c1:c2])
+                gal_zpbtrs_blocked!(AB, kd, @view B[:, c1:c2])
             end
         else
-            _gal_zpbtrs_lapack!(AB, kd, B)
+            gal_zpbtrs_blocked!(AB, kd, B)
         end
         B
     end

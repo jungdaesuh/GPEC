@@ -212,16 +212,14 @@ function _compute_match_impl(prob::MatchProblem, model::InnerLayer.ToroidalLayer
         sols_deriv = basis.xi_deriv
         mpert = size(sols, 1)
         ngrid = size(sols, 2)
-        xi = zeros(ComplexF64, mpert, ngrid, mcoil)
-        xi_deriv = zeros(ComplexF64, mpert, ngrid, mcoil)
-        for j in 1:mcoil
-            csol = 2msing + j
-            @views xi[:, :, j] .= sols[:, :, csol]
-            @views xi_deriv[:, :, j] .= sols_deriv[:, :, csol]
-            for isol in 1:2msing
-                @views xi[:, :, j] .+= cout[isol, j] .* sols[:, :, isol]
-                @views xi_deriv[:, :, j] .+= cout[isol, j] .* sols_deriv[:, :, isol]
-            end
+        xi = Array{ComplexF64,3}(undef, mpert, ngrid, mcoil)
+        xi_deriv = Array{ComplexF64,3}(undef, mpert, ngrid, mcoil)
+        copyto!(xi, @view(sols[:, :, (2msing+1):(2msing+mcoil)]))
+        copyto!(xi_deriv, @view(sols_deriv[:, :, (2msing+1):(2msing+mcoil)]))
+        if msing > 0 && mpert > 0 && ngrid > 0 && mcoil > 0
+            mn = mpert * ngrid
+            mul!(reshape(xi, mn, mcoil), reshape(@view(sols[:, :, 1:2msing]), mn, 2msing), cout, 1.0, 1.0)
+            mul!(reshape(xi_deriv, mn, mcoil), reshape(@view(sols_deriv[:, :, 1:2msing]), mn, 2msing), cout, 1.0, 1.0)
         end
 
         # Composite inner solution: add back the outer background the cut removed (match.f intotsol).

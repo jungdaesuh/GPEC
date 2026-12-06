@@ -1,5 +1,6 @@
 using TOML
 using LinearAlgebra
+using Random
 
 # TODO: this helper may belong in a shared test-utilities file rather than here.
 # TODO: come up with a Gaussian reduction test that doesn't rely on external data.
@@ -972,4 +973,166 @@ end
         @test du_riccati[:, :, 1] == ref1
         @test du_riccati[:, :, 2] == ref2
     end
+end
+
+@testset "Free.jl shared-Cholesky eigensolve guards and fallback" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    rng = Random.MersenneTwister(20261206)
+    N = 14
+
+    function make_herm_pd(rng, n; shift=5.0)
+        A = randn(rng, ComplexF64, n, n)
+        return 0.5 * (A' * A + (A' * A)') + shift * I
+    end
+    function ref_pencils(wp, wv, Nmat)
+        wt = wp + wv
+        Ev = eigen(wt, Nmat)
+        idx = sortperm(real.(Ev.values); rev=true)[end]
+        v = Ev.vectors[:, idx]
+        vn = real(dot(v, Nmat, v))
+        vac_ev = try
+            minimum(real.(eigvals(Hermitian(wv), Hermitian(Nmat))))
+        catch
+            minimum(real.(eigvals(Matrix(Hermitian(wv)), Matrix(Hermitian(Nmat)))))
+        end
+        return (
+            total_eigenvalue=ComplexF64(Ev.values[idx]),
+            plasma_energy=ComplexF64(dot(v, wp * v)) / vn,
+            vacuum_energy=ComplexF64(dot(v, wv * v)) / vn,
+            vacuum_eigenvalue=max(0.0, vac_ev),
+        )
+    end
+
+    A = randn(rng, ComplexF64, N, N)
+    wp_herm = 0.5 * (A + A')
+    wv = make_herm_pd(rng, N; shift=1.0)
+    Nmat = make_herm_pd(rng, N; shift=5.0)
+    S_skew = 1.0im * make_herm_pd(rng, N; shift=2.0)  # strictly skew-Hermitian with strictly positive imaginary Rayleigh quotient
+
+    # 1. 1e-13 Hermitian noise -> fast path activates (exact real total_eigenvalue) and matches QZ reference.
+    wt_scale = norm(wp_herm + wv)
+    skew_norm = norm(S_skew - S_skew')
+    wp_noisy = wp_herm + (1e-13 * wt_scale / skew_norm) * S_skew
+    @test FFS._is_nearly_hermitian(wp_noisy + wv, 1e-12)
+    res_fast = FFS._solve_free_total_pencils(wp_noisy, wv, Nmat)
+    ref_fast = ref_pencils(wp_noisy, wv, Nmat)
+    @test imag(res_fast.total_eigenvalue) === 0.0
+    @test abs(real(res_fast.total_eigenvalue) - real(ref_fast.total_eigenvalue)) / abs(ref_fast.total_eigenvalue) < 1e-14
+    @test abs(res_fast.plasma_energy - ref_fast.plasma_energy) / max(abs(ref_fast.plasma_energy), 1.0) < 1e-12
+    @test abs(res_fast.vacuum_energy - ref_fast.vacuum_energy) / max(abs(ref_fast.vacuum_energy), 1.0) < 1e-12
+    @test abs(res_fast.vacuum_eigenvalue - ref_fast.vacuum_eigenvalue) / max(abs(ref_fast.vacuum_eigenvalue), 1.0) < 1e-13
+
+    # 2. 1e-11 skew perturbation -> fallback to eigen(wt, Nmat) preserves observable imaginary part.
+    wp_skew = wp_herm + (1e-11 * wt_scale / skew_norm) * S_skew
+    @test !FFS._is_nearly_hermitian(wp_skew + wv, 1e-12)
+    res_skew = FFS._solve_free_total_pencils(wp_skew, wv, Nmat)
+    ref_skew = ref_pencils(wp_skew, wv, Nmat)
+    @test abs(imag(ref_skew.total_eigenvalue)) > 1e-12
+    @test abs(imag(res_skew.total_eigenvalue)) > 1e-12
+    @test abs(res_skew.total_eigenvalue - ref_skew.total_eigenvalue) / abs(ref_skew.total_eigenvalue) < 1e-14
+    @test abs(res_skew.plasma_energy + res_skew.vacuum_energy - res_skew.total_eigenvalue) / abs(res_skew.total_eigenvalue) < 1e-13
+
+    # 3. Non-PD Hermitian Nmat -> Cholesky guard triggers fallback cleanly without PosDefException.
+    Nmat_indef = Matrix{ComplexF64}(Diagonal([isodd(i) ? -2.0 - 0.1 * i : 3.0 + 0.2 * i for i in 1:N]))
+    @test !issuccess(cholesky(Hermitian(Nmat_indef); check=false))
+    res_nonpd = FFS._solve_free_total_pencils(wp_herm, wv, Nmat_indef)
+    ref_nonpd = ref_pencils(wp_herm, wv, Nmat_indef)
+    @test abs(res_nonpd.total_eigenvalue - ref_nonpd.total_eigenvalue) / max(abs(ref_nonpd.total_eigenvalue), 1.0) < 1e-13
+    @test abs(res_nonpd.vacuum_eigenvalue - ref_nonpd.vacuum_eigenvalue) / max(abs(ref_nonpd.vacuum_eigenvalue), 1.0) < 1e-13
+
+    # 4. Zero, nonfinite, and extreme-scale guards on _is_nearly_hermitian.
+    @test !FFS._is_nearly_hermitian(zeros(ComplexF64, 4, 4), 1e-12)
+    bad_nan = copy(wp_herm); bad_nan[2, 3] = ComplexF64(NaN, 0.0)
+    @test !FFS._is_nearly_hermitian(bad_nan, 1e-12)
+    @test FFS._is_nearly_hermitian(1e200 .* wp_herm, 1e-12)
+    @test FFS._is_nearly_hermitian(1e-200 .* wp_herm, 1e-12)
+end
+
+@testset "Asymptotics sing_matmul!, shared surface derivatives, and _matched_profiles" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    rng = Random.MersenneTwister(20261207)
+
+    # sing_matmul! BLAS-3 vs direct scalar reference, zero allocations, empty/error boundaries.
+    let m = 17, n = 34, nrow = 17
+        a = randn(rng, ComplexF64, nrow, 2m, 2)
+        b = randn(rng, ComplexF64, m, n, 2)
+        out_fast = zeros(ComplexF64, nrow, n, 2)
+        out_ref = zeros(ComplexF64, nrow, n, 2)
+        for j in 1:2, col in 1:n
+            out_ref[:, col, j] .= a[:, 1:m, j] * b[:, col, 1] .+ a[:, (m+1):(2m), j] * b[:, col, 2]
+        end
+        FFS.sing_matmul!(out_fast, a, b)
+        @test norm(out_fast - out_ref) / norm(out_ref) < 1e-15
+        @test (@allocated FFS.sing_matmul!(out_fast, a, b)) == 0
+        @test_throws ErrorException FFS.sing_matmul!(out_fast, zeros(ComplexF64, nrow, 2m + 1, 2), b)
+    end
+
+    # Shared surface spline derivatives match unshared evaluation bit-for-bit on both sig = ±1
+    # without mutating the cached derivative arrays.
+    ex = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example")
+    inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+    equil = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+        GeneralizedPerturbedEquilibrium.equilibrium_config(inputs, ex),
+        GeneralizedPerturbedEquilibrium.analytic_config(inputs))
+    prob = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(equil; GeneralizedPerturbedEquilibrium.force_balance_keywords(inputs, ex)...)
+    ctrl, intr, equil, _, mats = GeneralizedPerturbedEquilibrium._prepare_solve(prob, GeneralizedPerturbedEquilibrium.force_balance_algorithm(inputs))
+    @test intr.msing >= 1
+    s = intr.sing[1]
+    derivs = FFS._eval_surface_matrix_derivs(mats, s.psifac, intr.numpert_total)
+    f_snap = copy(derivs.f_lower); g_snap = copy(derivs.g); k_snap = copy(derivs.k)
+    for sig in (-1.0, 1.0)
+        a_shared = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=sig, surface_derivs=derivs)
+        a_direct = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=sig)
+        @test a_shared.alpha == a_direct.alpha
+        @test a_shared.power == a_direct.power
+        @test a_shared.vmat == a_direct.vmat
+    end
+    @test derivs.f_lower == f_snap && derivs.g == g_snap && derivs.k == k_snap
+
+    # _compute_node_xi_s_singlethread! and _matched_profiles shape/zeroing/parity (including ngrid_f=0, 1, multi).
+    N = intr.numpert_total
+    psi_grid = collect(range(0.15, 0.85; length=12))
+    q_grid = equil.profiles.q_spline.(psi_grid)
+    issing = falses(length(psi_grid)); issing[4] = true; issing[9] = true
+    xi_m = randn(rng, ComplexF64, N, length(psi_grid), N)
+    dxi_m = randn(rng, ComplexF64, N, length(psi_grid), N)
+    basis = FFS.OuterSolutionBasis(psi_grid, q_grid, issing, xi_m, dxi_m, Array{ComplexF64,3}(undef, 0, 0, 0), zeros(Float64, 0, 2))
+    dummy_model = GeneralizedPerturbedEquilibrium.GGJModel()
+    dummy_match = FFS.MatchResult(zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 2),
+        ComplexF64[], 0.0, zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), xi_m, dxi_m,
+        Vector{Float64}[], Matrix{ComplexF64}[], Matrix{ComplexF64}[],
+        GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayerParameters[], dummy_model, nothing)
+    prof = FFS._matched_profiles(basis, dummy_match, mats)
+    keep_idx = findall(!, issing)
+    @test prof.step == length(keep_idx)
+    @test size(prof.u_store) == (N, N, 2, length(keep_idx))
+    @test all(iszero, prof.u_store[:, :, 2, :])
+    ref_xis = Matrix{ComplexF64}(undef, N, N)
+    for (ip, k) in enumerate(keep_idx)
+        @test prof.u_store[:, :, 1, ip] == xi_m[:, k, :]
+        @test prof.du_store[:, :, ip] == dxi_m[:, k, :]
+        FFS.compute_node_xi_s!(ref_xis, @view(dxi_m[:, k, :]), @view(xi_m[:, k, :]), mats, psi_grid[k])
+        @test prof.xi_s_store[:, :, ip] == ref_xis
+    end
+
+    # Edge cases: all points singular (ngrid_f == 0) and single kept node (ngrid_f == 1).
+    basis_empty = FFS.OuterSolutionBasis(psi_grid[1:2], q_grid[1:2], trues(2), xi_m[:, 1:2, :], dxi_m[:, 1:2, :],
+        Array{ComplexF64,3}(undef, 0, 0, 0), zeros(Float64, 0, 2))
+    match_empty = FFS.MatchResult(zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 2),
+        ComplexF64[], 0.0, zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), xi_m[:, 1:2, :], dxi_m[:, 1:2, :],
+        Vector{Float64}[], Matrix{ComplexF64}[], Matrix{ComplexF64}[],
+        GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayerParameters[], dummy_model, nothing)
+    prof_empty = FFS._matched_profiles(basis_empty, match_empty, mats)
+    @test prof_empty.step == 0 && size(prof_empty.u_store) == (N, N, 2, 0)
+
+    basis_one = FFS.OuterSolutionBasis(psi_grid[1:1], q_grid[1:1], falses(1), xi_m[:, 1:1, :], dxi_m[:, 1:1, :],
+        Array{ComplexF64,3}(undef, 0, 0, 0), zeros(Float64, 0, 2))
+    match_one = FFS.MatchResult(zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 2),
+        ComplexF64[], 0.0, zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), xi_m[:, 1:1, :], dxi_m[:, 1:1, :],
+        Vector{Float64}[], Matrix{ComplexF64}[], Matrix{ComplexF64}[],
+        GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayerParameters[], dummy_model, nothing)
+    prof_one = FFS._matched_profiles(basis_one, match_one, mats)
+    @test prof_one.step == 1 && size(prof_one.u_store) == (N, N, 2, 1) && all(iszero, prof_one.u_store[:, :, 2, :])
+    FFS.compute_node_xi_s!(ref_xis, @view(dxi_m[:, 1, :]), @view(xi_m[:, 1, :]), mats, psi_grid[1])
+    @test prof_one.xi_s_store[:, :, 1] == ref_xis
 end

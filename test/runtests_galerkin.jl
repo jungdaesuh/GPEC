@@ -1,5 +1,6 @@
 using Test
 using LinearAlgebra
+using Random
 using TOML
 
 # The Galerkin banded LU solve must survive the ~25-decade diagonal spread of the assembled system:
@@ -207,4 +208,104 @@ end
     result, dp, _ = FFS.galerkin_solve(ctrl, equil, mats, intr; wv=nothing)
     @test result.solver == "LU"
     @test dp.raw ≈ delta[1:(2 * msing), 1:(2 * msing)] rtol = 1e-12
+end
+
+@testset "Galerkin blocked BLAS-3 gal_zpbtrs_blocked! parity and boundaries" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    rng = Random.MersenneTwister(20261205)
+
+    function make_spd_lower_band(rng, n::Int, kl::Int; diag_scale=1.0)
+        AB = zeros(ComplexF64, kl + 1, n)
+        for j in 1:n
+            d = diag_scale isa AbstractVector ? diag_scale[j] : diag_scale
+            # Diagonally dominant Hermitian lower band ensures Cholesky succeeds.
+            AB[1, j] = ComplexF64(d * (2.0 * kl + 5.0 + 0.5 * sin(j)), 0.0)
+            for off in 1:min(kl, n - j)
+                s = sqrt(d * (diag_scale isa AbstractVector ? diag_scale[j + off] : diag_scale))
+                AB[1 + off, j] = 0.25 * s * ComplexF64(randn(rng), randn(rng))
+            end
+        end
+        @assert FFS.gal_zpbtrf!(AB, kl)
+        return AB
+    end
+
+    # Randomized cases covering exact block multiples, partial last blocks, ndim < kl,
+    # nrhs == 1, single-element systems, and multi-column threaded solves.
+    cases = [
+        (ndim=1, kl=1, nrhs=1),
+        (ndim=1, kl=4, nrhs=3),
+        (ndim=5, kl=12, nrhs=4),      # ndim < kl
+        (ndim=17, kl=5, nrhs=1),      # nrhs == 1, partial last block
+        (ndim=24, kl=6, nrhs=7),      # exact multiple
+        (ndim=67, kl=16, nrhs=13),    # multi-block + partial last block
+        (ndim=128, kl=32, nrhs=19),   # realistic multi-block width
+    ]
+    for c in cases
+        AB = make_spd_lower_band(rng, c.ndim, c.kl)
+        B0 = randn(rng, ComplexF64, c.ndim, c.nrhs)
+        B_lap = copy(B0)
+        B_blk = copy(B0)
+        B_par = copy(B0)
+        FFS._gal_zpbtrs_lapack!(AB, c.kl, B_lap)
+        FFS.gal_zpbtrs_blocked!(AB, c.kl, B_blk)
+        FFS.gal_zpbtrs!(AB, c.kl, B_par)
+        @test norm(B_blk - B_lap) / norm(B_lap) < 1e-14
+        @test norm(B_par - B_lap) / norm(B_lap) < 1e-14
+    end
+
+    # Ill-conditioned diagonal scaling (8 decades) matches LAPACK reference within 1e-14.
+    let n = 45, kl = 12, nrhs = 6
+        scales = [10.0^(-4.0 + 8.0 * (j - 1) / (n - 1)) for j in 1:n]
+        AB = make_spd_lower_band(rng, n, kl; diag_scale=scales)
+        B0 = randn(rng, ComplexF64, n, nrhs)
+        B_lap = copy(B0); B_blk = copy(B0)
+        FFS._gal_zpbtrs_lapack!(AB, kl, B_lap)
+        FFS.gal_zpbtrs_blocked!(AB, kl, B_blk)
+        @test norm(B_blk - B_lap) / norm(B_lap) < 1e-14
+    end
+
+    # Vector RHS (nrhs == 1 as 1D StridedVector) and non-unit-stride view fallback.
+    let n = 29, kl = 8
+        AB = make_spd_lower_band(rng, n, kl)
+        b_vec = randn(rng, ComplexF64, n)
+        v_lap = copy(b_vec); v_blk = copy(b_vec)
+        FFS._gal_zpbtrs_lapack!(AB, kl, v_lap)
+        FFS.gal_zpbtrs_blocked!(AB, kl, v_blk)
+        @test norm(v_blk - v_lap) / norm(v_lap) < 1e-14
+
+        B_pad = randn(rng, ComplexF64, 2n, 3)
+        B_view = @view B_pad[1:2:end, :]
+        B_ref = Matrix{ComplexF64}(B_view)
+        FFS._gal_zpbtrs_lapack!(AB, kl, B_ref)
+        FFS.gal_zpbtrs_blocked!(AB, kl, B_view)
+        @test norm(B_view - B_ref) / norm(B_ref) < 1e-14
+    end
+
+    # kl == 0 (pure diagonal), including extreme magnitudes that would overflow abs2(d).
+    let n = 8, nrhs = 3
+        AB = zeros(ComplexF64, 1, n)
+        for j in 1:n
+            AB[1, j] = ComplexF64(1.0 + 0.3 * j, 0.0)
+        end
+        B0 = randn(rng, ComplexF64, n, nrhs)
+        B_lap = copy(B0); B_blk = copy(B0)
+        FFS._gal_zpbtrs_lapack!(AB, 0, B_lap)
+        FFS.gal_zpbtrs_blocked!(AB, 0, B_blk)
+        @test norm(B_blk - B_lap) / norm(B_lap) < 1e-14
+
+        # Extreme-scale diagonal: sequential division by d and conj(d) avoids d^2 overflow/underflow.
+        AB_ext = ComplexF64[1e200 1e-200]
+        b_ext = ComplexF64[2e200 + 4e200im, 3e-200 - 5e-200im]
+        FFS.gal_zpbtrs_blocked!(AB_ext, 0, b_ext)
+        @test all(isfinite, b_ext)
+        @test b_ext[1] ≈ (2.0 + 4.0im) * 1e-200 rtol = 1e-14
+        @test b_ext[2] ≈ (3.0 - 5.0im) * 1e200 rtol = 1e-14
+    end
+
+    # Empty dimensions are clean no-ops; mismatched shapes throw.
+    @test FFS.gal_zpbtrs_blocked!(zeros(ComplexF64, 3, 0), 2, zeros(ComplexF64, 0, 2)) == zeros(ComplexF64, 0, 2)
+    @test FFS.gal_zpbtrs_blocked!(zeros(ComplexF64, 3, 4), 2, zeros(ComplexF64, 4, 0)) == zeros(ComplexF64, 4, 0)
+    @test_throws ArgumentError FFS.gal_zpbtrs_blocked!(zeros(ComplexF64, 2, 4), -1, zeros(ComplexF64, 4, 2))
+    @test_throws DimensionMismatch FFS.gal_zpbtrs_blocked!(zeros(ComplexF64, 2, 4), 2, zeros(ComplexF64, 4, 2))
+    @test_throws DimensionMismatch FFS.gal_zpbtrs_blocked!(zeros(ComplexF64, 3, 4), 2, zeros(ComplexF64, 5, 2))
 end

@@ -15,8 +15,9 @@ function asymptotic_bases(chunks::Vector{IntegrationChunk}, ctrl::ForceFreeState
         chunk.needs_crossing || continue
         singp = intr.sing[chunk.ising]
         dpsi = singp.psifac - chunk.psi_end
-        left_series = compute_sing_asymptotics(singp, ctrl, equil, mats, intr; sig=-1.0)
-        right_series = compute_sing_asymptotics(singp, ctrl, equil, mats, intr; sig=1.0)
+        derivs = _eval_surface_matrix_derivs(mats, singp.psifac, intr.numpert_total)
+        left_series = compute_sing_asymptotics(singp, ctrl, equil, mats, intr; sig=-1.0, surface_derivs=derivs)
+        right_series = compute_sing_asymptotics(singp, ctrl, equil, mats, intr; sig=1.0, surface_derivs=derivs)
         bases[chunk.ising] = (; dpsi, left=sing_get_ua(left_series, dpsi), right=sing_get_ua(right_series, dpsi), left_series, right_series)
     end
     return bases

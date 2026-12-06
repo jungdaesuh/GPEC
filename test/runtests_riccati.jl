@@ -1,4 +1,4 @@
-using LinearAlgebra, Logging, TOML
+using LinearAlgebra, Logging, Random, TOML
 
 const FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
 
@@ -289,6 +289,75 @@ end
             @test first_prop.u !== second_prop.u
             @test all(k -> first_prop.steps[k] == second_prop.steps[k], eachindex(first_prop.steps))
             @test all(k -> first_prop.steps[k] !== second_prop.steps[k], eachindex(first_prop.steps))
+        end
+    end
+
+    @testset "banded DeltaPrimeBVP matches dense reference across msing, edge-BC, and singular fallback" begin
+        rng = Random.MersenneTwister(20261208)
+
+        # msing == 0 empty boundary returns cleanly shaped empty arrays.
+        bvp0 = FFS._assemble_bvp_banded(Matrix{ComplexF64}[], Matrix{ComplexF64}[], zeros(ComplexF64, 6, 3),
+            Int[], 0, 3, Matrix{ComplexF64}(I, 3, 3), 1.0)
+        dp0, dpr0, dps0 = FFS._solve_bvp_banded_pest3(bvp0)
+        @test size(dp0) == (0, 0) && size(dpr0) == (0, 0) && size(dps0) == (6, 0)
+        def0, defs0 = FFS._solve_bvp_banded_delta_ef(bvp0)
+        @test size(def0) == (0, 3) && size(defs0) == (6, 3)
+
+        # Randomized property tests across msing ∈ {1, 3, 5}, with and without vacuum edge (wv).
+        for (msing, N, use_wv) in ((1, 1, true), (1, 6, false), (1, 8, true), (3, 10, true), (3, 10, false), (5, 16, true), (5, 16, false))
+            eps_pert = 0.02 / sqrt(N)
+            uShootR = [Matrix{ComplexF64}(I, 2N, 2N) .+ eps_pert * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uShootL = [Matrix{ComplexF64}(I, 2N, 2N) .+ eps_pert * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uAxis = [Matrix{ComplexF64}(I, N, N); eps_pert * randn(rng, ComplexF64, N, N)]
+            ipert_all = [clamp(mod1(2 * j + 1, N), 1, N) for j in 1:msing]
+            C = randn(rng, ComplexF64, N, N)
+            wv = use_wv ? (0.5 * (C' * C + (C' * C)') ./ N + 2.0 * I) : nothing
+            psio = 1.15
+
+            M_dense, col_edge = FFS._assemble_bvp(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            dp_ref, dpr_ref, dps_ref = FFS._solve_bvp_and_combine_pest3(M_dense, msing, N, ipert_all, false)
+
+            bvp = FFS._assemble_bvp_banded(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            @test bvp.kl <= 3 * N && bvp.ku <= 3 * N
+            dp_b, dpr_b, dps_b = FFS._solve_bvp_banded_pest3(bvp)
+
+            @test norm(dp_b - dp_ref) / max(norm(dp_ref), 1e-30) < 1e-14
+            @test norm(dpr_b - dpr_ref) / max(norm(dpr_ref), 1e-30) < 1e-14
+            @test norm(dps_b - dps_ref) / max(norm(dps_ref), 1e-30) < 1e-14
+
+            if use_wv
+                def_ref, defs_ref = FFS._solve_bvp_delta_ef(M_dense, col_edge, msing, N, ipert_all)
+                def_b, defs_b = FFS._solve_bvp_banded_delta_ef(bvp)
+                @test norm(def_b - def_ref) / max(norm(def_ref), 1e-30) < 1e-14
+                @test norm(defs_b - defs_ref) / max(norm(defs_ref), 1e-30) < 1e-14
+                # Dirichlet edge condition: edge coefficients equal identity.
+                @test defs_b[col_edge, :] == Matrix{ComplexF64}(I, N, N)
+            else
+                @test_throws ArgumentError FFS._solve_bvp_banded_delta_ef(bvp)
+            end
+        end
+
+        # Singular BVP fallback: rank-deficient uAxis triggers gbtrf! info > 0 -> dense pinv fallback
+        # with matching warning and < 1e-13 agreement against dense _solve_bvp_and_combine_pest3.
+        let msing = 2, N = 4
+            uShootR = [Matrix{ComplexF64}(I, 2N, 2N) .+ 0.05 * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uShootL = [Matrix{ComplexF64}(I, 2N, 2N) .+ 0.05 * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uAxis = [Matrix{ComplexF64}(I, N, N); 0.05 * randn(rng, ComplexF64, N, N)]
+            uAxis[:, end] .= 0  # exact zero column -> rank-deficient BVP (gbtrf! returns info > 0)
+            ipert_all = [2, 3]
+            wv = Matrix{ComplexF64}(2.0 * I, N, N)
+            psio = 1.0
+
+            M_sing, _ = FFS._assemble_bvp(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            dp_ref, dpr_ref, dps_ref = @test_logs (:warn, r"LU factorization singular.*pseudo-inverse fallback") (
+                FFS._solve_bvp_and_combine_pest3(M_sing, msing, N, ipert_all, false))
+            bvp_sing = FFS._assemble_bvp_banded(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            dp_b, dpr_b, dps_b = @test_logs (:warn, r"LU factorization singular.*pseudo-inverse fallback") (
+                FFS._solve_bvp_banded_pest3(bvp_sing))
+
+            @test dp_b ≈ dp_ref rtol = 1e-13 atol = 1e-13
+            @test dpr_b ≈ dpr_ref rtol = 1e-13 atol = 1e-13
+            @test dps_b ≈ dps_ref rtol = 1e-13 atol = 1e-13
         end
     end
 

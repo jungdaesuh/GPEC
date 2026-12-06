@@ -267,6 +267,154 @@ for fast evaluation in `free_compute_total` during the edge dW scan.
     end
 end
 
+# True iff `A` is finite, nonzero, and satisfies ||A - A'||_F / ||A||_F <= rtol (zero allocations,
+# rescaled by max|A_ij| to avoid overflow/underflow).
+function _is_nearly_hermitian(A::AbstractMatrix{ComplexF64}, rtol::Float64=1e-12)
+    n = size(A, 1)
+    size(A, 2) == n || return false
+    scale = 0.0
+    @inbounds for idx in eachindex(A)
+        x = A[idx]
+        isfinite(x) || return false
+        ax = abs(x)
+        ax > scale && (scale = ax)
+    end
+    scale == 0.0 && return false
+    inv_scale = inv(scale)
+    norm_sq = 0.0
+    skew_sq = 0.0
+    @inbounds for j in 1:n
+        d = A[j, j] * inv_scale
+        norm_sq += abs2(d)
+        im_d = imag(d)
+        skew_sq += 4.0 * im_d * im_d
+        for i in (j+1):n
+            a = A[i, j] * inv_scale
+            b = A[j, i] * inv_scale
+            norm_sq += abs2(a) + abs2(b)
+            skew_sq += 2.0 * abs2(a - conj(b))
+        end
+    end
+    return norm_sq > 0.0 && sqrt(skew_sq / norm_sq) <= rtol
+end
+
+# Minimum eigenvalue of the Hermitian vacuum pencil (Hermitian(wv), L*L'), clamped to >= 0,
+# overwriting `work` (N×N) in place. Mirrors the upper triangle of `wv` to match `Hermitian(wv)`.
+function _vacuum_min_eigenvalue!(work::Matrix{ComplexF64}, wv::AbstractMatrix{ComplexF64}, L)
+    n = size(work, 1)
+    @inbounds for j in 1:n
+        work[j, j] = ComplexF64(real(wv[j, j]), 0.0)
+        for i in 1:(j-1)
+            u = wv[i, j]
+            work[i, j] = u
+            work[j, i] = conj(u)
+        end
+    end
+    ldiv!(L, work)
+    rdiv!(work, L')
+    return max(0.0, minimum(eigvals!(Hermitian(work))))
+end
+
+# Solve the generalized total-energy pencil (wp + wv, Nmat) and vacuum pencil (wv, Nmat) for
+# the least-stable mode energies. Reuses one Cholesky factor of `Nmat` and Hermitian `eigen!`
+# when `wt = wp + wv` is Hermitian within 1e-12 relative Frobenius norm and `Nmat` is positive
+# definite; falls back cleanly to general `eigen(wt, Nmat)` otherwise.
+@with_pool pool function _solve_free_total_pencils(
+    wp::AbstractMatrix{ComplexF64},
+    wv::AbstractMatrix{ComplexF64},
+    Nmat::AbstractMatrix{ComplexF64}
+)
+    Npert = size(wp, 1)
+    wt = acquire!(pool, ComplexF64, Npert, Npert)
+    tmp_v = acquire!(pool, ComplexF64, Npert)
+    wt .= wp .+ wv
+
+    nmat_finite = true
+    @inbounds for idx in eachindex(Nmat)
+        if !isfinite(Nmat[idx])
+            nmat_finite = false
+            break
+        end
+    end
+
+    N_chol = acquire!(pool, ComplexF64, Npert, Npert)
+    F_N = if nmat_finite
+        copyto!(N_chol, Nmat)
+        cholesky!(Hermitian(N_chol); check=false)
+    else
+        nothing
+    end
+    nmat_pd = F_N !== nothing && issuccess(F_N)
+
+    if nmat_pd && _is_nearly_hermitian(wt, 1e-12)
+        # Hermitian fast path: reuse L = F_N.L for both 0.5*(wt + wt') and wv.
+        @inbounds for j in 1:Npert
+            wt[j, j] = ComplexF64(real(wt[j, j]), 0.0)
+            for i in (j+1):Npert
+                h = 0.5 * (wt[i, j] + conj(wt[j, i]))
+                wt[i, j] = h
+                wt[j, i] = conj(h)
+            end
+        end
+        L = F_N.L
+        ldiv!(L, wt)
+        rdiv!(wt, L')
+        E1 = eigen!(Hermitian(wt))
+        total_eigenvalue = ComplexF64(E1.values[1])
+
+        v = acquire!(pool, ComplexF64, Npert)
+        copyto!(v, @view(E1.vectors[:, 1]))
+        ldiv!(L', v)
+        vnorm = real(dot(v, Nmat, v))
+        mul!(tmp_v, wp, v)
+        plasma_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+        mul!(tmp_v, wv, v)
+        vacuum_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+
+        vacuum_eigenvalue = _vacuum_min_eigenvalue!(wt, wv, L)
+        return (
+            total_eigenvalue=total_eigenvalue,
+            plasma_energy=plasma_energy,
+            vacuum_energy=vacuum_energy,
+            vacuum_eigenvalue=vacuum_eigenvalue,
+        )
+    end
+
+    # Fallback: skewed (> 1e-12) or non-PD Nmat — general QZ eigensolve.
+    Ev = eigen(wt, Nmat)
+    evals_real = acquire!(pool, Float64, Npert)
+    eindex = acquire!(pool, Int, Npert)
+    @inbounds for i in 1:Npert
+        evals_real[i] = real(Ev.values[i])
+    end
+    sortperm!(eindex, evals_real; rev=true)
+    imin = eindex[Npert]
+    total_eigenvalue = ComplexF64(Ev.values[imin])
+
+    # Plasma and vacuum energy components for the leading eigenvector via power quotients:
+    # plasma_energy + vacuum_energy = total_eigenvalue (wt = wp + wv; λ = v'*wt*v / v'*N*v).
+    v = @view Ev.vectors[:, imin]
+    vnorm = real(dot(v, Nmat, v))
+    mul!(tmp_v, wp, v)
+    plasma_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+    mul!(tmp_v, wv, v)
+    vacuum_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+
+    # Smallest eigenvalue of the vacuum matrix alone via the pencil (wv, N), clamped to zero.
+    vacuum_eigenvalue = if nmat_pd
+        _vacuum_min_eigenvalue!(wt, wv, F_N.L)
+    else
+        max(0.0, minimum(real.(eigvals(Matrix(Hermitian(wv)), Matrix(Hermitian(Nmat))))))
+    end
+
+    return (
+        total_eigenvalue=total_eigenvalue,
+        plasma_energy=plasma_energy,
+        vacuum_energy=vacuum_energy,
+        vacuum_eigenvalue=vacuum_eigenvalue,
+    )
+end
+
 """
     free_compute_total(equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, intr::ForceFreeStatesInternal, odet::OdeState) -> NamedTuple
 
@@ -282,14 +430,9 @@ NamedTuple `(total_eigenvalue, plasma_energy, vacuum_energy, vacuum_eigenvalue)`
     return Utilities.with_blas_threads(1) do
     Npert = intr.numpert_total
     wp = zeros!(pool, ComplexF64, Npert, Npert)
-    eigenvalues = zeros!(pool, ComplexF64, Npert)
-    wt = zeros!(pool, ComplexF64, Npert, Npert)
     wv = zeros!(pool, ComplexF64, Npert, Npert)
     Nmat = zeros!(pool, ComplexF64, Npert, Npert)
     jmat_local = zeros!(pool, ComplexF64, 2 * intr.mpert - 1)
-    eindex = zeros!(pool, Int, Npert)
-    evals_real = zeros!(pool, Float64, Npert)
-    tmp_v = zeros!(pool, ComplexF64, Npert)
 
     dV_dpsi = equil.profiles.dVdpsi_spline(odet.psifac)
 
@@ -311,35 +454,6 @@ NamedTuple `(total_eigenvalue, plasma_energy, vacuum_energy, vacuum_eigenvalue)`
     mats.ideal.J_spline(jmat_local, odet.psifac; hint=mats._hint)
     power_norm_matrix!(Nmat, jmat_local, intr.mpert, intr.npert, dV_dpsi)
 
-    # Total energy matrix and generalized eigen-decomposition of the pencil (W, N) — the
-    # eigenvalues are power-normalized, Jacobian-invariant mode energies
-    wt .= wp .+ wv
-    Ev = eigen(wt, Nmat)
-
-    # Sort eigenvalues by descending real part
-    @inbounds for i in 1:Npert
-        evals_real[i] = real(Ev.values[i])
-    end
-    sortperm!(eindex, evals_real; rev=true)
-    for ipert in 1:Npert
-        wt[:, ipert] .= Ev.vectors[:, eindex[Npert+1-ipert]]
-        eigenvalues[ipert] = Ev.values[eindex[Npert+1-ipert]]
-    end
-
-    # Plasma and vacuum energy components for the leading eigenvector via power quotients:
-    # plasma_energy + vacuum_energy = total_eigenvalue (wt = wp + wv; λ = v'*wt*v / v'*N*v).
-    v = @view wt[:, 1]
-    vnorm = real(dot(v, Nmat, v))
-    mul!(tmp_v, wp, v)
-    plasma_energy = ComplexF64(dot(v, tmp_v)) / vnorm
-    mul!(tmp_v, wv, v)
-    vacuum_energy = ComplexF64(dot(v, tmp_v)) / vnorm
-
-    # Smallest eigenvalue of the vacuum matrix alone via the pencil (wv, N), so all four outputs
-    # share the power-normalized units. The singfac-scaled wv should be PSD by construction
-    # (congruence of PSD wv_raw); clamp numerical noise to zero.
-    vacuum_eigenvalue = max(0.0, minimum(real.(eigvals(Hermitian(wv), Hermitian(Nmat)))))
-
-    return (total_eigenvalue=eigenvalues[1], plasma_energy=plasma_energy, vacuum_energy=vacuum_energy, vacuum_eigenvalue=vacuum_eigenvalue)
+    return _solve_free_total_pencils(wp, wv, Nmat)
     end
 end

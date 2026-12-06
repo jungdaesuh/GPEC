@@ -145,30 +145,69 @@ function require_solution(result::ForceFreeStatesResult, calc::AbstractString)
     return false
 end
 
+# Fill a contiguous radial index range of `SolutionProfiles` directly from `m.xi`/`m.xi_deriv`
+# with per-task spline hint and pooled scratch. Caller owns `Utilities.with_blas_threads(1)`.
+@with_pool pool function _fill_matched_profiles_range!(
+    u_store::Array{ComplexF64,4},
+    du_store::Array{ComplexF64,3},
+    xi_s_store::Array{ComplexF64,3},
+    xi_src::Array{ComplexF64,3},
+    dxi_src::Array{ComplexF64,3},
+    keep_idx::Vector{Int},
+    psi_f::Vector{Float64},
+    mats::MatrixSplines,
+    ip_range::UnitRange{Int}
+)
+    npert = size(u_store, 1)
+    amat = acquire!(pool, ComplexF64, npert, npert)
+    bmat = similar!(pool, amat)
+    cmat = similar!(pool, amat)
+    hint = Ref(1)
+    @views for ip in ip_range
+        k = keep_idx[ip]
+        u1 = u_store[:, :, 1, ip]
+        du1 = du_store[:, :, ip]
+        u1 .= xi_src[:, k, :]
+        du1 .= dxi_src[:, k, :]
+        _compute_node_xi_s_singlethread!(xi_s_store[:, :, ip], du1, u1, mats, psi_f[ip], amat, bmat, cmat; hint=hint)
+    end
+    return nothing
+end
+
 # Pack the matched solution `m`, on the grid of `basis`, into `SolutionProfiles`: on-surface `issing` points are
 # dropped and Ξ_s = −A⁻¹(B·Ξ′ + C·Ξ) as in `sing_der!`.
 function _matched_profiles(basis::OuterSolutionBasis, m::MatchResult, mats::MatrixSplines)
     npert = size(m.xi, 1)
 
-    keep = .!basis.issing
-    psi_f = basis.psi[keep]
-    q_f = basis.q[keep]
-    xi_f = m.xi[:, keep, :]          # (npert, ngrid_f, mcoil)
-    dxi_f = m.xi_deriv[:, keep, :]
-    ngrid_f = length(psi_f)
+    keep_idx = findall(!, basis.issing)
+    ngrid_f = length(keep_idx)
+    psi_f = basis.psi[keep_idx]
+    q_f = basis.q[keep_idx]
 
-    # u_store[:, :, 2] stays zero: the conjugate momentum has no consumer on this path.
-    u_store = zeros(ComplexF64, npert, npert, 2, ngrid_f)
-    du_store = zeros(ComplexF64, npert, npert, ngrid_f)
-    xi_s_store = zeros(ComplexF64, npert, npert, ngrid_f)
+    # u_store[:, :, 2] stays zero: the conjugate momentum has no consumer on this path,
+    # while keeping 3rd-dim size 2 preserves the `SolutionProfiles` shape contract.
+    u_store = Array{ComplexF64,4}(undef, npert, npert, 2, ngrid_f)
+    fill!(@view(u_store[:, :, 2, :]), zero(ComplexF64))
+    du_store = Array{ComplexF64,3}(undef, npert, npert, ngrid_f)
+    xi_s_store = Array{ComplexF64,3}(undef, npert, npert, ngrid_f)
 
-    hint = Ref(1)
-    for ip in 1:ngrid_f
-        ξ = @view xi_f[:, ip, :]
-        ξ′ = @view dxi_f[:, ip, :]
-        @views u_store[:, :, 1, ip] .= ξ
-        @views du_store[:, :, ip] .= ξ′
-        @views compute_node_xi_s!(xi_s_store[:, :, ip], ξ′, ξ, mats, psi_f[ip]; hint=hint)
+    ngrid_f == 0 && return SolutionProfiles(:unit_edge, ngrid_f, psi_f, q_f, u_store, du_store, xi_s_store)
+
+    Utilities.with_blas_threads(1) do
+        nthreads = Threads.nthreads()
+        if nthreads > 1 && ngrid_f >= 2
+            # Warm node 1 serially so lazy spline transposes initialize once before spawning tasks.
+            _fill_matched_profiles_range!(u_store, du_store, xi_s_store, m.xi, m.xi_deriv, keep_idx, psi_f, mats, 1:1)
+            rem = ngrid_f - 1
+            nchunk = min(nthreads, rem)
+            Threads.@threads :greedy for t in 1:nchunk
+                i1 = 2 + div((t - 1) * rem, nchunk)
+                i2 = 1 + div(t * rem, nchunk)
+                _fill_matched_profiles_range!(u_store, du_store, xi_s_store, m.xi, m.xi_deriv, keep_idx, psi_f, mats, i1:i2)
+            end
+        else
+            _fill_matched_profiles_range!(u_store, du_store, xi_s_store, m.xi, m.xi_deriv, keep_idx, psi_f, mats, 1:ngrid_f)
+        end
     end
 
     return SolutionProfiles(:unit_edge, ngrid_f, psi_f, q_f, u_store, du_store, xi_s_store)

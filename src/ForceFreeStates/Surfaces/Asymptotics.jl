@@ -30,6 +30,31 @@ function _apply_column_powers!(big_cols, small_cols, p_big, p_small, dpsi)
     small_cols .*= dpsi^p_small
 end
 
+# Pre-evaluated ideal matrix spline derivatives (orders 0..3) at one singular surface ψ_s.
+# Shared across left (sig = -1) and right (sig = +1) Frobenius expansions; odd derivatives
+# are sign-flipped by `sig` without mutating these arrays.
+struct _SurfaceMatrixDerivs
+    f_lower::Array{ComplexF64,3}  # (Npert, Npert, 4)
+    g::Array{ComplexF64,3}        # (Npert, Npert, 4)
+    k::Array{ComplexF64,3}        # (Npert, Npert, 4)
+end
+
+function _eval_surface_matrix_derivs(mats::MatrixSplines, psifac::Float64, Npert::Int)
+    f_lower = Array{ComplexF64,3}(undef, Npert, Npert, 4)
+    g = Array{ComplexF64,3}(undef, Npert, Npert, 4)
+    k = Array{ComplexF64,3}(undef, Npert, Npert, 4)
+    hint = mats._hint
+    for (dst, spl) in ((f_lower, mats.ideal.F_spline_lower),
+                       (g, mats.ideal.G_spline),
+                       (k, mats.ideal.K_spline))
+        spl(vec(@view(dst[:, :, 1])), psifac; hint=hint)
+        spl(vec(@view(dst[:, :, 2])), psifac; deriv=DerivOp(1), hint=hint)
+        spl(vec(@view(dst[:, :, 3])), psifac; deriv=DerivOp(2), hint=hint)
+        spl(vec(@view(dst[:, :, 4])), psifac; deriv=DerivOp(3), hint=hint)
+    end
+    return _SurfaceMatrixDerivs(f_lower, g, k)
+end
+
 """
     compute_sing_asymptotics(singp, ctrl, equil, mats, intr; sig=1.0, sing_order=ctrl.frobenius_order) -> SingAsymptotics
 
@@ -53,7 +78,8 @@ function compute_sing_asymptotics(
     mats::MatrixSplines,
     intr::ForceFreeStatesInternal;
     sig::Float64=1.0,
-    sing_order::Int=ctrl.frobenius_order
+    sing_order::Int=ctrl.frobenius_order,
+    surface_derivs::Union{Nothing,_SurfaceMatrixDerivs}=nothing
 )
 
     vmat = zeros(ComplexF64, intr.numpert_total, 2 * intr.numpert_total, 2, 2 * sing_order + 1)
@@ -71,7 +97,8 @@ function compute_sing_asymptotics(
     # Compute mmat Taylor coefficients with direction parameter sig.
     # Fortran computes separate mmatl (sig=-1) and mmatr (sig=+1) — the sig flips
     # odd derivatives of all input quantities (q, F, G, K splines).
-    compute_sing_mmat!(mmat, singp, ctrl, equil.profiles, mats, intr; sig=sig, sing_order=sing_order)
+    compute_sing_mmat!(mmat, singp, ctrl, equil.profiles, mats, intr;
+        sig=sig, sing_order=sing_order, surface_derivs=surface_derivs)
 
     # Extract direction-specific m0mat from zeroth-order mmat
     m0mat = if length(r1) == 1
@@ -160,7 +187,8 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
     mats::MatrixSplines,
     intr::ForceFreeStatesInternal;
     sig::Float64=1.0,
-    sing_order::Int=ctrl.frobenius_order
+    sing_order::Int=ctrl.frobenius_order,
+    surface_derivs::Union{Nothing,_SurfaceMatrixDerivs}=nothing
 )
 
     q_spline = profiles.q_spline
@@ -171,17 +199,12 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
     Npert = intr.numpert_total
 
     singfac = zeros!(pool, Float64, Npert, 4)
-    f_lower_interp = zeros!(pool, ComplexF64, Npert, Npert, 4)
-    g_interp = zeros!(pool, ComplexF64, Npert, Npert, 4)
-    k_interp = zeros!(pool, ComplexF64, Npert, Npert, 4)
     f_lower = zeros!(pool, ComplexF64, Npert, Npert, sing_order + 1)
     f0_lower = zeros!(pool, ComplexF64, Npert, Npert)
     ff_lower = zeros!(pool, ComplexF64, Npert, Npert, sing_order + 1)
     g_lower = zeros!(pool, ComplexF64, Npert, Npert, sing_order + 1)
     k = zeros!(pool, ComplexF64, Npert, Npert, sing_order + 1)
-    v = zeros!(pool, ComplexF64, Npert, 2 * Npert, 2)
     x = zeros!(pool, ComplexF64, Npert, 2 * Npert, 2, sing_order + 1)
-    tmp_vec = acquire!(pool, ComplexF64, Npert)
 
     # Evaluate q spline and its derivatives, applying sig to odd derivatives.
     # Fortran STRIDE sing_mmat: q(1)=sig*q', q(2)=q'', q(3)=sig*q'''
@@ -190,30 +213,26 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
         q_d2(singp.psifac),
         sig * q_d3(singp.psifac))
 
-    # Evaluate F_spline_lower and derivatives, applying sig to odd derivatives.
-    # Fortran sing_mmat multiplies fmats_f1 and fmats_f3 by sig in the Taylor products.
-    mats.ideal.F_spline_lower(vec(@view(f_lower_interp[:, :, 1])), singp.psifac; hint=mats._hint)
-    mats.ideal.F_spline_lower(vec(@view(f_lower_interp[:, :, 2])), singp.psifac; deriv=DerivOp(1))
-    mats.ideal.F_spline_lower(vec(@view(f_lower_interp[:, :, 3])), singp.psifac; deriv=DerivOp(2))
-    mats.ideal.F_spline_lower(vec(@view(f_lower_interp[:, :, 4])), singp.psifac; deriv=DerivOp(3))
-    @views f_lower_interp[:, :, 2] .*= sig  # 1st derivative
-    @views f_lower_interp[:, :, 4] .*= sig  # 3rd derivative
-
-    # Evaluate G_spline and derivatives, applying sig to odd derivatives
-    mats.ideal.G_spline(vec(@view(g_interp[:, :, 1])), singp.psifac; hint=mats._hint)
-    mats.ideal.G_spline(vec(@view(g_interp[:, :, 2])), singp.psifac; deriv=DerivOp(1))
-    mats.ideal.G_spline(vec(@view(g_interp[:, :, 3])), singp.psifac; deriv=DerivOp(2))
-    mats.ideal.G_spline(vec(@view(g_interp[:, :, 4])), singp.psifac; deriv=DerivOp(3))
-    @views g_interp[:, :, 2] .*= sig
-    @views g_interp[:, :, 4] .*= sig
-
-    # Evaluate K_spline and derivatives, applying sig to odd derivatives
-    mats.ideal.K_spline(vec(@view(k_interp[:, :, 1])), singp.psifac; hint=mats._hint)
-    mats.ideal.K_spline(vec(@view(k_interp[:, :, 2])), singp.psifac; deriv=DerivOp(1))
-    mats.ideal.K_spline(vec(@view(k_interp[:, :, 3])), singp.psifac; deriv=DerivOp(2))
-    mats.ideal.K_spline(vec(@view(k_interp[:, :, 4])), singp.psifac; deriv=DerivOp(3))
-    @views k_interp[:, :, 2] .*= sig
-    @views k_interp[:, :, 4] .*= sig
+    # Reuse caller-cached F/G/K spline derivatives 0..3 when available (shared across sig = ±1);
+    # otherwise evaluate once here with the sticky spline hint on all derivative orders.
+    if surface_derivs !== nothing
+        f_raw = surface_derivs.f_lower
+        g_raw = surface_derivs.g
+        k_raw = surface_derivs.k
+    else
+        f_raw = acquire!(pool, ComplexF64, Npert, Npert, 4)
+        g_raw = acquire!(pool, ComplexF64, Npert, Npert, 4)
+        k_raw = acquire!(pool, ComplexF64, Npert, Npert, 4)
+        hint = mats._hint
+        for (dst, spl) in ((f_raw, mats.ideal.F_spline_lower),
+                           (g_raw, mats.ideal.G_spline),
+                           (k_raw, mats.ideal.K_spline))
+            spl(vec(@view(dst[:, :, 1])), singp.psifac; hint=hint)
+            spl(vec(@view(dst[:, :, 2])), singp.psifac; deriv=DerivOp(1), hint=hint)
+            spl(vec(@view(dst[:, :, 3])), singp.psifac; deriv=DerivOp(2), hint=hint)
+            spl(vec(@view(dst[:, :, 4])), singp.psifac; deriv=DerivOp(3), hint=hint)
+        end
+    end
 
     # Evaluate Taylor series coefficients for diagonal matrix Qᵢ = mᵢ - nᵢq(ψ) = [mᵢ - nᵢq, -nᵢq', -nᵢq'', -nᵢq''']
     singfac[:, 1] .= vec((intr.mlow:intr.mhigh) .- q[1] .* (intr.nlow:intr.nhigh)')
@@ -227,43 +246,40 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
         singfac[ipert_res, 1:4] .= (-nres * q[2], -nres * q[3] / 2, -nres * q[4] / 3, 0)
     end
 
-    # F = QL̄L̄ᴴQᴴ: first the Taylor coefficients of QL̄ without the 1/n! scaling, leaving binomial coefficients
-    # f_lower = QL̄ = [QL̄, QL̄' + Q' L̄, 1/2 (QL̄'' + 2Q' L̄' + QQ'' L̄), 1/6 (QL̄''' + 3Q' L̄'' + 3Q'' L̄' + Q'''L̄), ...] (but without 1/2, 1/6, etc)
-    for ipert_n in 1:intr.npert
+    # F = QL̄L̄ᴴQᴴ: first the Taylor coefficients of QL̄ without the 1/n! scaling, leaving binomial coefficients.
+    # Fortran sing_mmat multiplies odd derivatives (slices 2 and 4) by sig.
+    @inbounds for ipert_n in 1:intr.npert
+        off_n = (ipert_n - 1) * intr.mpert
         for jpert_m in 1:intr.mpert
+            jpert = jpert_m + off_n
             for ipert_m in jpert_m:intr.mpert
-                ipert = ipert_m + (ipert_n - 1) * intr.mpert
-                jpert = jpert_m + (ipert_n - 1) * intr.mpert
-                f_lower[ipert, jpert, 1] = singfac[ipert, 1] * f_lower_interp[ipert, jpert, 1]
+                ipert = ipert_m + off_n
+                sf1 = singfac[ipert, 1]
+                sf2 = singfac[ipert, 2]
+                sf3 = singfac[ipert, 3]
+                sf4 = singfac[ipert, 4]
+                f1 = f_raw[ipert, jpert, 1]
+                f_lower[ipert, jpert, 1] = sf1 * f1
                 if sing_order ≥ 1
-                    f_lower[ipert, jpert, 2] = singfac[ipert, 1] * f_lower_interp[ipert, jpert, 2] +
-                                               singfac[ipert, 2] * f_lower_interp[ipert, jpert, 1]
-                end
-                if sing_order ≥ 2
-                    f_lower[ipert, jpert, 3] =
-                        singfac[ipert, 1] * f_lower_interp[ipert, jpert, 3] +
-                        2 * singfac[ipert, 2] * f_lower_interp[ipert, jpert, 2] +
-                        singfac[ipert, 3] * f_lower_interp[ipert, jpert, 1]
-                end
-                if sing_order ≥ 3
-                    f_lower[ipert, jpert, 4] =
-                        singfac[ipert, 1] * f_lower_interp[ipert, jpert, 4] +
-                        3 * singfac[ipert, 2] * f_lower_interp[ipert, jpert, 3] +
-                        3 * singfac[ipert, 3] * f_lower_interp[ipert, jpert, 2] +
-                        singfac[ipert, 4] * f_lower_interp[ipert, jpert, 1]
-                end
-                if sing_order ≥ 4
-                    f_lower[ipert, jpert, 5] =
-                        4 * singfac[ipert, 2] * f_lower_interp[ipert, jpert, 4] +
-                        6 * singfac[ipert, 3] * f_lower_interp[ipert, jpert, 3] +
-                        4 * singfac[ipert, 4] * f_lower_interp[ipert, jpert, 2]
-                end
-                if sing_order ≥ 5
-                    f_lower[ipert, jpert, 6] = 10 * singfac[ipert, 3] * f_lower_interp[ipert, jpert, 4] +
-                                               10 * singfac[ipert, 4] * f_lower_interp[ipert, jpert, 3]
-                end
-                if sing_order ≥ 6
-                    f_lower[ipert, jpert, 7] = 20 * singfac[ipert, 4] * f_lower_interp[ipert, jpert, 4]
+                    f2 = sig * f_raw[ipert, jpert, 2]
+                    f_lower[ipert, jpert, 2] = sf1 * f2 + sf2 * f1
+                    if sing_order ≥ 2
+                        f3 = f_raw[ipert, jpert, 3]
+                        f_lower[ipert, jpert, 3] = sf1 * f3 + 2 * sf2 * f2 + sf3 * f1
+                        if sing_order ≥ 3
+                            f4 = sig * f_raw[ipert, jpert, 4]
+                            f_lower[ipert, jpert, 4] = sf1 * f4 + 3 * sf2 * f3 + 3 * sf3 * f2 + sf4 * f1
+                            if sing_order ≥ 4
+                                f_lower[ipert, jpert, 5] = 4 * sf2 * f4 + 6 * sf3 * f3 + 4 * sf4 * f2
+                                if sing_order ≥ 5
+                                    f_lower[ipert, jpert, 6] = 10 * sf3 * f4 + 10 * sf4 * f3
+                                    if sing_order ≥ 6
+                                        f_lower[ipert, jpert, 7] = 20 * sf4 * f4
+                                    end
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -295,41 +311,38 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
 
     # Compute non-Hermitian matrix K = QK̄ Taylor series coefficients
     # K = [QK̄, QK̄' + Q'K̄, QK̄''/2 + Q'K̄' + Q̄''K̄/2, ...]
-    for ipert_n in 1:intr.npert
+    @inbounds for ipert_n in 1:intr.npert
+        off_n = (ipert_n - 1) * intr.mpert
         for jpert_m in 1:intr.mpert
+            jpert = jpert_m + off_n
             for ipert_m in 1:intr.mpert
-                ipert = ipert_m + (ipert_n - 1) * intr.mpert
-                jpert = jpert_m + (ipert_n - 1) * intr.mpert
-                k[ipert, jpert, 1] = singfac[ipert, 1] * k_interp[ipert, jpert, 1]
+                ipert = ipert_m + off_n
+                sf1 = singfac[ipert, 1]
+                sf2 = singfac[ipert, 2]
+                sf3 = singfac[ipert, 3]
+                sf4 = singfac[ipert, 4]
+                k1 = k_raw[ipert, jpert, 1]
+                k[ipert, jpert, 1] = sf1 * k1
                 if sing_order ≥ 1
-                    k[ipert, jpert, 2] = singfac[ipert, 1] * k_interp[ipert, jpert, 2] +
-                                         singfac[ipert, 2] * k_interp[ipert, jpert, 1]
-                end
-                if sing_order ≥ 2
-                    k[ipert, jpert, 3] =
-                        singfac[ipert, 1] * k_interp[ipert, jpert, 3] / 2 +
-                        singfac[ipert, 2] * k_interp[ipert, jpert, 2] +
-                        singfac[ipert, 3] * k_interp[ipert, jpert, 1] / 2
-                end
-                if sing_order ≥ 3
-                    k[ipert, jpert, 4] =
-                        singfac[ipert, 1] * k_interp[ipert, jpert, 4] / 6 +
-                        singfac[ipert, 2] * k_interp[ipert, jpert, 3] / 2 +
-                        singfac[ipert, 3] * k_interp[ipert, jpert, 2] / 2 +
-                        singfac[ipert, 4] * k_interp[ipert, jpert, 1] / 6
-                end
-                if sing_order ≥ 4
-                    k[ipert, jpert, 5] =
-                        singfac[ipert, 2] * k_interp[ipert, jpert, 4] / 6 +
-                        singfac[ipert, 3] * k_interp[ipert, jpert, 3] / 4 +
-                        singfac[ipert, 4] * k_interp[ipert, jpert, 2] / 6
-                end
-                if sing_order ≥ 5
-                    k[ipert, jpert, 6] = singfac[ipert, 3] * k_interp[ipert, jpert, 4] / 12 +
-                                         singfac[ipert, 4] * k_interp[ipert, jpert, 3] / 12
-                end
-                if sing_order ≥ 6
-                    k[ipert, jpert, 7] = singfac[ipert, 4] * k_interp[ipert, jpert, 4] / 36
+                    k2 = sig * k_raw[ipert, jpert, 2]
+                    k[ipert, jpert, 2] = sf1 * k2 + sf2 * k1
+                    if sing_order ≥ 2
+                        k3 = k_raw[ipert, jpert, 3]
+                        k[ipert, jpert, 3] = sf1 * k3 / 2 + sf2 * k2 + sf3 * k1 / 2
+                        if sing_order ≥ 3
+                            k4 = sig * k_raw[ipert, jpert, 4]
+                            k[ipert, jpert, 4] = sf1 * k4 / 6 + sf2 * k3 / 2 + sf3 * k2 / 2 + sf4 * k1 / 6
+                            if sing_order ≥ 4
+                                k[ipert, jpert, 5] = sf2 * k4 / 6 + sf3 * k3 / 4 + sf4 * k2 / 6
+                                if sing_order ≥ 5
+                                    k[ipert, jpert, 6] = sf3 * k4 / 12 + sf4 * k3 / 12
+                                    if sing_order ≥ 6
+                                        k[ipert, jpert, 7] = sf4 * k4 / 36
+                                    end
+                                end
+                            end
+                        end
+                    end
                 end
             end
         end
@@ -337,61 +350,75 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
 
     # Compute Hermitian matrix G (lower half only) Taylor series coefficients
     # G = [G, G', G''/2, G'''/6]
-    for ipert_n in 1:intr.npert
+    @inbounds for ipert_n in 1:intr.npert
+        off_n = (ipert_n - 1) * intr.mpert
         for jpert_m in 1:intr.mpert
+            jpert = jpert_m + off_n
             for ipert_m in jpert_m:intr.mpert
-                ipert = ipert_m + (ipert_n - 1) * intr.mpert
-                jpert = jpert_m + (ipert_n - 1) * intr.mpert
-                g_lower[ipert, jpert, 1] = g_interp[ipert, jpert, 1]
+                ipert = ipert_m + off_n
+                g_lower[ipert, jpert, 1] = g_raw[ipert, jpert, 1]
                 if sing_order ≥ 1
-                    g_lower[ipert, jpert, 2] = g_interp[ipert, jpert, 2]
-                end
-                if sing_order ≥ 2
-                    g_lower[ipert, jpert, 3] = g_interp[ipert, jpert, 3] / 2
-                end
-                if sing_order ≥ 3
-                    g_lower[ipert, jpert, 4] = g_interp[ipert, jpert, 4] / 6
+                    g_lower[ipert, jpert, 2] = sig * g_raw[ipert, jpert, 2]
+                    if sing_order ≥ 2
+                        g_lower[ipert, jpert, 3] = g_raw[ipert, jpert, 3] / 2
+                        if sing_order ≥ 3
+                            g_lower[ipert, jpert, 4] = (sig * g_raw[ipert, jpert, 4]) / 6
+                        end
+                    end
                 end
             end
         end
     end
 
-    # Taylor expansion of x = Lv (Glasser 2016 Eq. 23), with v the identity
-    for ipert in 1:intr.numpert_total
-        v[ipert, ipert, 1] = 1
-        v[ipert, ipert+intr.numpert_total, 2] = 1
-    end
+    # Taylor expansion of x = Lv (Glasser 2016 Eq. 23), with v = [I_N 0; 0 I_N].
+    # Keep per-column `mul!` (`zgemv`/`zhemv`) rather than batched `zgemm`/`zhemm` for the
+    # `ff_lower` and `k'` sums: a 1e-16 BLAS-3 vs BLAS-2 FMA shift in `m0mat`/`vmat` is amplified
+    # by ~1e7× across near-singular resonant quadrature and adaptive Vern9 crossings (cf. `sing_matvec!`).
+    # Reordering `j` outside `isol`, eliminating the identity `v` multiplies, and using in-place
+    # `_solve_cholesky_lower!` remain bit-exact (0.0 ULP) while removing the allocating `\` solves.
+    tmp_vec = acquire!(pool, ComplexF64, Npert)
 
-    # Solve the Taylor expansion according to F * x¹ = v² - K v¹ at each order
-    # 0ᵗʰ order: x¹₀ = F⁻¹(v² - K v¹)
-    for isol in 1:(2*intr.numpert_total)
-        @views mul!(tmp_vec, k[:, :, 1], v[:, isol, 1])
-        @views x[:, isol, 1, 1] .= v[:, isol, 2] .- tmp_vec
+    # 0ᵗʰ order: x¹₀ = F₀⁻¹(v² - K₀ v¹) = F₀⁻¹([-K₀  I_N])
+    x1_0 = @view x[:, :, 1, 1]
+    @views x1_0[:, 1:Npert] .= .-k[:, :, 1]
+    @inbounds for ipert in 1:Npert
+        x1_0[ipert, Npert+ipert] = one(ComplexF64)
     end
-    @views x[:, :, 1, 1] = UpperTriangular(f0_lower') \ (LowerTriangular(f0_lower) \ x[:, :, 1, 1])
+    _solve_cholesky_lower!(f0_lower, x1_0)
 
-    # Higher-order: ∑Fⱼx¹ₙ₋ⱼ = -Kₙv¹ → x¹ₙ = F₀⁻¹(-∑Fⱼxₙ₋ⱼ - Kₙv¹)
+    # Higher-order: ∑Fⱼx¹ₙ₋ⱼ = -Kₙv¹ → x¹ₙ = F₀⁻¹(-∑Fⱼx¹ₙ₋ⱼ - Kₙv¹)
     for i in 1:sing_order
-        for isol in 1:(2*intr.numpert_total)
-            for j in 1:i
-                @views mul!(tmp_vec, Hermitian(ff_lower[:, :, j+1], :L), x[:, isol, 1, i-j+1])
-                @views x[:, isol, 1, i+1] .-= tmp_vec
+        x1_i = @view x[:, :, 1, i+1]
+        for j in 1:i
+            Hff = Hermitian(@view(ff_lower[:, :, j+1]), :L)
+            for isol in 1:(2*Npert)
+                @views mul!(tmp_vec, Hff, x[:, isol, 1, i-j+1])
+                @views x1_i[:, isol] .-= tmp_vec
             end
-            @views mul!(tmp_vec, k[:, :, i+1], v[:, isol, 1])
-            @views x[:, isol, 1, i+1] .-= tmp_vec
         end
-        @views x[:, :, 1, i+1] = UpperTriangular(f0_lower') \ (LowerTriangular(f0_lower) \ x[:, :, 1, i+1])
+        @views x1_i[:, 1:Npert] .-= k[:, :, i+1]
+        _solve_cholesky_lower!(f0_lower, x1_i)
     end
 
-    # Solve x²ₙ = (G - K^†F⁻¹K)v¹ + K^†F⁻¹v² = Gₙv¹ + ∑Kⱼ^† x¹ₙ₋ⱼ at each order
+    # Solve x²ₙ = Gₙv¹ + ∑Kⱼ^† x¹ₙ₋ⱼ at each order (g_lower is nonzero only for i <= 3).
     for i in 0:sing_order
-        for isol in 1:(2*intr.numpert_total)
-            for j in 0:i
-                @views mul!(tmp_vec, adjoint(k[:, :, j+1]), x[:, isol, 1, i-j+1])
-                @views x[:, isol, 2, i+1] .+= tmp_vec
+        x2_i = @view x[:, :, 2, i+1]
+        for j in 0:i
+            Kadj = adjoint(@view(k[:, :, j+1]))
+            for isol in 1:(2*Npert)
+                @views mul!(tmp_vec, Kadj, x[:, isol, 1, i-j+1])
+                @views x2_i[:, isol] .+= tmp_vec
             end
-            @views mul!(tmp_vec, Hermitian(g_lower[:, :, i+1], :L), v[:, isol, 1])
-            @views x[:, isol, 2, i+1] .+= tmp_vec
+        end
+        if i <= 3
+            @inbounds for col in 1:Npert
+                x2_i[col, col] += real(g_lower[col, col, i+1])
+                for row in (col+1):Npert
+                    gij = g_lower[row, col, i+1]
+                    x2_i[row, col] += gij
+                    x2_i[col, row] += conj(gij)
+                end
+            end
         end
     end
 
@@ -404,11 +431,21 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
 
     j = 0
     # S⁻¹LS part (Glasser 2023 Eq. 39): order k of L feeds z^k (RLR), z^(k+1/2) (RLA, ALR), z^(k+1) (ALA)
-    for i in 0:sing_order
-        mmat[r1, r2, :, j+1] .= x[r1, r2, :, i+1]
-        mmat[r1, n2, :, j+2] .= x[r1, n2, :, i+1]
-        mmat[n1, r2, :, j+2] .= x[n1, r2, :, i+1]
-        mmat[n1, n2, :, j+3] .= x[n1, n2, :, i+1]
+    @inbounds for i in 0:sing_order
+        for h in 1:2
+            for c in r2, r in r1
+                mmat[r, c, h, j+1] = x[r, c, h, i+1]
+            end
+            for c in n2, r in r1
+                mmat[r, c, h, j+2] = x[r, c, h, i+1]
+            end
+            for c in r2, r in n1
+                mmat[r, c, h, j+2] = x[r, c, h, i+1]
+            end
+            for c in n2, r in n1
+                mmat[r, c, h, j+3] = x[r, c, h, i+1]
+            end
+        end
         # Half-power index steps by 2 per order
         j += 2
     end
@@ -485,6 +522,9 @@ end
 Matrix product of two asymptotic-series coefficient arrays into `out`, as the Fortran `sing_matmul`:
 `b` is `(m, n, 2)`, `a` is `(·, 2m, 2)`, and `out` is `(size(a, 1), n, 2)`.
 """
+# Note: keeps per-column `zgemv` accumulation (`tmp` then `.+=`) with `j` lifted outside `i`
+# for L1 locality of `a[:, :, j]`. Switching to batched BLAS-3 `zgemm` changes `vmat` by ~5e-16
+# (2 ULPs), which resonant quadrature and adaptive Vern9 crossings amplify to ~1e-8 (> 1e-10).
 @with_pool pool function sing_matmul!(out::AbstractArray{ComplexF64,3}, a::AbstractArray{ComplexF64,3}, b::AbstractArray{ComplexF64,3})
     m = size(b, 1)
     n = size(b, 2)
@@ -495,12 +535,14 @@ Matrix product of two asymptotic-series coefficient arrays into `out`, as the Fo
 
     fill!(out, zero(ComplexF64))
     tmp = acquire!(pool, ComplexF64, size(a, 1))
-    for i in 1:n
-        for j in 1:2
-            @views mul!(tmp, a[:, 1:m, j], b[:, i, 1])
-            @views out[:, i, j] .+= tmp
-            @views mul!(tmp, a[:, (m+1):(2*m), j], b[:, i, 2])
-            @views out[:, i, j] .+= tmp
+    @views for j in 1:2
+        a1 = a[:, 1:m, j]
+        a2 = a[:, (m+1):(2*m), j]
+        for i in 1:n
+            mul!(tmp, a1, b[:, i, 1])
+            out[:, i, j] .+= tmp
+            mul!(tmp, a2, b[:, i, 2])
+            out[:, i, j] .+= tmp
         end
     end
 

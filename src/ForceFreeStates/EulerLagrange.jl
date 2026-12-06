@@ -1189,6 +1189,43 @@ caller's interval-search accelerators, so concurrent callers just pass their own
     return q
 end
 
+# Single-threaded BLAS kernel of `compute_node_xi_s!` with caller-supplied scratch matrices.
+# Callers already inside `Utilities.with_blas_threads(1)` (including multi-threaded radial loops)
+# invoke this directly to avoid per-node LBT queries and share task-local scratch.
+function _compute_node_xi_s_singlethread!(
+    xi_s::AbstractMatrix{ComplexF64},
+    du1::AbstractMatrix{ComplexF64},
+    u1::AbstractMatrix{ComplexF64},
+    mats::MatrixSplines,
+    psieval::Float64,
+    amat::Matrix{ComplexF64},
+    bmat::Matrix{ComplexF64},
+    cmat::Matrix{ComplexF64};
+    kinetic::Bool=false,
+    hint::Base.RefValue{Int}=Ref(1)
+)
+    # The kinetic A is non-Hermitian, hence LU below instead of Cholesky
+    active_mats = kinetic ? mats.kinetic : mats.ideal
+    active_mats === nothing && error("compute_node_xi_s! called with kinetic=true but mats carries no kinetic matrices")
+    active_mats.A_spline(vec(amat), psieval; hint=hint)
+    active_mats.B_spline(vec(bmat), psieval; hint=hint)
+    active_mats.C_spline(vec(cmat), psieval; hint=hint)
+
+    # Form the right-hand side first, then solve A·xi_s = rhs once.
+    mul!(xi_s, bmat, du1)
+    mul!(xi_s, cmat, u1, 1.0, 1.0)
+    xi_s .*= -1
+
+    if kinetic
+        _, ipiv, _ = LAPACK.getrf!(amat)
+        LAPACK.getrs!('N', amat, ipiv, xi_s)
+    else
+        LAPACK.potrf!('U', amat)
+        LAPACK.potrs!('U', amat, xi_s)
+    end
+    return xi_s
+end
+
 """
     compute_node_xi_s!(xi_s, du1, u1, mats, psieval; kinetic=false, hint=Ref(1))
 
@@ -1204,26 +1241,6 @@ With `kinetic=true` the non-Hermitian kinetic A is used.
         amat = acquire!(pool, ComplexF64, Npert, Npert)
         bmat = similar!(pool, amat)
         cmat = similar!(pool, amat)
-
-        # The kinetic A is non-Hermitian, hence LU below instead of Cholesky
-        active_mats = kinetic ? mats.kinetic : mats.ideal
-        active_mats === nothing && error("compute_node_xi_s! called with kinetic=true but mats carries no kinetic matrices")
-        active_mats.A_spline(vec(amat), psieval; hint=hint)
-        active_mats.B_spline(vec(bmat), psieval; hint=hint)
-        active_mats.C_spline(vec(cmat), psieval; hint=hint)
-
-        # Form the right-hand side first, then solve A·xi_s = rhs once.
-        mul!(xi_s, bmat, du1)
-        mul!(xi_s, cmat, u1, 1.0, 1.0)
-        xi_s .*= -1
-
-        if kinetic
-            _, ipiv, _ = LAPACK.getrf!(amat)
-            LAPACK.getrs!('N', amat, ipiv, xi_s)
-        else
-            LAPACK.potrf!('U', amat)
-            LAPACK.potrs!('U', amat, xi_s)
-        end
-        return xi_s
+        return _compute_node_xi_s_singlethread!(xi_s, du1, u1, mats, psieval, amat, bmat, cmat; kinetic=kinetic, hint=hint)
     end
 end

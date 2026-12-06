@@ -69,26 +69,40 @@ function compute_delta_prime_matrix(
 
     uShootR, uShootL = _shooting_matrices(propagators, chunks, i_crossings)
     uAxis = Matrix(qr(axis_state).Q)[:, 1:N]
-    M, col_edge = _assemble_bvp(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
 
     # Δ_EF: needs a vacuum edge in the assembled matrix.
     delta_ef = Matrix{ComplexF64}(undef, 0, 0)
     delta_ef_solutions = nothing
-    if wv !== nothing
-        delta_ef, delta_ef_solutions = _solve_bvp_delta_ef(M, col_edge, msing, N, ipert_all)
-        if wp !== nothing
-            # Unit edge displacement, so the edge U₂ is the plasma response times ψ₀².
-            wp_bvp = uShootR[msing][(N+1):(2N), :] * delta_ef_solutions[_col_right(msing, N), :] ./ psio^2
-            mismatch = norm(wp_bvp - wp) / norm(wp)
-            if mismatch > DELTA_PRIME_RESPONSE_MISMATCH
-                @warn "Riccati: the plasma response from the Δ' system differs from the axis-to-edge one by $(@sprintf("%.1e", mismatch)) " *
-                      "(relative), so the chunk propagators have lost accuracy. Raise [Riccati] nchunks (now $(length(chunks)) chunks); " *
-                      "beyond about 150 poloidal harmonics also set extended_precision_bvp."
+    if extended_precision
+        M, col_edge = _assemble_bvp(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+        if wv !== nothing
+            delta_ef, delta_ef_solutions = _solve_bvp_delta_ef(M, col_edge, msing, N, ipert_all)
+        end
+        # The raw side-major D' (Fortran gal_write_delta layout) feeds `pest3_decompose`; Riccati leaves the blocks unfilled.
+        delta_prime, delta_prime_raw, delta_prime_solutions = _solve_bvp_and_combine_pest3(M, msing, N, ipert_all, true)
+    else
+        delta_ef, delta_ef_solutions, delta_prime, delta_prime_raw, delta_prime_solutions = Utilities.with_blas_threads(1) do
+            bvp = _assemble_bvp_banded(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            def_mat = Matrix{ComplexF64}(undef, 0, 0)
+            def_sol = nothing
+            if wv !== nothing
+                def_mat, def_sol = _solve_bvp_banded_delta_ef(bvp)
             end
+            dp_mat, dp_raw, dp_sol = _solve_bvp_banded_pest3(bvp)
+            return def_mat, def_sol, dp_mat, dp_raw, dp_sol
         end
     end
-    # The raw side-major D' (Fortran gal_write_delta layout) feeds `pest3_decompose`; Riccati leaves the blocks unfilled.
-    delta_prime, delta_prime_raw, delta_prime_solutions = _solve_bvp_and_combine_pest3(M, msing, N, ipert_all, extended_precision)
+
+    if wv !== nothing && wp !== nothing
+        # Unit edge displacement, so the edge U₂ is the plasma response times ψ₀².
+        wp_bvp = uShootR[msing][(N+1):(2N), :] * delta_ef_solutions[_col_right(msing, N), :] ./ psio^2
+        mismatch = norm(wp_bvp - wp) / norm(wp)
+        if mismatch > DELTA_PRIME_RESPONSE_MISMATCH
+            @warn "Riccati: the plasma response from the Δ' system differs from the axis-to-edge one by $(@sprintf("%.1e", mismatch)) " *
+                  "(relative), so the chunk propagators have lost accuracy. Raise [Riccati] nchunks (now $(length(chunks)) chunks); " *
+                  "beyond about 150 poloidal harmonics also set extended_precision_bvp."
+        end
+    end
     coefficients = wv === nothing ? nothing : [delta_prime_solutions delta_ef_solutions]
     return DeltaPrimeData(delta_prime, delta_prime_raw, delta_ef, nothing, nothing, nothing), coefficients
 end
@@ -287,6 +301,311 @@ function _solve_bvp_and_combine_pest3(M::Matrix{ComplexF64}, msing::Int, N::Int,
         deltap[i, j] = dp_raw[2i, 2j] - dp_raw[2i, 2j-1] - dp_raw[2i-1, 2j] + dp_raw[2i-1, 2j-1]
     end
     return ComplexF64.(deltap), ComplexF64.(dp_raw), solutions
+end
+
+# Banded representation of the STRIDE BVP after exact elimination of the 2N trivial
+# crossing/driving equations per surface (`c_R[i] = c_L[i]` for non-resonant modes,
+# `c_L[ipert] = b_L`, `c_R[ipert] = b_R`). Each surface j keeps 2N reduced unknowns `y_j`
+# (`y_j[i]` shared non-resonant, `y_j[ipert] = c_L[ipert+N]`, `y_j[ipert+N] = c_R[ipert+N]`),
+# reducing the system from `nMat = (2 + 4*msing)*N` to `nRed = (2 + 2*msing)*N` with
+# symmetric bandwidth `kl = ku = 3N - 1` and preserving exact solution equivalence.
+# The original shooting inputs are retained by reference solely for the rare singular `pinv` fallback.
+struct _BandedBVP
+    AB::Matrix{ComplexF64}
+    rhs_pest3::Matrix{ComplexF64}
+    kl::Int
+    ku::Int
+    msing::Int
+    N::Int
+    ipert_all::Vector{Int}
+    uShootR::Vector{Matrix{ComplexF64}}
+    uShootL::Vector{Matrix{ComplexF64}}
+    uAxis::Matrix{ComplexF64}
+    wv::Union{Nothing,Matrix{ComplexF64}}
+    psio::Float64
+end
+
+# Column range of surface j's 2N reduced unknowns `y_j` inside the reduced BVP.
+_col_red(j::Int, N::Int) = (N + 2N * (j - 1) + 1):(N + 2N * j)
+
+# Write α * blk into LAPACK gbtrf band storage `AB` (diagonal at row `off = kl + ku + 1`).
+function _set_bvp_band_block!(
+    AB::Matrix{ComplexF64},
+    off::Int,
+    rows::UnitRange{Int},
+    cols::UnitRange{Int},
+    blk::AbstractMatrix{ComplexF64},
+    α::Float64=1.0
+)
+    r0 = first(rows) - 1
+    c0 = first(cols) - 1
+    nr, nc = size(blk)
+    @inbounds for jc in 1:nc
+        c = c0 + jc
+        for ir in 1:nr
+            r = r0 + ir
+            AB[off + r - c, c] = α * blk[ir, jc]
+        end
+    end
+    return AB
+end
+
+# Write α * uShootL_red[j] (left shooting acting on reduced unknowns `y_j`) into band `AB`:
+# non-resonant cols copy unchanged, col `p` takes col `p + N` (left small), col `p + N` is zero.
+function _set_bvp_band_shootL!(
+    AB::Matrix{ComplexF64},
+    off::Int,
+    rows::UnitRange{Int},
+    cols::UnitRange{Int},
+    uL::Matrix{ComplexF64},
+    p::Int,
+    N::Int,
+    α::Float64=1.0
+)
+    r0 = first(rows) - 1
+    c0 = first(cols) - 1
+    p_small = p + N
+    @inbounds for jc in 1:(2N)
+        jc == p_small && continue
+        src_col = jc == p ? p_small : jc
+        c = c0 + jc
+        for ir in 1:(2N)
+            r = r0 + ir
+            AB[off + r - c, c] = α * uL[ir, src_col]
+        end
+    end
+    return AB
+end
+
+# Write α * uShootR_red[j] (right shooting acting on reduced unknowns `y_j`) into band `AB`:
+# col `p` (left small) is zero; all other cols (shared non-resonant and col `p + N` right small) copy unchanged.
+function _set_bvp_band_shootR!(
+    AB::Matrix{ComplexF64},
+    off::Int,
+    rows::UnitRange{Int},
+    cols::UnitRange{Int},
+    uR::Matrix{ComplexF64},
+    p::Int,
+    N::Int,
+    α::Float64=1.0
+)
+    r0 = first(rows) - 1
+    c0 = first(cols) - 1
+    @inbounds for jc in 1:(2N)
+        jc == p && continue
+        c = c0 + jc
+        for ir in 1:(2N)
+            r = r0 + ir
+            AB[off + r - c, c] = α * uR[ir, jc]
+        end
+    end
+    return AB
+end
+
+# Low-level LAPACK zgbtrf! returning `(AB, ipiv, info)` without throwing on `info > 0` (singular),
+# so `_solve_bvp_banded_pest3` can fall back cleanly to dense `pinv`. Throws on `info < 0`.
+function _zgbtrf!(kl::Int, ku::Int, m::Int, AB::Matrix{ComplexF64})
+    n = size(AB, 2)
+    ipiv = Vector{LinearAlgebra.BlasInt}(undef, min(m, n))
+    info = Ref{LinearAlgebra.BlasInt}()
+    ccall((LinearAlgebra.BLAS.@blasfunc(zgbtrf_), LinearAlgebra.libblastrampoline), Cvoid,
+        (Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt},
+         Ref{LinearAlgebra.BlasInt}, Ptr{ComplexF64}, Ref{LinearAlgebra.BlasInt},
+         Ptr{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}),
+        m, n, kl, ku, AB, max(1, stride(AB, 2)), ipiv, info)
+    LAPACK.chklapackerror(min(info[], LinearAlgebra.BlasInt(0)))
+    return AB, ipiv, info[]
+end
+
+# Assemble the crossing-reduced BVP directly into LAPACK `zgbtrf` band storage `(2*kl + ku + 1, nRed)`
+# along with its batched `2*msing` driving RHS columns (`rhs_pest3`).
+function _assemble_bvp_banded(
+    uShootR::Vector{Matrix{ComplexF64}},
+    uShootL::Vector{Matrix{ComplexF64}},
+    uAxis::Matrix{ComplexF64},
+    ipert_all::Vector{Int},
+    msing::Int,
+    N::Int,
+    wv::Union{Nothing,Matrix{ComplexF64}},
+    psio::Float64
+)
+    if msing == 0
+        return _BandedBVP(zeros(ComplexF64, 1, 0), zeros(ComplexF64, 0, 0), 0, 0,
+            0, N, ipert_all, uShootR, uShootL, uAxis, wv, psio)
+    end
+
+    nRed = (2 + 2 * msing) * N
+    kl = min(3 * N - 1, nRed - 1)
+    ku = kl
+    off = kl + ku + 1
+    AB = zeros(ComplexF64, 2 * kl + ku + 1, nRed)
+    rhs_pest3 = zeros(ComplexF64, nRed, 2 * msing)
+
+    col_axis = 1:N
+    col_edge = (nRed - N + 1):nRed
+
+    # Axis matching (rows 1:2N): uShootL_red[1] · y_1 - uAxis · c_axis = -uShootL[1][:, p_1] * b_{1,L}
+    _set_bvp_band_block!(AB, off, 1:2N, col_axis, uAxis, -1.0)
+    _set_bvp_band_shootL!(AB, off, 1:2N, _col_red(1, N), uShootL[1], ipert_all[1], N, 1.0)
+    @views rhs_pest3[1:2N, 1] .= .-uShootL[1][:, ipert_all[1]]
+
+    # Midpoint junctions (j = 1 .. msing-1) and edge junction (j = msing).
+    for j in 1:msing
+        junc_rows = (2N * j + 1):(2N * (j + 1))
+        pj = ipert_all[j]
+        if j < msing
+            # -uShootR_red[j] · y_j + uShootL_red[j+1] · y_{j+1} = +uShootR[j][:, pj]*b_{j,R} - uShootL[j+1][:, p_{j+1}]*b_{j+1,L}
+            _set_bvp_band_shootR!(AB, off, junc_rows, _col_red(j, N), uShootR[j], pj, N, -1.0)
+            _set_bvp_band_shootL!(AB, off, junc_rows, _col_red(j + 1, N), uShootL[j + 1], ipert_all[j + 1], N, 1.0)
+            @views rhs_pest3[junc_rows, 2j] .= uShootR[j][:, pj]
+            @views rhs_pest3[junc_rows, 2j + 1] .= .-uShootL[j + 1][:, ipert_all[j + 1]]
+        else
+            # Edge junction (last 2N rows): uShootR_red[msing] · y_msing + E_edge · c_edge = -uShootR[msing][:, p_msing]*b_{msing,R}
+            _set_bvp_band_shootR!(AB, off, junc_rows, _col_red(msing, N), uShootR[msing], pj, N, 1.0)
+            @views rhs_pest3[junc_rows, 2msing] .= .-uShootR[msing][:, pj]
+            if wv !== nothing
+                @inbounds for k in 1:N
+                    r = junc_rows[k]
+                    c = col_edge[k]
+                    AB[off + r - c, c] = -one(ComplexF64)
+                end
+                _set_bvp_band_block!(AB, off, junc_rows[(N + 1):end], col_edge, wv, psio^2)
+            else
+                @inbounds for k in 1:N
+                    r = junc_rows[N + k]
+                    c = col_edge[k]
+                    AB[off + r - c, c] = -one(ComplexF64)
+                end
+            end
+        end
+    end
+
+    return _BandedBVP(AB, rhs_pest3, kl, ku, msing, N, ipert_all, uShootR, uShootL, uAxis, wv, psio)
+end
+
+# Expand reduced BVP solutions `Y` (`nRed × nrhs`, or `(nRed - N) × N` when `dirichlet_edge=true`)
+# back to the canonical full BVP vector layout `X` (`(2 + 4*msing)*N × nrhs`).
+function _expand_bvp_solutions(
+    Y::Matrix{ComplexF64},
+    msing::Int,
+    N::Int,
+    ipert_all::Vector{Int};
+    dirichlet_edge::Bool=false,
+    pest3_drive::Bool=false
+)
+    nMat = (2 + 4 * msing) * N
+    nrhs = size(Y, 2)
+    X = zeros(ComplexF64, nMat, nrhs)
+    @views X[1:N, :] .= Y[1:N, :]
+
+    for j in 1:msing
+        p = ipert_all[j]
+        p_small = p + N
+        cy = _col_red(j, N)
+        cl = _col_left(j, N)
+        cr = _col_right(j, N)
+        @inbounds for col in 1:nrhs
+            for i in 1:(2N)
+                if i == p
+                    continue
+                elseif i == p_small
+                    X[cl[p_small], col] = Y[cy[p], col]
+                    X[cr[p_small], col] = Y[cy[p_small], col]
+                else
+                    val = Y[cy[i], col]
+                    X[cl[i], col] = val
+                    X[cr[i], col] = val
+                end
+            end
+        end
+        if pest3_drive
+            X[cl[p], 2j - 1] = one(ComplexF64)
+            X[cr[p], 2j] = one(ComplexF64)
+        end
+    end
+
+    col_edge = (nMat - N + 1):nMat
+    if dirichlet_edge
+        @inbounds for k in 1:N
+            X[col_edge[k], k] = one(ComplexF64)
+        end
+    else
+        nRed = size(Y, 1)
+        @views X[col_edge, :] .= Y[(nRed - N + 1):nRed, :]
+    end
+    return X
+end
+
+# Banded Δ_EF solve on the crossing-reduced BVP: the Dirichlet edge `c_edge = I(N)` eliminates
+# the final N columns and bottom N edge-BC rows, leaving the leading `(nRed - N) × (nRed - N)`
+# principal banded submatrix with unit RHS on the top N edge rows.
+function _solve_bvp_banded_delta_ef(bvp::_BandedBVP)
+    (; AB, kl, ku, msing, N, ipert_all, wv) = bvp
+    wv !== nothing || throw(ArgumentError("_solve_bvp_banded_delta_ef requires a vacuum edge (wv !== nothing)"))
+    msing == 0 && return zeros(ComplexF64, 0, N), zeros(ComplexF64, 2N, N)
+
+    nSub = size(AB, 2) - N
+    ABc = Matrix{ComplexF64}(@view(AB[:, 1:nSub]))
+    Y = zeros(ComplexF64, nSub, N)
+    edge_top = (nSub - N + 1):nSub
+    @inbounds for k in 1:N
+        Y[edge_top[k], k] = one(ComplexF64)
+    end
+
+    _, ipiv, info = _zgbtrf!(kl, ku, nSub, ABc)
+    info == 0 || throw(SingularException(info))
+    LAPACK.gbtrs!('N', kl, ku, nSub, ABc, ipiv, Y)
+
+    X = _expand_bvp_solutions(Y, msing, N, ipert_all; dirichlet_edge=true)
+    delta_ef = zeros(ComplexF64, 2msing, N)
+    @inbounds for j in 1:msing
+        cy = _col_red(j, N)
+        p = ipert_all[j]
+        for k in 1:N
+            delta_ef[2j - 1, k] = Y[cy[p], k]
+            delta_ef[2j, k] = Y[cy[p + N], k]
+        end
+    end
+    return delta_ef, X
+end
+
+# Banded Δ' BVP solve + PEST-3 four-term combination with batched `2*msing` RHS.
+# Falls back to the exact dense `_assemble_bvp` + `pinv` path whenever `_zgbtrf!` reports `info != 0`.
+function _solve_bvp_banded_pest3(bvp::_BandedBVP)
+    (; AB, rhs_pest3, kl, ku, msing, N, ipert_all) = bvp
+    msing == 0 && return zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 2N, 0)
+
+    nRed = size(AB, 2)
+    s2 = 2 * msing
+    AB_work = copy(AB)
+    _, ipiv, info = _zgbtrf!(kl, ku, nRed, AB_work)
+    if info != 0
+        # Singular system: delegate to the exact dense assembly + pinv fallback so rank diagnostic
+        # and minimum-norm solution match `_solve_bvp_and_combine_pest3` identically.
+        M_dense, _ = _assemble_bvp(bvp.uShootR, bvp.uShootL, bvp.uAxis, ipert_all, msing, N, bvp.wv, bvp.psio)
+        return _solve_bvp_and_combine_pest3(M_dense, msing, N, ipert_all, false)
+    end
+
+    Y = copy(rhs_pest3)
+    LAPACK.gbtrs!('N', kl, ku, nRed, AB_work, ipiv, Y)
+    solutions = _expand_bvp_solutions(Y, msing, N, ipert_all; pest3_drive=true)
+
+    dp_raw = zeros(ComplexF64, s2, s2)
+    @inbounds for dRow in 1:s2
+        for ksing in 1:msing
+            cy = _col_red(ksing, N)
+            p = ipert_all[ksing]
+            dp_raw[dRow, 2ksing - 1] = Y[cy[p], dRow]
+            dp_raw[dRow, 2ksing] = Y[cy[p + N], dRow]
+        end
+    end
+
+    # PEST3 four-term combination [Chance PPPL-2527]: Δ'[i,j] = (NW − NE − SW + SE) on each 2×2 block of dp_raw.
+    deltap = zeros(ComplexF64, msing, msing)
+    @inbounds for i in 1:msing, j in 1:msing
+        deltap[i, j] = dp_raw[2i, 2j] - dp_raw[2i, 2j - 1] - dp_raw[2i - 1, 2j] + dp_raw[2i - 1, 2j - 1]
+    end
+    return deltap, dp_raw, solutions
 end
 
 """
