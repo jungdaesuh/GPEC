@@ -1,6 +1,30 @@
-# Concrete spline types of `_setup_surface_state`.
+# Concrete spline types of `_setup_surface_state` and shared scalar-path `fbnce`.
 const SurfaceSeriesInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), Series(zeros(Float64, 5, 5)); bc=PeriodicBC()))
 const SurfaceScalarInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), zeros(Float64, 5); bc=PeriodicBC()))
+const _SharedFbnceInterp = typeof(cubic_interp(collect(0.0:0.25:1.0), Series(zeros(Float64, 5, 3)); bc=CubicFit()))
+
+"""
+    _SurfaceSharedFbnce
+
+Surface-shared scalar-path cubic spline over λ carrying `(wbbar, wdbar)` in columns `1:2` and
+median-normalized `dJdJ` for all bounce harmonics `ℓ ∈ -nl:nl` in columns `3:(2*nl+3)`, paired
+with the species scaling `(bhat, dhat)` and column normalizers `fbnce_norm`.
+
+## Fields
+
+  - `fbnce::_SharedFbnceInterp`: shared `(nlmda, 2 + 2*nl + 1)` λ-spline
+  - `fbnce_norm::Vector{Float64}`: per-harmonic median normalizers (`1/median(|dJdJ|)`)
+  - `bhat::Float64`: species bounce-frequency scale `√(2T/m)/R₀`
+  - `dhat::Float64`: species drift-frequency scale `(T/q)/(B₀ R₀²)`
+  - `nl::Int`: maximum bounce harmonic stored (`ℓ ∈ -nl:nl`)
+"""
+struct _SurfaceSharedFbnce
+    fbnce::_SharedFbnceInterp
+    fbnce_norm::Vector{Float64}
+    bhat::Float64
+    dhat::Float64
+    nl::Int
+end
 
 """
     SurfaceGeometry
@@ -81,6 +105,122 @@ struct TorqueSurface
     geometry::Union{Nothing,BounceGeometry}
     harmonics::Union{Nothing,Vector{BounceData}}
     harmonics_nl::Int
+    shared_fbnce::Union{Nothing,_SurfaceSharedFbnce}
+end
+
+TorqueSurface(
+    chrg, mass, tspl, B_vpar, bf, bmax, bmin, theta_bmax, q, n_s, T_s, welec,
+    wdian, wdiat, nuk, epsr, dbob_m_f, divx_m_f, smat_f, tmat_f, xmat_f, ymat_f, zmat_f,
+    geometry, harmonics, harmonics_nl
+) = TorqueSurface(
+    chrg, mass, tspl, B_vpar, bf, bmax, bmin, theta_bmax, q, n_s, T_s, welec,
+    wdian, wdiat, nuk, epsr, dbob_m_f, divx_m_f, smat_f, tmat_f, xmat_f, ymat_f, zmat_f,
+    geometry, harmonics, harmonics_nl, nothing
+)
+
+"""
+    _CachedScalarSurfaceData
+
+Δω- and species-independent scalar-path bounce data cached at one `(intr, ψ, n, nl, method_char,
+wdfac, divxfac)` across rotation-scan points and species in [`_SurfaceBounceCache`](@ref).
+
+## Fields
+
+  - `surf_geom::SurfaceGeometry`: equilibrium surface geometry at ψ
+  - `dbob_m_f`, `divx_m_f`: perturbation Fourier modes at ψ
+  - `dbob_ref`, `divx_ref`, `mfac_ref`: object references on `intr` guarded for cache validity
+  - `nlmda::Int`: pitch-grid size
+  - `fbnce::_SharedFbnceInterp`: shared `(nlmda, 2 + 2*nl + 1)` λ-spline for `(wbbar, wdbar, dJdJ)`
+  - `fbnce_norm::Vector{Float64}`: per-harmonic median normalizers
+  - `nl::Int`: maximum bounce harmonic
+"""
+struct _CachedScalarSurfaceData
+    surf_geom::SurfaceGeometry
+    dbob_m_f::Vector{ComplexF64}
+    divx_m_f::Vector{ComplexF64}
+    dbob_ref::Any
+    divx_ref::Any
+    mfac_ref::Any
+    nlmda::Int
+    fbnce::_SharedFbnceInterp
+    fbnce_norm::Vector{Float64}
+    nl::Int
+end
+
+const _ScalarSurfaceCacheKey = Tuple{Int,Float64,Int,Int,Char,Float64,Float64}
+const _OrbitGeomCacheKey = Tuple{Float64,Int,Char,Float64,Int,Float64,Float64,Float64}
+
+"""
+    _SurfaceBounceCache
+
+Two-level thread-safe cache sharing Δω- and species-independent surface bounce geometry across
+rotation-scan points (e.g. `NTVLimits.efc_couplings`) and multi-species solves:
+
+  - `scalar_surfaces`: scan-wide cache of `(_CachedScalarSurfaceData)` keyed by `(intr_id, ψ, n,
+    nl, method_char, wdfac, divxfac)` and bounded by `max_entries`.
+  - `orbit_geoms`: ephemeral per-Δω cache of `(_EquilOrbitGeometry)` shared across distinct
+    perturbations (`kf_full` and `kf_res`) at identical `(ψ, n, method_char, wdfac)` and cleared
+    between Δω points via [`_clear_orbit_cache!`](@ref).
+
+## Fields
+
+  - `equil_ref::Any`: pinned equilibrium object checked by `===` on every lookup
+  - `intr_ids::IdDict{Any,Int}`, `next_intr_id::Int`: identity-safe internal perturbation IDs
+  - `lock::ReentrantLock`, `scalar_surfaces`: lock-guarded scan-wide scalar surface cache
+  - `orbit_lock::ReentrantLock`, `orbit_geoms`: lock-guarded ephemeral orbit-geometry cache
+  - `capture_orbits::Bool`: whether cache misses populate `orbit_geoms` for peer perturbations
+  - `scalar_hits`, `scalar_misses`, `orbit_hits`, `orbit_misses`: diagnostic atomic counters
+  - `max_entries::Int`: upper bound on retained `scalar_surfaces` entries
+"""
+mutable struct _SurfaceBounceCache
+    equil_ref::Any
+    intr_ids::IdDict{Any,Int}
+    next_intr_id::Int
+    lock::ReentrantLock
+    scalar_surfaces::Dict{_ScalarSurfaceCacheKey,_CachedScalarSurfaceData}
+    orbit_lock::ReentrantLock
+    orbit_geoms::Dict{_OrbitGeomCacheKey,_EquilOrbitGeometry}
+    capture_orbits::Bool
+    scalar_hits::Threads.Atomic{Int}
+    scalar_misses::Threads.Atomic{Int}
+    orbit_hits::Threads.Atomic{Int}
+    orbit_misses::Threads.Atomic{Int}
+    max_entries::Int
+end
+
+_SurfaceBounceCache(equil; max_entries::Int=8192, capture_orbits::Bool=false) = _SurfaceBounceCache(
+    equil,
+    IdDict{Any,Int}(),
+    0,
+    ReentrantLock(),
+    Dict{_ScalarSurfaceCacheKey,_CachedScalarSurfaceData}(),
+    ReentrantLock(),
+    Dict{_OrbitGeomCacheKey,_EquilOrbitGeometry}(),
+    capture_orbits,
+    Threads.Atomic{Int}(0),
+    Threads.Atomic{Int}(0),
+    Threads.Atomic{Int}(0),
+    Threads.Atomic{Int}(0),
+    max_entries
+)
+
+function _clear_orbit_cache!(cache::_SurfaceBounceCache)
+    lock(cache.orbit_lock) do
+        empty!(cache.orbit_geoms)
+    end
+    return nothing
+end
+
+function _get_intr_id!(cache::_SurfaceBounceCache, intr::KineticForcesInternal)::Int
+    return lock(cache.lock) do
+        id = get(cache.intr_ids, intr, 0)
+        if id == 0
+            cache.next_intr_id += 1
+            id = cache.next_intr_id
+            cache.intr_ids[intr] = id
+        end
+        id
+    end
 end
 
 """
@@ -160,6 +300,7 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
         else
             nothing
         end
+        sf = surf isa TorqueSurface ? surf.shared_fbnce : nothing
         tpsi_var[] = calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec,
             nuk, intr.bo, bmax, bmin, n_s, T_s, mass, chrg,
             tspl, dbob_m_f, divx_m_f, divxfac, wdfac,
@@ -174,7 +315,8 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
             pitch_atol=atol_xlmda, pitch_rtol=rtol_xlmda,
             rex_override=rex_override, imx_override=imx_override,
             bounce_geometry=surf isa TorqueSurface ? surf.geometry : get(surf, :geometry, nothing),
-            bounce_data=bd)
+            bounce_data=bd,
+            shared_fbnce=sf)
     end
 
     return nothing
@@ -285,7 +427,34 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
     imx_override::Union{Nothing,Float64}=nothing,
     surface_field::Union{Nothing,SurfaceBField}=nothing,
     bounce_geometry::Union{Nothing,BounceGeometry}=nothing,
-    bounce_data::Union{Nothing,BounceData}=nothing)::ComplexF64
+    bounce_data::Union{Nothing,BounceData}=nothing,
+    shared_fbnce::Union{Nothing,_SurfaceSharedFbnce}=nothing)::ComplexF64
+
+    # Fast scalar-path dispatch using the surface-shared [wbbar, wdbar, dJdJ(-nl:nl)] λ-spline.
+    if shared_fbnce !== nothing && isnothing(op_wmats) && abs(l) <= shared_fbnce.nl
+        method_suffix = length(method) >= 4 ? method[2:4] : ""
+        if !isnothing(rex_override) && !isnothing(imx_override)
+            rex = rex_override
+            imx = imx_override
+        else
+            rex = 1.0
+            imx = 1.0
+            if method_suffix in ("wmm", "kmm")
+                rex = 0.0  # energy only
+            elseif method_suffix in ("tmm", "rmm")
+                imx = 0.0  # torque only
+            end
+        end
+        ell_idx = l + shared_fbnce.nl + 1
+        fb_l = _SharedHarmonicFbnce(shared_fbnce.fbnce, ell_idx + 2, shared_fbnce.bhat, shared_fbnce.dhat)
+        I = _integrate_pitch_gar_scalar(
+            wdian, wdiat, welec, nuk, bo / bmax, epsr, q,
+            fb_l, l, n, rex, imx, psi, method;
+            nutype, f0type, nufac, qt,
+            energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+        tnorm = (-2 * n^2 / sqrt(π)) * (ro / bo) * n_s * T_s * (chi1 / twopi)
+        return tnorm * (I / shared_fbnce.fbnce_norm[ell_idx])
+    end
 
     # Bounce-averaged quantities per pitch angle; reuse pre-batched BounceData or shared BounceGeometry when given.
     bounce = if bounce_data !== nothing
@@ -351,23 +520,32 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
     else
         rex = 1.0
         imx = 1.0
-        if method_suffix in ["wmm", "kmm"]
+        if method_suffix in ("wmm", "kmm")
             rex = 0.0  # energy only
-        elseif method_suffix in ["tmm", "rmm"]
+        elseif method_suffix in ("tmm", "rmm")
             imx = 0.0  # torque only
         end
     end
 
+    # Scalar torque, Eq. (19) of Logan et al., Phys. Plasmas 20, 122507 (2013).
+    tnorm = (-2 * n^2 / sqrt(π)) * (ro / bo) * n_s * T_s *
+            (chi1 / twopi)  # unit conversion from ψ to ψ_n, θ_n to θ
+
     # Pitch angle integration (adaptive Gauss-Kronrod over λ)
+    if !do_matrices
+        I_scalar = _integrate_pitch_gar_scalar(
+            wdian, wdiat, welec, nuk, bo / bmax, epsr, q,
+            fbnce, l, n, rex, imx, psi, method;
+            nutype, f0type, nufac, qt,
+            energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+        return tnorm * (I_scalar / fbnce_norm[1])
+    end
+
     lxint = integrate_pitch_gar_quadgk(
         wdian, wdiat, welec, nuk, bo / bmax, epsr, q,
         fbnce, fbnce_norm, nqty, l, n, rex, imx, psi, method;
         nutype, f0type, nufac, qt,
         energy_atol, energy_rtol, pitch_atol, pitch_rtol)
-
-    # Scalar torque, Eq. (19) of Logan et al., Phys. Plasmas 20, 122507 (2013).
-    tnorm = (-2 * n^2 / sqrt(π)) * (ro / bo) * n_s * T_s *
-            (chi1 / twopi)  # unit conversion from ψ to ψ_n, θ_n to θ
     tpsi_val = tnorm * (lxint[1] / fbnce_norm[1])
 
     # Kinetic matrix assembly (A,B,C,D,E,H)
@@ -460,30 +638,31 @@ function _setup_surface_geometry(
 )::SurfaceGeometry
     mthsurf_local = intr.mthsurf
     xs = intr.tpsi_xs
-    B_vals = Vector{Float64}(undef, mthsurf_local + 1)
-    dBdpsi_vals = similar(B_vals)
-    dBdtheta_vals = similar(B_vals)
-    jac_vals = similar(B_vals)
-    djdpsi_vals = similar(B_vals)
+    data = Matrix{Float64}(undef, mthsurf_local + 1, 5)
 
     hB = (Ref(1), Ref(1))
     hJ = (Ref(1), Ref(1))
-    for i in 0:mthsurf_local
+    chi1 = intr.chi1
+    chi1_sq = chi1^2
+    @inbounds for i in 0:mthsurf_local
         theta = i / mthsurf_local
         pt = (psi, theta)
-        B_vals[i+1] = equil.eqfun_B(pt; hint=hB)
-        dBdpsi_vals[i+1] = equil.eqfun_B(pt; deriv=DerivOp(1, 0), hint=hB) / intr.chi1
-        dBdtheta_vals[i+1] = equil.eqfun_B(pt; deriv=DerivOp(0, 1), hint=hB)
-        jac_vals[i+1] = equil.rzphi_jac(pt; hint=hJ) / intr.chi1
-        djdpsi_vals[i+1] = equil.rzphi_jac(pt; deriv=DerivOp(1, 0), hint=hJ) / intr.chi1^2
+        row = i + 1
+        data[row, 1] = equil.eqfun_B(pt; hint=hB)
+        data[row, 2] = equil.eqfun_B(pt; deriv=DerivOp(1, 0), hint=hB) / chi1
+        data[row, 3] = equil.eqfun_B(pt; deriv=DerivOp(0, 1), hint=hB)
+        data[row, 4] = equil.rzphi_jac(pt; hint=hJ) / chi1
+        data[row, 5] = equil.rzphi_jac(pt; deriv=DerivOp(1, 0), hint=hJ) / chi1_sq
     end
 
     # The repeated periodic endpoint must match exactly, including sampled derivatives.
-    for values in (B_vals, dBdpsi_vals, dBdtheta_vals, jac_vals, djdpsi_vals)
-        values[end] = values[1]
+    @inbounds for c in 1:5
+        data[end, c] = data[1, c]
     end
 
-    tspl = cubic_interp(xs, Series(hcat(B_vals, dBdpsi_vals, dBdtheta_vals, jac_vals, djdpsi_vals)); bc=PeriodicBC())
+    B_vals = view(data, :, 1)
+    dBdtheta_vals = view(data, :, 3)
+    tspl = cubic_interp(xs, Series(data); bc=PeriodicBC())
     # Periodic cubic of B for v_par and bounce points (Fortran vspl equivalent); 1−(λ/bo)B
     # is periodic on the closed θ interval, so a non-periodic fit would break at the seam.
     B_vpar = cubic_interp(xs, B_vals; bc=PeriodicBC())
@@ -493,15 +672,34 @@ function _setup_surface_geometry(
     bmax == B_vals[ibmax] ||
         error("ERROR: _setup_surface_state - Equilibrium field maximum not consistent with index")
 
-    bmin = minimum(B_vals)
-    for _ in 2:4
-        mask = B_vals .> bmin
-        any(mask) || break
-        bmin = minimum(B_vals[mask])
+    bmin = @inbounds B_vals[1]
+    @inbounds for k in 2:length(B_vals)
+        v = B_vals[k]
+        v < bmin && (bmin = v)
     end
-    inds = findall(B_vals .>= bmin)
-    isempty(inds) && error("ERROR: _setup_surface_state - could not find ibmin")
-    ibmin = inds[argmin(B_vals[inds])]
+    for _ in 2:4
+        next_min = Inf
+        found = false
+        @inbounds for k in eachindex(B_vals)
+            v = B_vals[k]
+            if v > bmin && (!found || v < next_min)
+                next_min = v
+                found = true
+            end
+        end
+        found || break
+        bmin = next_min
+    end
+    ibmin = 0
+    best_ge = Inf
+    @inbounds for k in eachindex(B_vals)
+        v = B_vals[k]
+        if v >= bmin && (ibmin == 0 || v < best_ge)
+            best_ge = v
+            ibmin = k
+        end
+    end
+    ibmin == 0 && error("ERROR: _setup_surface_state - could not find ibmin")
     isapprox(bmin, B_vals[ibmin]; rtol=0, atol=0) ||
         error("ERROR: _setup_surface_state - Equilibrium field minimum not consistent with index")
 
@@ -511,7 +709,7 @@ function _setup_surface_geometry(
     dBdtheta_interp = cubic_interp(xs, dBdtheta_vals; bc=PeriodicBC())
     for θ in find_sign_change_roots(dBdtheta_interp, xs)
         θn = mod(θ, 1.0)
-        Bθ = tspl(θn)[1]
+        Bθ = B_vpar(θn)
         if Bθ < bmin
             bmin = Bθ
             theta_bmin = θn
@@ -600,20 +798,150 @@ function _setup_surface_state(
     return _species_surface_state(geom, psi, zi, mi, electron, intr, kinetic_profiles)
 end
 
+function _build_shared_scalar_fbnce(
+    lambda::Vector{Float64}, wbbar::Vector{Float64}, wdbar::Vector{Float64},
+    dJdJ_mat::Matrix{Float64}, nl::Int
+)
+    nlmda = length(lambda)
+    nharm = 2 * nl + 1
+    fbnce_data = Matrix{Float64}(undef, nlmda, 2 + nharm)
+    @inbounds for k in 1:nlmda
+        fbnce_data[k, 1] = wbbar[k]
+        fbnce_data[k, 2] = wdbar[k]
+    end
+    fbnce_norm = ones(Float64, nharm)
+    med_buf = Vector{Float64}(undef, nlmda)
+    for j in 1:nharm
+        @inbounds for k in 1:nlmda
+            v = dJdJ_mat[k, j]
+            fbnce_data[k, 2 + j] = v
+            med_buf[k] = abs(v)
+        end
+        med = median!(med_buf)
+        if med > 0.0
+            inv_med = 1.0 / med
+            fbnce_norm[j] = inv_med
+            @inbounds for k in 1:nlmda
+                fbnce_data[k, 2 + j] *= inv_med
+            end
+        end
+    end
+    fbnce = cubic_interp(lambda, Series(fbnce_data); bc=CubicFit())
+    return fbnce, fbnce_norm
+end
+
 """
     _torque_surface(psi, zi, mi, electron, method, equil, intr, kinetic_profiles;
-                    need_matrices=false, n=nothing, nl=nothing, wdfac=1.0, divxfac=1.0) → TorqueSurface
+                    need_matrices=false, n=nothing, nl=nothing, wdfac=1.0, divxfac=1.0,
+                    _surface_cache=nothing) → TorqueSurface
 
 `_setup_surface_state` plus the perturbation modes and, when `need_matrices`, the geometric
 matrices at ψ: everything `tpsi!` needs before its method dispatch. With the toroidal mode `n`
 given, a GAR-family method also gets its harmonic-free bounce geometry (`geometry`), and when
-`nl` is given, all `2*nl + 1` harmonics precomputed in one batched `bounce_harmonics` pass.
-Reads `intr` only.
+`nl` is given, all `2*nl + 1` harmonics precomputed in one batched pass (sharing one λ-spline on
+the scalar path, optionally backed by `_surface_cache`). Reads `intr` only.
 """
 function _torque_surface(psi::Float64, zi::Int, mi::Int, electron::Bool, method::String,
     equil, intr::KineticForcesInternal, kinetic_profiles::Equilibrium.KineticProfileSplines;
     need_matrices::Bool=false, n::Union{Nothing,Int}=nothing, nl::Union{Nothing,Int}=nothing,
-    wdfac::Float64=1.0, divxfac::Float64=1.0)
+    wdfac::Float64=1.0, divxfac::Float64=1.0,
+    _surface_cache::Union{Nothing,_SurfaceBounceCache}=nothing)
+
+    if _surface_cache !== nothing && _surface_cache.equil_ref !== equil
+        throw(ArgumentError("_SurfaceBounceCache belongs to a different PlasmaEquilibrium instance"))
+    end
+
+    # Scalar GAR multi-harmonic fast path: shares one [wbbar, wdbar, dJdJ(-nl:nl)] λ-spline across
+    # harmonics, reuses pooled BounceScratch orbit arrays, and optionally hits `_SurfaceBounceCache`.
+    if nl !== nothing && !need_matrices && n !== nothing && method_kind(method) == :gar
+        method_char = method[1]
+        if _surface_cache !== nothing
+            intr_id = _get_intr_id!(_surface_cache, intr)
+            skey = (intr_id, psi, n, nl, method_char, wdfac, divxfac)
+            cached = lock(_surface_cache.lock) do
+                get(_surface_cache.scalar_surfaces, skey, nothing)
+            end
+            if cached !== nothing &&
+               cached.dbob_ref === intr.dbob_m &&
+               cached.divx_ref === intr.divx_m &&
+               cached.mfac_ref === intr.mfac
+                Threads.atomic_add!(_surface_cache.scalar_hits, 1)
+                state = _species_surface_state(cached.surf_geom, psi, zi, mi, electron, intr, kinetic_profiles)
+                bhat = sqrt(2 * state.T_s / state.mass) / intr.ro
+                dhat = (state.T_s / state.chrg) / (intr.bo * intr.ro^2)
+                sf = cached.nlmda > 0 ?
+                     _SurfaceSharedFbnce(cached.fbnce, cached.fbnce_norm, bhat, dhat, cached.nl) : nothing
+                return TorqueSurface(
+                    state.chrg, state.mass, state.tspl, state.B_vpar, state.bf,
+                    state.bmax, state.bmin, state.theta_bmax, state.q, state.n_s, state.T_s,
+                    state.welec, state.wdian, state.wdiat, state.nuk, state.epsr,
+                    cached.dbob_m_f, cached.divx_m_f, nothing, nothing, nothing, nothing, nothing,
+                    nothing, nothing, nl, sf)
+            end
+            Threads.atomic_add!(_surface_cache.scalar_misses, 1)
+
+            okey = (psi, n, method_char, wdfac, intr.mthsurf, intr.chi1, intr.ro, intr.bo)
+            cached_orbit = lock(_surface_cache.orbit_lock) do
+                get(_surface_cache.orbit_geoms, okey, nothing)
+            end
+            if cached_orbit !== nothing
+                Threads.atomic_add!(_surface_cache.orbit_hits, 1)
+                surf_geom = cached_orbit.surf_geom::SurfaceGeometry
+            else
+                Threads.atomic_add!(_surface_cache.orbit_misses, 1)
+                surf_geom = _setup_surface_geometry(psi, equil, intr)
+            end
+        else
+            cached_orbit = nothing
+            surf_geom = _setup_surface_geometry(psi, equil, intr)
+        end
+
+        state = _species_surface_state(surf_geom, psi, zi, mi, electron, intr, kinetic_profiles)
+        dbob_m_f = intr.dbob_m(psi; hint=Ref(1))
+        divx_m_f = intr.divx_m(psi; hint=Ref(1))
+        want_orbit = _surface_cache !== nothing && _surface_cache.capture_orbits && cached_orbit === nothing
+        res = compute_bounce_harmonics_scalar(
+            psi, n, nl, state.q, intr.bo, state.bmax, state.bmin, state.theta_bmax,
+            state.tspl, state.B_vpar, intr.mfac, intr.chi1, intr.ro, dbob_m_f, divx_m_f, divxfac, wdfac,
+            state.mass, state.chrg, state.T_s, method;
+            surface_field=state.bf, orbit_geom=cached_orbit, capture_orbit=want_orbit,
+            surf_geom=surf_geom, need_wb_wd=false)
+        if res.nlmda > 0
+            fbnce, fbnce_norm = _build_shared_scalar_fbnce(res.lambda, res.wbbar, res.wdbar, res.dJdJ_mat, nl)
+            if _surface_cache !== nothing
+                if res.captured_orbit !== nothing
+                    okey = (psi, n, method_char, wdfac, intr.mthsurf, intr.chi1, intr.ro, intr.bo)
+                    lock(_surface_cache.orbit_lock) do
+                        if length(_surface_cache.orbit_geoms) < _surface_cache.max_entries
+                            _surface_cache.orbit_geoms[okey] = res.captured_orbit
+                        end
+                    end
+                end
+                intr_id = _get_intr_id!(_surface_cache, intr)
+                skey = (intr_id, psi, n, nl, method_char, wdfac, divxfac)
+                entry = _CachedScalarSurfaceData(
+                    surf_geom, dbob_m_f, divx_m_f, intr.dbob_m, intr.divx_m, intr.mfac,
+                    res.nlmda, fbnce, fbnce_norm, nl)
+                lock(_surface_cache.lock) do
+                    if length(_surface_cache.scalar_surfaces) < _surface_cache.max_entries
+                        _surface_cache.scalar_surfaces[skey] = entry
+                    end
+                end
+            end
+            bhat = sqrt(2 * state.T_s / state.mass) / intr.ro
+            dhat = (state.T_s / state.chrg) / (intr.bo * intr.ro^2)
+            sf = _SurfaceSharedFbnce(fbnce, fbnce_norm, bhat, dhat, nl)
+        else
+            sf = nothing
+        end
+        return TorqueSurface(
+            state.chrg, state.mass, state.tspl, state.B_vpar, state.bf,
+            state.bmax, state.bmin, state.theta_bmax, state.q, state.n_s, state.T_s,
+            state.welec, state.wdian, state.wdiat, state.nuk, state.epsr,
+            dbob_m_f, divx_m_f, nothing, nothing, nothing, nothing, nothing,
+            nothing, nothing, nl, sf)
+    end
+
     state = _setup_surface_state(psi, zi, mi, electron, equil, intr, kinetic_profiles)
 
     # Matrix-only methods build their operator from the geometric matrices; dbob_m / divx_m
@@ -659,7 +987,7 @@ function _torque_surface(psi::Float64, zi::Int, mi::Int, electron::Bool, method:
         state.bmax, state.bmin, state.theta_bmax, state.q, state.n_s, state.T_s,
         state.welec, state.wdian, state.wdiat, state.nuk, state.epsr,
         dbob_m_f, divx_m_f, smat_f, tmat_f, xmat_f, ymat_f, zmat_f, geometry,
-        harmonics, harmonics_nl)
+        harmonics, harmonics_nl, nothing)
 end
 
 """

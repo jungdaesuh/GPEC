@@ -497,16 +497,19 @@ The NTV torque of the perturbation held by `kf_intr` with the E×B rotation rigi
 resolved species (`KineticForces.ntv_species`), each on its own shifted profiles. `Δω = 0` uses the
 profiles unshifted.
 """
-function ntv_torque_state(kf_intr, kf_ctrl::KineticForces.KineticForcesControl, equil, kinetic_profiles, species, Δω::Real; axis_psi_c::Float64=0.0)
+function ntv_torque_state(kf_intr, kf_ctrl::KineticForces.KineticForcesControl, equil, kinetic_profiles, species, Δω::Real;
+    axis_psi_c::Float64=0.0, _surface_cache=nothing)
     shifted(p) = Δω == 0 ? p : Equilibrium.shift_exb_rotation(p, Δω)
     if species === nothing
         st = KineticForces.KineticForcesState()
-        KineticForces.compute_torque_all_methods!(st, kf_intr, kf_ctrl, equil, shifted(kinetic_profiles); axis_psi_c)
+        KineticForces.compute_torque_all_methods!(st, kf_intr, kf_ctrl, equil, shifted(kinetic_profiles);
+            axis_psi_c, _surface_cache)
         return st
     end
     states = map(species) do sp
         st = KineticForces.KineticForcesState()
-        KineticForces.compute_torque_all_methods!(st, kf_intr, kf_ctrl, equil, shifted(sp.profiles); axis_psi_c, z=sp.z, m=sp.m, electron=sp.electron)
+        KineticForces.compute_torque_all_methods!(st, kf_intr, kf_ctrl, equil, shifted(sp.profiles);
+            axis_psi_c, z=sp.z, m=sp.m, electron=sp.electron, _surface_cache)
         st
     end
     return KineticForces.combine_species_states(states)
@@ -582,10 +585,12 @@ function efc_couplings(
     end
     # One quiet logger for the whole scan, so a `maxlog` warning prints once per scan rather than once per point.
     logger = verbose ? Base.CoreLogging.current_logger() : Base.CoreLogging.SimpleLogger(stderr, Base.CoreLogging.Warn)
+    # Δω- and species-invariant surface bounce cache shared across scan points, species, and coil sets.
+    surf_cache = KineticForces._SurfaceBounceCache(equil)
     # Torque and cumulative torque profile (resampled onto the kinetic ψ grid) of one perturbation at one rotation shift.
     function torque_of(kf_intr, Δ)
         kf_state = Base.CoreLogging.with_logger(logger) do
-            ntv_torque_state(kf_intr, kf_ctrl, equil, kp, species, Δ)
+            ntv_torque_state(kf_intr, kf_ctrl, equil, kp, species, Δ; _surface_cache=surf_cache)
         end
         r = kf_state.method_results[String(method)]
         T = real(r.total_torque)
@@ -625,12 +630,19 @@ function efc_couplings(
         profiles_full = Dict{Float64,Vector{Float64}}()
         profiles_res = Dict{Float64,Vector{Float64}}()
         function torques(Δ)
-            T_f, p_f = torque_of(kf_full, Δ)
-            T_r, p_r = torque_of(kf_res, Δ)
-            profiles_full[Δ] = p_f
-            profiles_res[Δ] = p_r
-            verbose && @info "    $(cs.name) Δω = $(@sprintf("%+.3e", Δ)) rad/s: torque $(@sprintf("%.3e", T_f)) N·m per kAt² (residual $(@sprintf("%.3e", T_r)))"
-            return [T_f, T_r]
+            try
+                surf_cache.capture_orbits = true
+                T_f, p_f = torque_of(kf_full, Δ)
+                surf_cache.capture_orbits = false
+                T_r, p_r = torque_of(kf_res, Δ)
+                profiles_full[Δ] = p_f
+                profiles_res[Δ] = p_r
+                verbose && @info "    $(cs.name) Δω = $(@sprintf("%+.3e", Δ)) rad/s: torque $(@sprintf("%.3e", T_f)) N·m per kAt² (residual $(@sprintf("%.3e", T_r)))"
+                return [T_f, T_r]
+            finally
+                surf_cache.capture_orbits = false
+                KineticForces._clear_orbit_cache!(surf_cache)
+            end
         end
         if rotation_scan
             Δs, Ts = Utilities.adaptive_sample(torques, grid0; max_points=scan_max_points, rtol=scan_tolerance)

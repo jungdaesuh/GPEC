@@ -328,6 +328,116 @@ end
         @test !ok_maxit && all(isnan, y_maxit)
     end
 
+    @testset "direct 6-ch periodic cubic evaluator (L2a)" begin
+        # Positive activation & reset_caches! check on full LocalStability solve.
+        LS._reset_ballooning_direct_cubic_hits!()
+        res_l2a = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true), Ballooning())
+        @test LS._BALLOONING_DIRECT_CUBIC_HITS[] > 0
+        @test isequal(res_l2a.ballooning_Delta_prime, res.ballooning_Delta_prime)
+        @test isequal(res_l2a.alpha_critical, res.alpha_critical)
+        LS.reset_caches!()
+        @test LS._BALLOONING_DIRECT_CUBIC_HITS[] == 0
+
+        # Differential fuzzing (<= 2 ULP) vs FastInterpolations across adversarial θ values,
+        # real surface splines, uniform Vector/Range grids, and shifted non-unit periodic domains.
+        function _ulp_dist(a::Float64, b::Float64)
+            a === b && return 0
+            (isnan(a) || isnan(b) || isinf(a) || isinf(b)) && return typemax(Int)
+            ia = reinterpret(Int64, a)
+            ib = reinterpret(Int64, b)
+            ia = ia < 0 ? Int64(typemin(Int64)) - ia : ia
+            ib = ib < 0 ? Int64(typemin(Int64)) - ib : ib
+            return Int(abs(ia - ib))
+        end
+
+        edge_thetas = Float64[-1e-16, -0.0, 0.0, 1e-16, 1.0 - 1e-16, 1.0, 1.0 + 1e-16, -3.5, 100.3, -100.3]
+        fuzz_thetas = vcat(edge_thetas, [((k * 0.6180339887498949) % 1.0 - 0.5) * 80.0 for k in 1:120])
+
+        # Exactness of x - floor(x) === mod(x, 1.0) on adversarial finite edge values.
+        for th in vcat(edge_thetas, Float64[-1e-300, -1e-17, -0.25 * eps(1.0), -0.5 * eps(1.0), prevfloat(0.0), prevfloat(1.0), nextfloat(1.0)])
+            @test (th - floor(th)) === mod(th, 1.0)
+        end
+
+        cd_real = LS.prepare_ballooning_coefficients(8, equil; theta_k=0.0)
+        ode_real = cd_real.ode_coefficient_spline
+        ctx_real = LS._try_fast_ballooning_cubic6(ode_real.itp, first(ode_real.xs), last(ode_real.xs) - first(ode_real.xs))
+        @test ctx_real isa LS._FastBallooningCubic6Vec
+        ref_buf = zeros(Float64, 7)
+        ref_hint = Ref(1)
+        tmin_r = first(ode_real.xs)
+        tper_r = last(ode_real.xs) - tmin_r
+        max_ulp = 0
+        for th in fuzz_thetas
+            tw = mod(th - tmin_r, tper_r) + tmin_r
+            ode_real.itp(ref_buf, tw; hint=ref_hint)
+            got = LS._ballooning_eval_6ch_at(ctx_real, th)
+            for k in 1:6
+                max_ulp = max(max_ulp, _ulp_dist(got[k], ref_buf[k]))
+            end
+        end
+        @test max_ulp <= 2
+
+        # Uniform StepRangeLen and shifted non-unit periodic domain [theta_min, theta_min + theta_period].
+        for (grid, tmin, tper, expected_type) in (
+            (range(0.0, 1.0; length=65), 0.0, 1.0, LS._FastBallooningCubic6Range),
+            (collect(range(-0.25, 1.25; length=49)), -0.25, 1.5, LS._FastBallooningCubic6Vec),
+            (range(-0.25, 1.25; length=49), -0.25, 1.5, LS._FastBallooningCubic6Range)
+        )
+            bf = [sin(2pi * k * (th - tmin) / tper) + 0.2 * k * cos(4pi * (th - tmin) / tper) for th in grid, k in 1:7]
+            bf[:, 7] .= 0.37
+            bf[end, :] .= bf[1, :]
+            itp_g = LS.cubic_interp(grid, LS.Series(bf); bc=LS.PeriodicBC())
+            ctx_g = LS._try_fast_ballooning_cubic6(itp_g, tmin, tper)
+            @test ctx_g isa expected_type
+            @test ctx_g.pprime_chiprime == 0.37
+            h_g = Ref(1)
+            mu = 0
+            for th in fuzz_thetas
+                tw = mod(th - tmin, tper) + tmin
+                itp_g(ref_buf, tw; hint=h_g)
+                got = LS._ballooning_eval_6ch_at(ctx_g, th)
+                for k in 1:6
+                    mu = max(mu, _ulp_dist(got[k], ref_buf[k]))
+                end
+            end
+            # Allow up to 4 ULPs (~9e-16) for cross-LLVM FMA contraction on shifted periodic ranges (Julia 1.11).
+            @test mu <= 4
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_g, NaN))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_g, Inf))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_g, -Inf))
+        end
+
+        # Bit-exact integrate_ballooning_ode parity vs wrapped duck-typed generic fallback.
+        wrapped_spec = (
+            xs=ode_real.xs,
+            itp=(out, th; hint=nothing) -> ode_real.itp(out, th; hint=hint),
+            theta_max=ode_real.theta_max
+        )
+        @test LS._try_fast_ballooning_cubic6(wrapped_spec.itp, tmin_r, tper_r) === nothing
+        @test LS.integrate_ballooning_ode(ode_real; theta_k=0.0, tol=1e-8).value ==
+              LS.integrate_ballooning_ode(wrapped_spec; theta_k=0.0, tol=1e-8).value
+
+        # Guard rejection checks: non-uniform grid, non-constant col 7, and non-periodic BC must fall back.
+        u_grid = collect(range(0.0, 1.0; length=33))
+        nu_grid = @. u_grid^1.5
+        nu_grid[end] = 1.0
+        bf_g = [1.0 + 0.1 * sin(2pi * k * th) for th in u_grid, k in 1:7]
+        bf_g[:, 7] .= 0.2
+        bf_g[end, :] .= bf_g[1, :]
+        itp_nu = LS.cubic_interp(nu_grid, LS.Series(copy(bf_g)); bc=LS.PeriodicBC())
+        @test LS._try_fast_ballooning_cubic6(itp_nu, 0.0, 1.0) === nothing
+        @test isfinite(LS.integrate_ballooning_ode((xs=nu_grid, itp=itp_nu, theta_max=1.5); theta_k=0.0, tol=1e-8).value)
+
+        bf_var7 = copy(bf_g)
+        bf_var7[:, 7] .= @. 0.2 + 0.05 * sin(2pi * u_grid)
+        bf_var7[end, 7] = bf_var7[1, 7]
+        itp_var7 = LS.cubic_interp(u_grid, LS.Series(bf_var7); bc=LS.PeriodicBC())
+        @test LS._try_fast_ballooning_cubic6(itp_var7, 0.0, 1.0) === nothing
+
+        itp_np = LS.cubic_interp(u_grid, LS.Series(copy(bf_g)); bc=LS.CubicFit())
+        @test LS._try_fast_ballooning_cubic6(itp_np, 0.0, 1.0) === nothing
+    end
+
     @testset "fresh-process precompiled FFTW cache safety (mtheta=64)" begin
         # Precompile.jl runs LocalStability at mtheta=64; FFTW plans must never survive
         # pkgimage serialization as C_NULL pointers, and diagnostic counters must start at 0.
@@ -340,9 +450,12 @@ end
         @test isempty(LS._BALLOONING_FFT_PLAN_CACHE)
         @test LS._BALLOONING_SPLINE_HITS[] == 0
         @test LS._BALLOONING_PPRIME_BASIS_HITS[] == 0
+        @test LS._BALLOONING_DIRECT_CUBIC_HITS[] == 0
         @test G.Equilibrium._DIRECT_REINIT_HITS[] == 0
         @test G.ForceFreeStates._RICCATI_REINIT_HITS[] == 0
         @test G.KineticForces._BOUNCE_SCRATCH_HITS[] == 0
+        @test G.KineticForces._TSPL_4CH_HITS[] == 0
+        @test G.KineticForces._PITCH_SCRATCH_HITS[] == 0
         eq = G.Equilibrium.PlasmaEquilibrium(
             G.Equilibrium.EquilibriumConfig(; eq_type="sol", jac_type="pest",
                 grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995,

@@ -16,11 +16,237 @@ For trapped particles (λ > B₀/Bmax): single bounce contribution
 """
 
 """
+    _SharedHarmonicFbnce{F}
+
+Lightweight view of one bounce harmonic `col` inside a surface-shared `(nlmda, 2 + nharm)`
+`CubicSeriesInterpolant` whose columns `1:2` hold `(wbbar, wdbar)` and columns `3:end` hold
+median-normalized `dJdJ` across all `ℓ ∈ -nl:nl`. Scales `(wb, wd)` by `(bhat, dhat)` on
+evaluation and reads column-major `(y, z)` directly without triggering `FastInterpolations`'s
+lazy `permutedims` transpose.
+"""
+struct _SharedHarmonicFbnce{F}
+    base::F
+    col::Int
+    bhat::Float64
+    dhat::Float64
+end
+
+@inline _fbnce_lambda_bounds(fb::_SharedHarmonicFbnce) =
+    (Float64(first(fb.base.cache.x)), Float64(last(fb.base.cache.x)))
+@inline _fbnce_lambda_bounds(fb) =
+    (Float64(first(fb.cache.x)), Float64(last(fb.cache.x)))
+
+# Sticky-hint cell search on a strictly ascending non-uniform λ knot vector.
+@inline function _locate_nonuniform_cell(x::Vector{Float64}, xq::Float64, hint::Base.RefValue{Int})::Int
+    n = length(x)
+    n_cells = n - 1
+    idx = clamp(hint[], 1, n_cells)
+    @inbounds begin
+        if xq >= x[idx]
+            if xq < x[idx + 1]
+                return idx
+            elseif idx < n_cells && xq < x[idx + 2]
+                idx += 1
+                hint[] = idx
+                return idx
+            end
+        elseif idx > 1 && xq >= x[idx - 1]
+            idx -= 1
+            hint[] = idx
+            return idx
+        end
+        if xq <= x[1]
+            hint[] = 1
+            return 1
+        elseif xq >= x[n]
+            hint[] = n_cells
+            return n_cells
+        end
+        lo = 1
+        hi = n_cells
+        while hi - lo > 1
+            mid = (lo + hi) >>> 1
+            if x[mid] <= xq
+                lo = mid
+            else
+                hi = mid
+            end
+        end
+        idx = xq >= x[hi] ? hi : lo
+        hint[] = idx
+        return idx
+    end
+end
+
+@inline function _eval_fbnce_3ch(
+    base::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    col::Int, bhat::Float64, dhat::Float64,
+    lambda::Float64, hint::Base.RefValue{Int}
+)
+    cx = base.cache.x
+    if cx isa FastInterpolations._CachedVector{Float64,Float64}
+        idxL = _locate_nonuniform_cell(cx.inner, lambda, hint)
+        idxR = idxL + 1
+        @inbounds begin
+            h = cx.h[idxL]
+            inv_h = cx.inv_h[idxL]
+            dL = lambda - cx.inner[idxL]
+            t = dL * inv_h
+            # Exact contraction order matching FastInterpolations' compiled CubicSeriesInterpolant kernel.
+            c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
+            wyL = 1.0 - t
+            wyR = t
+            wzL = fma(c, t, -2.0 * c)
+            wzR = (-c) * t + (-c)
+            y = base.y
+            z = base.z
+            wb = bhat * fma(wyR, y[idxR, 1], wyL * y[idxL, 1] + (wzR * z[idxR, 1] + wzL * z[idxL, 1]))
+            wd = dhat * fma(wyR, y[idxR, 2], wyL * y[idxL, 2] + (wzR * z[idxR, 2] + wzL * z[idxL, 2]))
+            fl = fma(wyR, y[idxR, col], wyL * y[idxL, col] + (wzR * z[idxR, col] + wzL * z[idxL, col]))
+        end
+        return wb, wd, ComplexF64(fl, 0.0)
+    end
+    vals = base(lambda; hint=hint)
+    @inbounds return bhat * vals[1], dhat * vals[2], ComplexF64(vals[col], 0.0)
+end
+
+@inline _eval_fbnce_scalar(
+    fb::_SharedHarmonicFbnce{<:FastInterpolations.CubicSeriesInterpolant{Float64,Float64}},
+    ::Vector{ComplexF64}, lambda::Float64, hint::Base.RefValue{Int}
+) = _eval_fbnce_3ch(fb.base, fb.col, fb.bhat, fb.dhat, lambda, hint)
+
+@inline _eval_fbnce_scalar(
+    fb::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    ::Vector{ComplexF64}, lambda::Float64, hint::Base.RefValue{Int}
+) = _eval_fbnce_3ch(fb, 3, 1.0, 1.0, lambda, hint)
+
+@inline function _eval_fbnce_scalar(fb, fvals::Vector{ComplexF64}, lambda::Float64, hint::Base.RefValue{Int})
+    fb(fvals, lambda; hint=hint)
+    @inbounds return real(fvals[1]), real(fvals[2]), fvals[3]
+end
+
+# Bounded, lock-guarded pools for pitch- and energy-quadrature scratch workspaces.
+struct _PitchScalarScratch
+    fbnce_hint::Base.RefValue{Int}
+    fvals::Vector{ComplexF64}
+    esegbuf::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}
+    pts_buf::Vector{Float64}
+    psegbuf::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}
+end
+
+_PitchScalarScratch() = _PitchScalarScratch(
+    Ref(1),
+    Vector{ComplexF64}(undef, 3),
+    _alloc_energy_segbuf(),
+    Vector{Float64}(undef, MAX_ENERGY_BREAKS),
+    sizehint!(QuadGK.alloc_segbuf(Float64, ComplexF64, Float64), 64)
+)
+
+struct _PitchVectorScratch
+    fbnce_hint::Base.RefValue{Int}
+    fvals::Vector{ComplexF64}
+    esegbuf::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}
+    pts_buf::Vector{Float64}
+    psegbuf::Vector{QuadGK.Segment{Float64,Vector{ComplexF64},Float64}}
+    out_buf::Vector{ComplexF64}
+end
+
+_PitchVectorScratch(fvals_len::Int, out_len::Int) = _PitchVectorScratch(
+    Ref(1),
+    Vector{ComplexF64}(undef, fvals_len),
+    _alloc_energy_segbuf(),
+    Vector{Float64}(undef, MAX_ENERGY_BREAKS),
+    sizehint!(QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64), 64),
+    Vector{ComplexF64}(undef, out_len)
+)
+
+const _PITCH_SCALAR_SCRATCH_POOL = _PitchScalarScratch[]
+const _PITCH_VECTOR_SCRATCH_POOL = Dict{Tuple{Int,Int},Vector{_PitchVectorScratch}}()
+const _PITCH_SCRATCH_LOCK = ReentrantLock()
+const _PITCH_SCRATCH_MAX_SEGS = 2048
+const _PITCH_VECTOR_MAX_KEYS = 16
+const _PITCH_SCRATCH_HITS = Threads.Atomic{Int}(0)
+
+_reset_pitch_scratch_hits!() = (_PITCH_SCRATCH_HITS[] = 0)
+
+function _reset_pitch_caches!()
+    lock(_PITCH_SCRATCH_LOCK) do
+        empty!(_PITCH_SCALAR_SCRATCH_POOL)
+        empty!(_PITCH_VECTOR_SCRATCH_POOL)
+    end
+    _reset_pitch_scratch_hits!()
+    return nothing
+end
+
+function _checkout_pitch_scalar_scratch!()::_PitchScalarScratch
+    scr = lock(_PITCH_SCRATCH_LOCK) do
+        if !isempty(_PITCH_SCALAR_SCRATCH_POOL)
+            Threads.atomic_add!(_PITCH_SCRATCH_HITS, 1)
+            return pop!(_PITCH_SCALAR_SCRATCH_POOL)
+        end
+        return nothing
+    end
+    if scr === nothing
+        return _PitchScalarScratch()
+    end
+    scr.fbnce_hint[] = 1
+    return scr
+end
+
+function _checkin_pitch_scalar_scratch!(scr::_PitchScalarScratch)
+    if length(scr.esegbuf) > _PITCH_SCRATCH_MAX_SEGS || length(scr.psegbuf) > _PITCH_SCRATCH_MAX_SEGS
+        return nothing
+    end
+    lock(_PITCH_SCRATCH_LOCK) do
+        length(_PITCH_SCALAR_SCRATCH_POOL) < max(8, 2 * Threads.nthreads()) &&
+            push!(_PITCH_SCALAR_SCRATCH_POOL, scr)
+    end
+    return nothing
+end
+
+function _checkout_pitch_vector_scratch!(fvals_len::Int, out_len::Int)::_PitchVectorScratch
+    key = (fvals_len, out_len)
+    scr = lock(_PITCH_SCRATCH_LOCK) do
+        bucket = get(_PITCH_VECTOR_SCRATCH_POOL, key, nothing)
+        if bucket !== nothing && !isempty(bucket)
+            Threads.atomic_add!(_PITCH_SCRATCH_HITS, 1)
+            return pop!(bucket)
+        end
+        return nothing
+    end
+    if scr === nothing
+        scr = _PitchVectorScratch(fvals_len, out_len)
+    end
+    scr.fbnce_hint[] = 1
+    fill!(scr.out_buf, zero(ComplexF64))
+    return scr
+end
+
+function _checkin_pitch_vector_scratch!(fvals_len::Int, out_len::Int, scr::_PitchVectorScratch)
+    if length(scr.esegbuf) > _PITCH_SCRATCH_MAX_SEGS || length(scr.psegbuf) > _PITCH_SCRATCH_MAX_SEGS
+        return nothing
+    end
+    # Drop vector-valued segment payloads so large matrix-path segments do not stay pinned.
+    empty!(scr.psegbuf)
+    key = (fvals_len, out_len)
+    lock(_PITCH_SCRATCH_LOCK) do
+        bucket = get(_PITCH_VECTOR_SCRATCH_POOL, key, nothing)
+        if bucket === nothing
+            length(_PITCH_VECTOR_SCRATCH_POOL) >= _PITCH_VECTOR_MAX_KEYS && return nothing
+            bucket = _PitchVectorScratch[]
+            _PITCH_VECTOR_SCRATCH_POOL[key] = bucket
+        end
+        length(bucket) < max(4, Threads.nthreads()) && push!(bucket, scr)
+    end
+    return nothing
+end
+
+"""
     PitchGARParams
 
 Parameters for the GAR pitch-angle integrand; `fbnce(λ)` returns [ωb, ωd, f₁, f₂, ...].
 `nutype_id`/`f0type_id` are resolved once per pitch integration, and `esegbuf`/`pts_buf` are
-per-call reusable energy-integral workspaces (never shared across threads).
+per-call reusable energy-integral workspaces checked out from the bounded pitch scratch pool.
 """
 struct PitchGARParams{F}
     wn::Float64        # density gradient diamagnetic drift frequency
@@ -84,12 +310,10 @@ function _pitch_energy_integral(lambda::Float64, wb::Float64, wd::Float64,
 end
 
 function _pitch_gar_scalar_value(lambda::Float64, p::PitchGARParams)::ComplexF64
-    p.fbnce(p.fvals, lambda; hint=p.fbnce_hint)
-    wb = real(p.fvals[1])
-    wd = real(p.fvals[2])
+    wb, wd, fl = _eval_fbnce_scalar(p.fbnce, p.fvals, lambda, p.fbnce_hint)
     xint = _pitch_energy_integral(lambda, wb, wd, p)
     xint_decomposed = complex(p.rex * real(xint), p.imx * imag(xint))
-    return p.fvals[3] * xint_decomposed
+    return fl * xint_decomposed
 end
 
 @noinline (f::PitchKernelScalar)(lambda::Float64)::ComplexF64 =
@@ -102,9 +326,9 @@ end
     _pitch_gar_kernel_quadgk_wt!(out, lambda, f.p)
 
 @noinline function _run_pitch_quadgk_scalar(params::PitchGARParams, lambda_min::Float64,
-    bobmax_clip::Float64, lambda_max::Float64, pitch_atol::Float64, pitch_rtol::Float64)
+    bobmax_clip::Float64, lambda_max::Float64, pitch_atol::Float64, pitch_rtol::Float64,
+    psegbuf::Vector{QuadGK.Segment{Float64,ComplexF64,Float64}})::ComplexF64
     kernel = PitchKernelScalar(params)
-    psegbuf = QuadGK.alloc_segbuf(Float64, ComplexF64, Float64)
     I, E = if lambda_min < bobmax_clip < lambda_max
         quadgk(kernel, lambda_min, bobmax_clip, lambda_max;
             atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
@@ -113,14 +337,14 @@ end
             atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
     end
     check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
-    return ComplexF64[I]
+    return I
 end
 
-@noinline function _run_pitch_quadgk_vector(params::PitchGARParams, nqty::Int, lambda_min::Float64,
-    bobmax_clip::Float64, lambda_max::Float64, pitch_atol::Float64, pitch_rtol::Float64)
-    buf = zeros(ComplexF64, nqty)
+@noinline function _run_pitch_quadgk_vector(params::PitchGARParams,
+    buf::Vector{ComplexF64}, psegbuf::Vector{QuadGK.Segment{Float64,Vector{ComplexF64},Float64}},
+    lambda_min::Float64, bobmax_clip::Float64, lambda_max::Float64,
+    pitch_atol::Float64, pitch_rtol::Float64)
     kernel! = PitchKernelVector(params)
-    psegbuf = QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64)
     I, E = if lambda_min < bobmax_clip < lambda_max
         quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max;
             atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
@@ -132,6 +356,37 @@ end
     return copy(I)
 end
 
+# Scalar-return pitch integration reusing pooled `_PitchScalarScratch` (zero per-call buffer allocs).
+function _integrate_pitch_gar_scalar(
+    wn::Float64, wt::Float64, we::Float64, nuk::Float64,
+    bobmax::Float64, epsr::Float64, q::Float64,
+    fbnce, ell::Int, n::Int,
+    rex::Float64, imx::Float64, psi::Float64, method::String;
+    nutype::String="harmonic", f0type::String="maxwellian",
+    nufac::Float64=1.0, qt::Bool=false,
+    energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
+    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
+)::ComplexF64
+    scr = _checkout_pitch_scalar_scratch!()
+    ok = false
+    try
+        params = PitchGARParams(
+            wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
+            _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
+            energy_atol, energy_rtol,
+            rex, imx, 1, fbnce, scr.fbnce_hint,
+            scr.fvals, scr.esegbuf, scr.pts_buf)
+        lambda_min, lambda_max = _fbnce_lambda_bounds(fbnce)
+        bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
+        I = _run_pitch_quadgk_scalar(params, lambda_min, bobmax_clip, lambda_max,
+            pitch_atol, pitch_rtol, scr.psegbuf)
+        ok = true
+        return I
+    finally
+        ok && _checkin_pitch_scalar_scratch!(scr)
+    end
+end
+
 
 """
     integrate_pitch_gar_quadgk(wn, wt, we, nuk, bobmax, epsr, q, fbnce, fbnce_norm,
@@ -139,7 +394,7 @@ end
 
 Integrate the kinetic resonance operator over pitch angle λ using adaptive
 Gauss-Kronrod quadrature. Uses `QuadGK.quadgk!` with an in-place ComplexF64
-kernel buffer; for `nqty == 1` it uses scalar `quadgk` with a reusable scalar
+kernel buffer; for `nqty == 1` it uses scalar `quadgk` with a pooled scalar
 segment buffer instead.
 
 The fbnce interpolant returns [ωb, ωd, f₁, f₂, ...] at each λ, where:
@@ -166,25 +421,32 @@ function integrate_pitch_gar_quadgk(
     energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
     pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
 )
-    params = PitchGARParams(
-        wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
-        _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
-        energy_atol, energy_rtol,
-        rex, imx, nqty, fbnce, Ref(1),
-        Vector{ComplexF64}(undef, 2 + nqty),
-        _alloc_energy_segbuf(),
-        Vector{Float64}(undef, MAX_ENERGY_BREAKS))
-
-    lambda_min = first(fbnce.cache.x)
-    lambda_max = last(fbnce.cache.x)
-
-    # Split domain at trapped/passing boundary so Gauss-Kronrod resolves
-    # the kink in leff = ell + n*q (circulating) → ell (trapped).
-    bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
     if nqty == 1
-        return _run_pitch_quadgk_scalar(params, lambda_min, bobmax_clip, lambda_max, pitch_atol, pitch_rtol)
+        I = _integrate_pitch_gar_scalar(
+            wn, wt, we, nuk, bobmax, epsr, q, fbnce, ell, n, rex, imx, psi, method;
+            nutype, f0type, nufac, qt, energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+        return ComplexF64[I]
     end
-    return _run_pitch_quadgk_vector(params, nqty, lambda_min, bobmax_clip, lambda_max, pitch_atol, pitch_rtol)
+
+    fvals_len = 2 + nqty
+    scr = _checkout_pitch_vector_scratch!(fvals_len, nqty)
+    ok = false
+    try
+        params = PitchGARParams(
+            wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
+            _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
+            energy_atol, energy_rtol,
+            rex, imx, nqty, fbnce, scr.fbnce_hint,
+            scr.fvals, scr.esegbuf, scr.pts_buf)
+        lambda_min, lambda_max = _fbnce_lambda_bounds(fbnce)
+        bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
+        res = _run_pitch_quadgk_vector(params, scr.out_buf, scr.psegbuf,
+            lambda_min, bobmax_clip, lambda_max, pitch_atol, pitch_rtol)
+        ok = true
+        return res
+    finally
+        ok && _checkin_pitch_vector_scratch!(fvals_len, nqty, scr)
+    end
 end
 
 
@@ -228,32 +490,36 @@ function integrate_pitch_gar_quadgk_wt(
     energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
     pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
 )
-    # rex/imx unused in the dual kernel; carry 1.0 placeholders for the struct.
-    params = PitchGARParams(
-        wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
-        _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
-        energy_atol, energy_rtol,
-        1.0, 1.0, nqty, fbnce, Ref(1),
-        Vector{ComplexF64}(undef, 2 + nqty),
-        _alloc_energy_segbuf(),
-        Vector{Float64}(undef, MAX_ENERGY_BREAKS))
+    fvals_len = 2 + nqty
+    out_len = 2 * nqty
+    scr = _checkout_pitch_vector_scratch!(fvals_len, out_len)
+    ok = false
+    try
+        # rex/imx unused in the dual kernel; carry 1.0 placeholders for the struct.
+        params = PitchGARParams(
+            wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
+            _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
+            energy_atol, energy_rtol,
+            1.0, 1.0, nqty, fbnce, scr.fbnce_hint,
+            scr.fvals, scr.esegbuf, scr.pts_buf)
 
-    lambda_min = first(fbnce.cache.x)
-    lambda_max = last(fbnce.cache.x)
-
-    bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
-    buf = zeros(ComplexF64, 2 * nqty)
-    kernel! = PitchKernelWT(params)
-    psegbuf = QuadGK.alloc_segbuf(Float64, Vector{ComplexF64}, Float64)
-    I, E = if lambda_min < bobmax_clip < lambda_max
-        quadgk!(kernel!, buf, lambda_min, bobmax_clip, lambda_max;
-            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
-    else
-        quadgk!(kernel!, buf, lambda_min, lambda_max;
-            atol=pitch_atol, rtol=pitch_rtol, segbuf=psegbuf)
+        lambda_min, lambda_max = _fbnce_lambda_bounds(fbnce)
+        bobmax_clip = clamp(bobmax, lambda_min, lambda_max)
+        kernel! = PitchKernelWT(params)
+        I, E = if lambda_min < bobmax_clip < lambda_max
+            quadgk!(kernel!, scr.out_buf, lambda_min, bobmax_clip, lambda_max;
+                atol=pitch_atol, rtol=pitch_rtol, segbuf=scr.psegbuf)
+        else
+            quadgk!(kernel!, scr.out_buf, lambda_min, lambda_max;
+                atol=pitch_atol, rtol=pitch_rtol, segbuf=scr.psegbuf)
+        end
+        check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
+        res = copy(I)
+        ok = true
+        return res
+    finally
+        ok && _checkin_pitch_vector_scratch!(fvals_len, out_len, scr)
     end
-    check_inner_quadrature(I, E, pitch_atol, pitch_rtol, "pitch")
-    return copy(I)
 end
 
 

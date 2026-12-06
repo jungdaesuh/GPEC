@@ -9,6 +9,8 @@ const _BALLOONING_SPLINE_HITS = Threads.Atomic{Int}(0)
 _reset_ballooning_spline_hits!() = (_BALLOONING_SPLINE_HITS[] = 0)
 const _BALLOONING_PPRIME_BASIS_HITS = Threads.Atomic{Int}(0)
 _reset_ballooning_pprime_basis_hits!() = (_BALLOONING_PPRIME_BASIS_HITS[] = 0)
+const _BALLOONING_DIRECT_CUBIC_HITS = Threads.Atomic{Int}(0)
+_reset_ballooning_direct_cubic_hits!() = (_BALLOONING_DIRECT_CUBIC_HITS[] = 0)
 # Default ψ_N window of the α-boundary scans: mid-radius and pedestal, skipping the costly packed axis and far edge.
 const BALLOONING_SCAN_PSI_WINDOW = (0.1, 0.99)
 
@@ -454,6 +456,7 @@ function reset_caches!()
     end
     _reset_ballooning_spline_hits!()
     _reset_ballooning_pprime_basis_hits!()
+    _reset_ballooning_direct_cubic_hits!()
     return nothing
 end
 
@@ -710,6 +713,7 @@ mutable struct _BallooningPPrimeBasis{IB,IW}
     zp::Matrix{Float64}
     coeffs::Vector{Float64}
     hint::Base.RefValue{Int}
+    is_uniform::Bool
 end
 
 # Reusable periodic cubic spline workspace bound to one surface's `theta_grid` and `(n_theta, 7)`
@@ -835,9 +839,10 @@ function _build_ballooning_pprime_basis(base::BallooningSurfaceBase)
     FastInterpolations.precompute_transpose!(work_itp)
     yp, zp = FastInterpolations._ensure_point_layout!(work_itp)
 
+    is_uniform = _check_uniform_ballooning_vec(work_itp.cache.x, first(theta_grid), last(theta_grid) - first(theta_grid), n_pts)
     pb = _BallooningPPrimeBasis(
         base, theta_grid, basis_itp, basis_itp.y, basis_itp.z,
-        work_itp, yp, zp, Vector{Float64}(undef, 7), Ref(1)
+        work_itp, yp, zp, Vector{Float64}(undef, 7), Ref(1), is_uniform
     )
     _sync_pprime_constant_cols!(pb)
     return pb
@@ -1089,18 +1094,38 @@ function _ballooning_delta_prime_from_basis(
     theta_max = max(min(BALLOONING_THETA_MAX_CAP, BALLOONING_THETA_SCALE_MULTIPLIER * theta_scale), 10.0 * MATCHING_POINT)
     theta_min = first(pb.theta_grid)
     theta_period = last(pb.theta_grid) - theta_min
+    if pb.is_uniform
+        cx = itp.cache.x
+        if cx isa FastInterpolations._CachedVector{Float64,Float64}
+            n_cells = length(cx.inner) - 1
+            pprime_chiprime = (pb.base.p0prime + corr_pprime) / pb.base.chi_prime0
+            fast_ctx = _FastBallooningCubic6Vec(
+                pb.yp, pb.zp, cx.inner, cx.h, cx.inv_h,
+                theta_min, theta_period, n_cells / theta_period, n_cells, pprime_chiprime
+            )
+            Threads.atomic_add!(_BALLOONING_DIRECT_CUBIC_HITS, 1)
+            ok_left, y_left = _dp5_integrate_ballooning_core(
+                fast_ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+            )
+            ok_left || return NaN
+            ok_right, y_right = _dp5_integrate_ballooning_core(
+                fast_ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+            )
+            ok_right || return NaN
+            return (y_right[2] / y_right[1]) - (y_left[2] / y_left[1])
+        end
+    end
+
     coeffs = pb.coeffs
     hint = pb.hint
     hint[] = 1
-
-    ok_left, y_left = _dp5_integrate_ballooning(
-        itp, theta_min, theta_period, SVector(0.0, 1.0),
-        -theta_max, -MATCHING_POINT, tol, coeffs, hint
+    ctx = _GenericBallooningEval(itp, coeffs, theta_min, theta_period, hint)
+    ok_left, y_left = _dp5_integrate_ballooning_core(
+        ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
     )
     ok_left || return NaN
-    ok_right, y_right = _dp5_integrate_ballooning(
-        itp, theta_min, theta_period, SVector(0.0, -1.0),
-        theta_max, MATCHING_POINT, tol, coeffs, hint
+    ok_right, y_right = _dp5_integrate_ballooning_core(
+        ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
     )
     ok_right || return NaN
     return (y_right[2] / y_right[1]) - (y_left[2] / y_left[1])
@@ -1821,34 +1846,294 @@ Integrates the ballooning ODE inward from `∓theta_max` to `∓MATCHING_POINT` 
 function integrate_ballooning_ode(ode_coefficient_spline; theta_k::Float64=0.0, tol::Float64=1e-8)
     theta_max = max(ode_coefficient_spline.theta_max, 10.0 * MATCHING_POINT)
 
-    # Periodic-wrap constants plus a scratch buffer and search hint for allocation-free
-    # in-place spline evaluation; both directions reuse the same two objects.
+    # Periodic-wrap constants; dispatch to the direct 6-channel periodic cubic evaluator when
+    # `itp` is a qualifying uniform `CubicSeriesInterpolant`, avoiding per-call scratch allocations.
     itp = ode_coefficient_spline.itp
-    theta_min = first(ode_coefficient_spline.xs)
-    theta_period = last(ode_coefficient_spline.xs) - theta_min
-    coeffs = Vector{Float64}(undef, 7)
-    hint = Ref(1)
+    theta_min = Float64(first(ode_coefficient_spline.xs))
+    theta_period = Float64(last(ode_coefficient_spline.xs)) - theta_min
+    fast_ctx = _try_fast_ballooning_cubic6(itp, theta_min, theta_period)
 
     # Only the endpoint log-derivative is used, so the trajectory is never stored.
-    ok_left, y_left = _dp5_integrate_ballooning(
-        itp, theta_min, theta_period, SVector(0.0, 1.0),
-        -theta_max, -MATCHING_POINT, tol, coeffs, hint
-    )
-    if !ok_left
-        return (value=NaN,)
-    end
-    ok_right, y_right = _dp5_integrate_ballooning(
-        itp, theta_min, theta_period, SVector(0.0, -1.0),
-        theta_max, MATCHING_POINT, tol, coeffs, hint
-    )
-    if !ok_right
-        return (value=NaN,)
+    if fast_ctx isa _FastBallooningCubic6Vec
+        Threads.atomic_add!(_BALLOONING_DIRECT_CUBIC_HITS, 1)
+        ok_left, y_left = _dp5_integrate_ballooning_core(
+            fast_ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+        )
+        ok_left || return (value=NaN,)
+        ok_right, y_right = _dp5_integrate_ballooning_core(
+            fast_ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+        )
+        ok_right || return (value=NaN,)
+    elseif fast_ctx isa _FastBallooningCubic6Range
+        Threads.atomic_add!(_BALLOONING_DIRECT_CUBIC_HITS, 1)
+        ok_left, y_left = _dp5_integrate_ballooning_core(
+            fast_ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+        )
+        ok_left || return (value=NaN,)
+        ok_right, y_right = _dp5_integrate_ballooning_core(
+            fast_ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+        )
+        ok_right || return (value=NaN,)
+    else
+        coeffs = Vector{Float64}(undef, 7)
+        hint = Ref(1)
+        ctx = _GenericBallooningEval(itp, coeffs, theta_min, theta_period, hint)
+        ok_left, y_left = _dp5_integrate_ballooning_core(
+            ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+        )
+        ok_left || return (value=NaN,)
+        ok_right, y_right = _dp5_integrate_ballooning_core(
+            ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+        )
+        ok_right || return (value=NaN,)
     end
 
     log_deriv_left = y_left[2] / y_left[1]
     log_deriv_right = y_right[2] / y_right[1]
 
     return (value=log_deriv_right - log_deriv_left,)
+end
+
+# ---- Direct 6-channel uniform periodic cubic evaluator for Ballooning ODE --------
+# Evaluates channels 1:6 of a 7-channel periodic `FastInterpolations.CubicSeriesInterpolant`
+# (constant channel 7 hoisted as `pprime_chiprime`) directly from the point-contiguous `(yp, zp)`
+# arrays and `itp.cache.x.{h, inv_h}`, reproducing `FastInterpolations._compute_anchor_weights`
+# and `_cubic_payload_kernel!` without per-stage atomic checks, interval search, or scratch writes.
+
+struct _FastBallooningCubic6Vec
+    yp::Matrix{Float64}
+    zp::Matrix{Float64}
+    x::Vector{Float64}
+    h::Vector{Float64}
+    inv_h::Vector{Float64}
+    theta_min::Float64
+    theta_period::Float64
+    inv_h_nom::Float64
+    n_cells::Int
+    pprime_chiprime::Float64
+end
+
+struct _FastBallooningCubic6Range
+    yp::Matrix{Float64}
+    zp::Matrix{Float64}
+    theta_min::Float64
+    theta_period::Float64
+    h::Float64
+    inv_h::Float64
+    n_cells::Int
+    pprime_chiprime::Float64
+end
+
+struct _GenericBallooningEval{F,C}
+    itp::F
+    coeffs::C
+    theta_min::Float64
+    theta_period::Float64
+    hint::Base.RefValue{Int}
+end
+
+# Generic fallback returns `nothing` for duck-typed callables / test mocks.
+@inline _try_fast_ballooning_cubic6(itp, theta_min::Float64, theta_period::Float64) = nothing
+
+@inline _check_uniform_ballooning_vec(cx, theta_min::Float64, theta_period::Float64, n_pts::Int) = false
+
+function _check_uniform_ballooning_vec(
+    cx::FastInterpolations._CachedVector{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64,
+    n_pts::Int
+)::Bool
+    (isfinite(theta_min) && isfinite(theta_period) && theta_period > 0.0 && n_pts >= 2) || return false
+    n_cells = n_pts - 1
+    x = cx.inner
+    h = cx.h
+    inv_h = cx.inv_h
+    (length(x) == n_pts && length(h) == n_cells && length(inv_h) == n_cells) || return false
+    (@inbounds(x[1]) == theta_min && (@inbounds(x[n_pts]) - @inbounds(x[1])) == theta_period) || return false
+    h_nom = theta_period / n_cells
+    (isfinite(h_nom) && h_nom > 0.0) || return false
+    tol_u = 0.25 * h_nom
+    # Uniformity within 0.25*h_nom guarantees O(1) index prediction lands within ±1 cell.
+    @inbounds for k in 1:n_pts
+        abs(x[k] - (theta_min + (k - 1) * h_nom)) <= tol_u || return false
+    end
+    @inbounds for k in 1:n_cells
+        (h[k] > 0.0 && isfinite(inv_h[k])) || return false
+    end
+    return true
+end
+
+# Dispatch on `itp.cache.x` so each method returns `Union{Nothing, ConcreteType}` (never a 3-way Union).
+@inline function _try_fast_ballooning_cubic6(
+    itp::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64
+)
+    return _try_fast_ballooning_cubic6_axis(itp, itp.cache.x, theta_min, theta_period)
+end
+
+@inline _try_fast_ballooning_cubic6_axis(itp, cx, theta_min::Float64, theta_period::Float64) = nothing
+
+@noinline function _can_fast_ballooning_cubic6_vec(
+    itp::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedVector{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64
+)::Bool
+    itp.bc_for_solve isa FastInterpolations.PeriodicBC || return false
+    n_pts = size(itp.y, 1)
+    (n_pts >= 2 && size(itp.y, 2) == 7 && size(itp.z) == (n_pts, 7)) || return false
+    _check_uniform_ballooning_vec(cx, theta_min, theta_period, n_pts) || return false
+    # Channel 7 must be constant with zero second-derivative moments so hoisting it is exact.
+    p7 = @inbounds itp.y[1, 7]
+    @inbounds for j in 1:n_pts
+        (itp.y[j, 7] == p7 && itp.z[j, 7] == 0.0) || return false
+    end
+    return true
+end
+
+@inline function _try_fast_ballooning_cubic6_axis(
+    itp::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedVector{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64
+)::Union{Nothing,_FastBallooningCubic6Vec}
+    _can_fast_ballooning_cubic6_vec(itp, cx, theta_min, theta_period) || return nothing
+    n_pts = size(itp.y, 1)
+    p7 = @inbounds itp.y[1, 7]
+    yp, zp = FastInterpolations._ensure_point_layout!(itp)
+    (size(yp) == (7, n_pts) && size(zp) == (7, n_pts)) || return nothing
+    n_cells = n_pts - 1
+    return _FastBallooningCubic6Vec(
+        yp, zp, cx.inner, cx.h, cx.inv_h, theta_min, theta_period, n_cells / theta_period, n_cells, p7
+    )
+end
+
+@noinline function _can_fast_ballooning_cubic6_range(
+    itp::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedRange{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64
+)::Bool
+    (isfinite(theta_min) && isfinite(theta_period) && theta_period > 0.0) || return false
+    itp.bc_for_solve isa FastInterpolations.PeriodicBC || return false
+    n_pts = size(itp.y, 1)
+    (n_pts >= 2 && size(itp.y, 2) == 7 && size(itp.z) == (n_pts, 7)) || return false
+    (cx.len == n_pts && cx.lo == theta_min && (cx.hi - cx.lo) == theta_period && cx.h > 0.0 && isfinite(cx.inv_h)) ||
+        return false
+    p7 = @inbounds itp.y[1, 7]
+    @inbounds for j in 1:n_pts
+        (itp.y[j, 7] == p7 && itp.z[j, 7] == 0.0) || return false
+    end
+    return true
+end
+
+@inline function _try_fast_ballooning_cubic6_axis(
+    itp::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedRange{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64
+)::Union{Nothing,_FastBallooningCubic6Range}
+    _can_fast_ballooning_cubic6_range(itp, cx, theta_min, theta_period) || return nothing
+    n_pts = size(itp.y, 1)
+    p7 = @inbounds itp.y[1, 7]
+    yp, zp = FastInterpolations._ensure_point_layout!(itp)
+    (size(yp) == (7, n_pts) && size(zp) == (7, n_pts)) || return nothing
+    return _FastBallooningCubic6Range(
+        yp, zp, theta_min, theta_period, cx.h, cx.inv_h, n_pts - 1, p7
+    )
+end
+
+@inline function _ballooning_eval_6ch(
+    yp::Matrix{Float64}, zp::Matrix{Float64},
+    idxL::Int, h::Float64, inv_h::Float64, dL::Float64
+)
+    idxR = idxL + 1
+    t = dL * inv_h
+    # Exact contraction order matching FastInterpolations' compiled CubicSeriesInterpolant kernel.
+    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
+    wyL = 1.0 - t
+    wyR = t
+    wzL = fma(c, t, -2.0 * c)
+    wzR = (-c) * t + (-c)
+    @inbounds begin
+        c1 = fma(wyR, yp[1, idxR], wyL * yp[1, idxL] + (wzR * zp[1, idxR] + wzL * zp[1, idxL]))
+        c2 = fma(wyR, yp[2, idxR], wyL * yp[2, idxL] + (wzR * zp[2, idxR] + wzL * zp[2, idxL]))
+        c3 = fma(wyR, yp[3, idxR], wyL * yp[3, idxL] + (wzR * zp[3, idxR] + wzL * zp[3, idxL]))
+        c4 = fma(wyR, yp[4, idxR], wyL * yp[4, idxL] + (wzR * zp[4, idxR] + wzL * zp[4, idxL]))
+        c5 = fma(wyR, yp[5, idxR], wyL * yp[5, idxL] + (wzR * zp[5, idxR] + wzL * zp[5, idxL]))
+        c6 = fma(wyR, yp[6, idxR], wyL * yp[6, idxL] + (wzR * zp[6, idxR] + wzL * zp[6, idxL]))
+    end
+    return c1, c2, c3, c4, c5, c6
+end
+
+@inline function _ballooning_eval_6ch_at(ctx::_FastBallooningCubic6Vec, poloidal_angle::Float64)
+    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+    theta_min = ctx.theta_min
+    theta_period = ctx.theta_period
+    # For finite Float64, `x - floor(x) === mod(x, 1.0)` bit-for-bit (exact power-of-two period,
+    # Sterbenz's Lemma), replacing a non-inlined `fmod` call with a single `vroundsd` + `vsubsd`.
+    theta_wrapped = (theta_min == 0.0 && theta_period == 1.0) ? (poloidal_angle - floor(poloidal_angle)) :
+        mod(poloidal_angle - theta_min, theta_period) + theta_min
+    u = theta_wrapped - theta_min
+    isfinite(u) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+    n_cells = ctx.n_cells
+    idx = clamp(unsafe_trunc(Int, u * ctx.inv_h_nom) + 1, 1, n_cells)
+    x = ctx.x
+    @inbounds begin
+        xL = x[idx]
+        if theta_wrapped < xL && idx > 1
+            idx -= 1
+            xL = x[idx]
+        elseif idx < n_cells
+            xR = x[idx + 1]
+            if theta_wrapped >= xR
+                idx += 1
+                xL = xR
+            end
+        end
+        h = ctx.h[idx]
+        inv_h = ctx.inv_h[idx]
+    end
+    return _ballooning_eval_6ch(ctx.yp, ctx.zp, idx, h, inv_h, theta_wrapped - xL)
+end
+
+@inline function _ballooning_eval_6ch_at(ctx::_FastBallooningCubic6Range, poloidal_angle::Float64)
+    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+    theta_min = ctx.theta_min
+    theta_period = ctx.theta_period
+    theta_wrapped = (theta_min == 0.0 && theta_period == 1.0) ? (poloidal_angle - floor(poloidal_angle)) :
+        mod(poloidal_angle - theta_min, theta_period) + theta_min
+    u = theta_wrapped - theta_min
+    isfinite(u) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+    n_cells = ctx.n_cells
+    h = ctx.h
+    inv_h = ctx.inv_h
+    idx = clamp(unsafe_trunc(Int, u * inv_h) + 1, 1, n_cells)
+    xL = idx == 1 ? theta_min : muladd(Float64(idx - 1), h, theta_min)
+    if theta_wrapped < xL && idx > 1
+        idx -= 1
+        xL = idx == 1 ? theta_min : muladd(Float64(idx - 1), h, theta_min)
+    elseif idx < n_cells
+        xR = muladd(Float64(idx), h, theta_min)
+        if theta_wrapped >= xR
+            idx += 1
+            xL = xR
+        end
+    end
+    return _ballooning_eval_6ch(ctx.yp, ctx.zp, idx, h, inv_h, theta_wrapped - xL)
+end
+
+@inline function _ballooning_fg(
+    ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range},
+    poloidal_angle::Float64
+)
+    periodic, peculiar_1st, peculiar_2nd, kappaw_periodic, kappaw_secular, jac_chiprime =
+        _ballooning_eval_6ch_at(ctx, poloidal_angle)
+    f = (periodic + poloidal_angle * peculiar_1st + poloidal_angle^2 * peculiar_2nd) / jac_chiprime
+    kappaw = kappaw_periodic - poloidal_angle * kappaw_secular
+    g = -2.0 * jac_chiprime * ctx.pprime_chiprime * kappaw
+    return f, g
 end
 
 # ---- Self-contained Dormand-Prince 5(4) FSAL adaptive stepper --------------------
@@ -1886,6 +2171,9 @@ end
     return f, g
 end
 
+@inline _ballooning_fg(ctx::_GenericBallooningEval, poloidal_angle::Float64) =
+    _ballooning_fg(ctx.itp, ctx.coeffs, ctx.theta_min, ctx.theta_period, ctx.hint, poloidal_angle)
+
 # Out-of-place RHS `dy/dθ` of the ideal ballooning equation, mirroring
 # `compute_ballooning_ode`. Interpolation pieces are passed separately so the hot
 # stage loop never builds a parameter NamedTuple.
@@ -1899,6 +2187,11 @@ end
     poloidal_angle::Float64
 )
     f, g = _ballooning_fg(itp, coeffs, theta_min, theta_period, hint, poloidal_angle)
+    return SVector(y[2] / f, g * y[1])
+end
+
+@inline function _ballooning_rhs(y::SVector{2,Float64}, ctx, poloidal_angle::Float64)
+    f, g = _ballooning_fg(ctx, poloidal_angle)
     return SVector(y[2] / f, g * y[1])
 end
 
@@ -1966,6 +2259,28 @@ function _dp5_integrate_ballooning(
     hint::Base.RefValue{Int};
     maxiters::Int=100_000
 )
+    fast_ctx = _try_fast_ballooning_cubic6(itp, theta_min, theta_period)
+    if fast_ctx isa _FastBallooningCubic6Vec
+        Threads.atomic_add!(_BALLOONING_DIRECT_CUBIC_HITS, 1)
+        return _dp5_integrate_ballooning_core(fast_ctx, y0, t_start, t_end, tol; maxiters=maxiters)
+    elseif fast_ctx isa _FastBallooningCubic6Range
+        Threads.atomic_add!(_BALLOONING_DIRECT_CUBIC_HITS, 1)
+        return _dp5_integrate_ballooning_core(fast_ctx, y0, t_start, t_end, tol; maxiters=maxiters)
+    end
+    return _dp5_integrate_ballooning_core(
+        _GenericBallooningEval(itp, coeffs, theta_min, theta_period, hint),
+        y0, t_start, t_end, tol; maxiters=maxiters
+    )
+end
+
+function _dp5_integrate_ballooning_core(
+    ctx,
+    y0::SVector{2,Float64},
+    t_start::Float64,
+    t_end::Float64,
+    tol::Float64;
+    maxiters::Int=100_000
+)
     dtmin = 1e-10
 
     t_span = abs(t_end - t_start)
@@ -1974,7 +2289,7 @@ function _dp5_integrate_ballooning(
     dtmin_eff = nextfloat(max(dtmin, eps(t_start)))
     smalldt = max(dtmin_eff, 1e-6)
 
-    k1 = _ballooning_rhs(y0, itp, coeffs, theta_min, theta_period, hint, t_start)
+    k1 = _ballooning_rhs(y0, ctx, t_start)
     if !isfinite(k1[1]) || !isfinite(k1[2])
         return (false, SVector(NaN, NaN))
     end
@@ -1993,7 +2308,7 @@ function _dp5_integrate_ballooning(
         muladd(dt0_tdir, k1[1], y0[1]),
         muladd(dt0_tdir, k1[2], y0[2])
     )
-    k_trial = _ballooning_rhs(y_trial, itp, coeffs, theta_min, theta_period, hint, t_start + dt0_tdir)
+    k_trial = _ballooning_rhs(y_trial, ctx, t_start + dt0_tdir)
     if !isfinite(k_trial[1]) || !isfinite(k_trial[2])
         # Robustness beyond OrdinaryDiffEq: a non-finite trial stage only shrinks the start.
         dt = dir * clamp(min(dt0, 1e-4), dtmin_eff, t_span)
@@ -2031,7 +2346,7 @@ function _dp5_integrate_ballooning(
         a = h * 0.2
         k2 = _ballooning_rhs(
             SVector(muladd(a, k1[1], y[1]), muladd(a, k1[2], y[2])),
-            itp, coeffs, theta_min, theta_period, hint, muladd(0.2, h, t)
+            ctx, muladd(0.2, h, t)
         )
         u31 = SVector(
             muladd(0.225, k2[1], 0.075 * k1[1]),
@@ -2039,7 +2354,7 @@ function _dp5_integrate_ballooning(
         )
         k3 = _ballooning_rhs(
             SVector(muladd(h, u31[1], y[1]), muladd(h, u31[2], y[2])),
-            itp, coeffs, theta_min, theta_period, hint, muladd(0.3, h, t)
+            ctx, muladd(0.3, h, t)
         )
         u41 = SVector(
             muladd(3.5555555555555554, k3[1], muladd(-3.7333333333333334, k2[1], 0.9777777777777777 * k1[1])),
@@ -2047,7 +2362,7 @@ function _dp5_integrate_ballooning(
         )
         k4 = _ballooning_rhs(
             SVector(muladd(h, u41[1], y[1]), muladd(h, u41[2], y[2])),
-            itp, coeffs, theta_min, theta_period, hint, muladd(0.8, h, t)
+            ctx, muladd(0.8, h, t)
         )
         u51 = SVector(
             muladd(-0.2908093278463649, k4[1], muladd(9.822892851699436, k3[1], muladd(-11.595793324188385, k2[1], 2.9525986892242035 * k1[1]))),
@@ -2055,14 +2370,14 @@ function _dp5_integrate_ballooning(
         )
         k5 = _ballooning_rhs(
             SVector(muladd(h, u51[1], y[1]), muladd(h, u51[2], y[2])),
-            itp, coeffs, theta_min, theta_period, hint, muladd(0.8888888888888888, h, t)
+            ctx, muladd(0.8888888888888888, h, t)
         )
         u61 = SVector(
             muladd(-0.2735313036020583, k5[1], muladd(0.2784090909090909, k4[1], muladd(8.906422717743473, k3[1], muladd(-10.757575757575758, k2[1], 2.8462752525252526 * k1[1])))),
             muladd(-0.2735313036020583, k5[2], muladd(0.2784090909090909, k4[2], muladd(8.906422717743473, k3[2], muladd(-10.757575757575758, k2[2], 2.8462752525252526 * k1[2]))))
         )
         g6 = SVector(muladd(h, u61[1], y[1]), muladd(h, u61[2], y[2]))
-        f6, g6_coeff = _ballooning_fg(itp, coeffs, theta_min, theta_period, hint, t + h)
+        f6, g6_coeff = _ballooning_fg(ctx, t + h)
         k6 = SVector(g6[2] / f6, g6_coeff * g6[1])
 
         update = SVector(

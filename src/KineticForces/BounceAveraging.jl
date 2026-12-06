@@ -19,10 +19,16 @@ const HINT_STEP_BUDGET = 8
 # Slack on the root-count tests below. Generous by design: a wrongly admitted repeated
 # root is a near-touch at a stationary point, which the monotone-window filter rejects.
 const ROOT_COUNT_TOL = 64 * eps(Float64)
-# Re-anchor the contiguous-mfac cis recurrence this often. Each multiplication adds ~1 ulp
-# of phase error, so an unanchored sweep over a wide mfac (-64:64) drifts past 1e-13;
-# re-anchoring every 16 modes bounds the drift near 1e-14 while keeping 15/16 of the cis calls.
+# Re-anchor the contiguous-mfac cis recurrence this often (matrix path).
 const _CIS_REANCHOR_STRIDE = 16
+# Tile width for SIMD real-split Clenshaw Fourier evaluation (two AVX-512 registers).
+const _CLENSHAW_TILE = 16
+# Above this mode count, switch from standard 2*cos Clenshaw to branchless Reinsch Clenshaw
+# so O(mpert^2 * eps) cancellation near θ ≈ 0, 0.5, 1 stays < 2e-14 even at mpert >= 129.
+const _CLENSHAW_STANDARD_MAX_MPERT = 48
+# Positive fast-path activation counter for direct 4-channel uniform periodic `tspl` eval.
+const _TSPL_4CH_HITS = Threads.Atomic{Int}(0)
+_reset_tspl_4ch_hits!() = (_TSPL_4CH_HITS[] = 0)
 
 # ============================================================================
 # BounceData struct
@@ -249,6 +255,38 @@ end
 # ============================================================================
 
 """
+    _EquilOrbitGeometry
+
+Perturbation- and species-independent bounce orbit geometry at one `(ψ, n, method_char, wdfac)`,
+reusable across multiple perturbations (e.g. `kf_full` and `kf_res` at the same `Δω` in
+`NTVLimits.efc_couplings`). Captures `lambda`, `sigma`, `(wbbar, wdbar)`, `total_wb`, `valid`,
+cumulative bounce action `fsi_wb`, trapped orbit turning points `(orbit_t1, orbit_t2)`, and the
+passing-orbit invariant arrays so a second perturbation at the same `(ψ, n)` skips surface setup,
+bounce-point root finding, `g_wb`/`g_wd` sampling, and cumulative action integration bit-for-bit.
+"""
+struct _EquilOrbitGeometry
+    surf_geom::Any
+    nlmda::Int
+    ntheta::Int
+    lambda::Vector{Float64}
+    sigma::Vector{Int}
+    wbbar::Vector{Float64}
+    wdbar::Vector{Float64}
+    total_wb::Vector{Float64}
+    valid::Vector{Bool}
+    fsi_wb::Matrix{Float64}
+    orbit_t1::Vector{Float64}
+    orbit_t2::Vector{Float64}
+    has_passing::Bool
+    pass_tdt_pts::Vector{Float64}
+    pass_tdt_wts::Vector{Float64}
+    pass_B::Vector{Float64}
+    pass_Bvpar::Vector{Float64}
+    pass_jac::Vector{Float64}
+    pass_phase::Vector{ComplexF64}
+end
+
+"""
     compute_bounce_data(psi, n, l, q, bo, bmax, bmin, theta_bmax,
                         tspl, B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f,
                         divxfac, wdfac, mass, chrg, T_s, method;
@@ -306,12 +344,243 @@ function compute_bounce_data(
     zmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
     surface_field=nothing
 )
+    if isnothing(smat)
+        mpert = length(mfac)
+        scr = _checkout_bounce_scratch!(ntheta, mpert, false)
+        ok = false
+        try
+            fsi_view, jv_view = _ensure_scratch_orbit_mats!(scr, ntheta, nlmda)
+            lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, wdbar_arr, total_wb_arr, valid =
+                _compute_bounce_geometry_into!(
+                    fsi_view, jv_view, nothing, nothing,
+                    psi, n, q, bo, bmax, bmin, theta_bmax,
+                    tspl, B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f, divxfac, wdfac,
+                    mass, chrg, T_s, method, nlmda, ntheta, false, surface_field, scr,
+                    nothing, nothing)
+            dJdJ_arr = zeros(Float64, nlmda)
+            for ilmda in 1:nlmda
+                valid[ilmda] || continue
+                sigma = sigma_arr[ilmda]
+                lnq = l + sigma * n * q
+                dJdJ_val, _ = _bounce_harmonic_tail(
+                    view(fsi_view, :, ilmda), view(jv_view, :, ilmda),
+                    nothing, nothing,
+                    total_wb_arr[ilmda], wbbar_arr[ilmda], lnq, sigma, ro,
+                    mpert, nothing, nothing, nothing, nothing, nothing, scr)
+                dJdJ_arr[ilmda] = dJdJ_val
+            end
+            ok = true
+            return BounceData(nlmda, lambda, sigma_arr, wb_arr, wd_arr, dJdJ_arr, nothing)
+        finally
+            ok && _checkin_bounce_scratch!(ntheta, mpert, false, scr)
+        end
+    end
     geometry = compute_bounce_geometry(
         psi, n, q, bo, bmax, bmin, theta_bmax,
         tspl, B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f, divxfac, wdfac,
         mass, chrg, T_s, method;
-        nlmda, ntheta, do_matrices=!isnothing(smat), surface_field)
+        nlmda, ntheta, do_matrices=true, surface_field)
     return bounce_harmonic(geometry, l, n, q, ro, length(mfac); smat, tmat, xmat, ymat, zmat)
+end
+
+function _compute_bounce_geometry_into!(
+    fsi_wb::AbstractMatrix{Float64},
+    jvtheta::AbstractMatrix{ComplexF64},
+    wmu_mt::Union{Nothing,Array{ComplexF64,3}},
+    wen_mt::Union{Nothing,Array{ComplexF64,3}},
+    psi::Float64, n::Int, q::Float64,
+    bo::Float64, bmax::Float64, bmin::Float64,
+    theta_bmax::Float64,
+    tspl, B_vpar, mfac::Vector{Int}, chi1::Float64, ro::Float64,
+    dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
+    divxfac::Float64, wdfac::Float64,
+    mass::Float64, chrg::Float64,
+    T_s::Float64, method::String,
+    nlmda::Int, ntheta::Int, do_matrices::Bool,
+    surface_field, scr,
+    orbit_t1_out::Union{Nothing,Vector{Float64}},
+    orbit_t2_out::Union{Nothing,Vector{Float64}}
+)
+    mpert = length(mfac)
+    has_perturbation = any(!iszero, dbob_m_f) || any(!iszero, divx_m_f)
+    is_contig_mfac = !isempty(mfac) &&
+                     all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
+    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
+    tspl_fast = _prepare_tspl_4ch!(scr, tspl)
+
+    bf = surface_field === nothing ? _surface_b_field(B_vpar) : surface_field
+    bpts_buf = scr.bpts_buf
+    empty!(bpts_buf)
+    nhints = length(bf.theta) + 1
+    hints = scr.hints_buf
+    length(hints) < nhints && resize!(hints, nhints)
+    @inbounds for k in 1:nhints
+        hints[k] = 1
+    end
+
+    lmdatpb = bo / bmax
+    lmdamax = bo / bmin
+    method_char = method[1]
+    lambda = _build_lambda_grid(method_char, lmdatpb, lmdamax, nlmda)
+
+    wb_arr = zeros(Float64, nlmda)
+    wd_arr = zeros(Float64, nlmda)
+    wbbar_arr = zeros(Float64, nlmda)
+    wdbar_arr = zeros(Float64, nlmda)
+    total_wb_arr = zeros(Float64, nlmda)
+    sigma_arr = zeros(Int, nlmda)
+    valid = falses(nlmda)
+
+    bhat = sqrt(2 * T_s / mass) / ro
+    dhat = (T_s / chrg) / (bo * ro^2)
+    passing_cached = false
+
+    for ilmda in 1:nlmda
+        lmda = lambda[ilmda]
+        sigma = lmda > lmdatpb ? 0 : 1
+        sigma_arr[ilmda] = sigma
+
+        if sigma == 1
+            if !passing_cached
+                _fill_powspace!(scr.pass_tdt_pts, scr.pass_tdt_wts, theta_bmax, theta_bmax + 1.0, 2, "both")
+                _prepare_passing_cache!(scr, n, q, tspl, mfac, dbob_m_f, divx_m_f, divxfac,
+                    has_perturbation, is_contig_mfac, mpert, do_matrices, vpar_source, tspl_fast)
+                passing_cached = true
+            end
+            if orbit_t1_out !== nothing
+                @inbounds orbit_t1_out[ilmda] = theta_bmax
+                @inbounds orbit_t2_out[ilmda] = theta_bmax + 1.0
+            end
+            total_wb, total_wd = _bounce_samples_passing!(
+                view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
+                do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
+                do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
+                lmda, bo, chi1, has_perturbation, mpert, scr)
+        else
+            t1, t2 = _find_bounce_points_and_grid(
+                lmda, bo, sigma, B_vpar, theta_bmax, psi, ntheta, bf, bpts_buf, hints)
+            if orbit_t1_out !== nothing
+                @inbounds orbit_t1_out[ilmda] = t1
+                @inbounds orbit_t2_out[ilmda] = t2
+            end
+            _fill_powspace!(scr.tdt_pts, scr.tdt_wts, t1, t2, 4, "both")
+            total_wb, total_wd = _bounce_samples!(
+                view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
+                do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
+                do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
+                scr.tdt_pts, scr.tdt_wts, lmda, n, q, bo,
+                tspl, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
+                has_perturbation, is_contig_mfac, mpert, scr, vpar_source, tspl_fast)
+        end
+
+        total_wb ≈ 0.0 && continue
+        valid[ilmda] = true
+        total_wb_arr[ilmda] = total_wb
+
+        wbbar = ro * twopi / ((2 - sigma) * total_wb)
+        wdbar = ro * bo * wdfac * wbbar * 2 * (2 - sigma) * total_wd
+        wbbar_arr[ilmda] = wbbar
+        wdbar_arr[ilmda] = wdbar
+        wb_arr[ilmda] = wbbar * bhat
+        wd_arr[ilmda] = wdbar * dhat
+    end
+
+    return lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, wdbar_arr, total_wb_arr, valid
+end
+
+"""
+    compute_bounce_harmonics_scalar(psi, n, nl, q, bo, bmax, bmin, theta_bmax, tspl, B_vpar,
+        mfac, chi1, ro, dbob_m_f, divx_m_f, divxfac, wdfac, mass, chrg, T_s, method;
+        nlmda=128, ntheta=128, surface_field=nothing, orbit_geom=nothing, capture_orbit=false,
+        surf_geom=nothing)
+
+Fused scalar-path bounce geometry and multi-harmonic (`ℓ ∈ -nl:nl`) reduction reusing pooled
+`fsi_wb`/`jvtheta` matrices on `BounceScratch` (eliminating per-surface 384 KiB allocations).
+When `orbit_geom` is supplied, reuses its perturbation-independent orbit arrays bit-for-bit;
+when `capture_orbit=true`, returns a freshly captured `_EquilOrbitGeometry` for peer reuse.
+"""
+function compute_bounce_harmonics_scalar(
+    psi::Float64, n::Int, nl::Int, q::Float64,
+    bo::Float64, bmax::Float64, bmin::Float64,
+    theta_bmax::Float64,
+    tspl, B_vpar, mfac::Vector{Int}, chi1::Float64, ro::Float64,
+    dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
+    divxfac::Float64, wdfac::Float64,
+    mass::Float64, chrg::Float64,
+    T_s::Float64, method::String;
+    nlmda::Int=128, ntheta::Int=128,
+    surface_field=nothing,
+    orbit_geom::Union{Nothing,_EquilOrbitGeometry}=nothing,
+    capture_orbit::Bool=false,
+    surf_geom=nothing,
+    need_wb_wd::Bool=true
+)
+    nl >= 0 || throw(ArgumentError("nl must be >= 0, got $nl"))
+    mpert = length(mfac)
+    nharm = 2 * nl + 1
+    scr = _checkout_bounce_scratch!(ntheta, mpert, false)
+    ok = false
+    try
+        fsi_view, jv_view = _ensure_scratch_orbit_mats!(scr, ntheta, nlmda)
+        captured_orbit = nothing
+
+        dJdJ_mat = zeros(Float64, nlmda, nharm)
+        if orbit_geom !== nothing && orbit_geom.nlmda == nlmda && orbit_geom.ntheta == ntheta
+            lambda = orbit_geom.lambda
+            sigma_arr = orbit_geom.sigma
+            wbbar_arr = orbit_geom.wbbar
+            wdbar_arr = orbit_geom.wdbar
+            total_wb_arr = orbit_geom.total_wb
+            valid = orbit_geom.valid
+            if need_wb_wd
+                bhat = sqrt(2 * T_s / mass) / ro
+                dhat = (T_s / chrg) / (bo * ro^2)
+                wb_arr = wbbar_arr .* bhat
+                wd_arr = wdbar_arr .* dhat
+            else
+                wb_arr = wbbar_arr
+                wd_arr = wdbar_arr
+            end
+            _compute_jvtheta_from_orbit!(
+                jv_view, orbit_geom, n, q, bo, tspl, B_vpar, mfac,
+                dbob_m_f, divx_m_f, divxfac, scr)
+            _bounce_harmonics_scalar_from_arrays!(
+                dJdJ_mat, orbit_geom.fsi_wb, jv_view, valid, sigma_arr, total_wb_arr, wbbar_arr,
+                nl, n, q, ro, ntheta, scr)
+        else
+            orbit_t1 = capture_orbit ? Vector{Float64}(undef, nlmda) : nothing
+            orbit_t2 = capture_orbit ? Vector{Float64}(undef, nlmda) : nothing
+            lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, wdbar_arr, total_wb_arr, valid =
+                _compute_bounce_geometry_into!(
+                    fsi_view, jv_view, nothing, nothing,
+                    psi, n, q, bo, bmax, bmin, theta_bmax,
+                    tspl, B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f, divxfac, wdfac,
+                    mass, chrg, T_s, method, nlmda, ntheta, false, surface_field, scr,
+                    orbit_t1, orbit_t2)
+            if capture_orbit
+                has_pass = any(==(1), sigma_arr)
+                captured_orbit = _EquilOrbitGeometry(
+                    surf_geom, nlmda, ntheta, lambda, sigma_arr, wbbar_arr, wdbar_arr,
+                    total_wb_arr, valid, Matrix{Float64}(fsi_view), orbit_t1, orbit_t2,
+                    has_pass,
+                    has_pass ? copy(scr.pass_tdt_pts) : Float64[],
+                    has_pass ? copy(scr.pass_tdt_wts) : Float64[],
+                    has_pass ? copy(scr.pass_B) : Float64[],
+                    has_pass ? copy(scr.pass_Bvpar) : Float64[],
+                    has_pass ? copy(scr.pass_jac) : Float64[],
+                    has_pass ? copy(scr.pass_phase) : ComplexF64[]
+                )
+            end
+            _bounce_harmonics_scalar_from_arrays!(
+                dJdJ_mat, fsi_view, jv_view, valid, sigma_arr, total_wb_arr, wbbar_arr,
+                nl, n, q, ro, ntheta, scr)
+        end
+        ok = true
+        return (; nlmda, lambda, sigma=sigma_arr, wb=wb_arr, wd=wd_arr,
+            wbbar=wbbar_arr, wdbar=wdbar_arr, dJdJ_mat, captured_orbit)
+    finally
+        ok && _checkin_bounce_scratch!(ntheta, mpert, false, scr)
+    end
 end
 
 """
@@ -338,110 +607,20 @@ function compute_bounce_geometry(
     surface_field=nothing
 )
     mpert = length(mfac)
-
-    # Per-surface dispatch/loop invariants: whether the perturbation modes are all zero and
-    # whether mfac is a contiguous run (allowing the cis recurrence instead of a cis per mode).
-    has_perturbation = any(!iszero, dbob_m_f) || any(!iszero, divx_m_f)
-    is_contig_mfac = !isempty(mfac) &&
-                     all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
-
-    # v_par reuses the sampled B_val when tspl column 1 is the B_vpar spline itself,
-    # avoiding a duplicate spline evaluation; custom callbacks evaluate B_vpar separately.
-    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
-
-    # Per-surface scratch from the bounded pool, reused across all λ.
     scr = _checkout_bounce_scratch!(ntheta, mpert, do_matrices)
     ok = false
     try
-        # B(θ) decomposed into its cells and stationary points: once per surface, reused by every λ.
-        bf = surface_field === nothing ? _surface_b_field(B_vpar) : surface_field
-        bpts_buf = Float64[]
-        # One resumable cell hint per monotone interval; λ ascends, so each interval's
-        # crossing advances steadily and the next λ starts where the last one finished.
-        hints = ones(Int, length(bf.theta) + 1)
-
-        # Trapped-passing boundary and λ range
-        lmdatpb = bo / bmax
-        lmdamax = bo / bmin
-
-        # λ grid from the method variant
-        method_char = method[1]
-        lambda = _build_lambda_grid(method_char, lmdatpb, lmdamax, nlmda)
-
-        wb_arr = zeros(Float64, nlmda)
-        wd_arr = zeros(Float64, nlmda)
-        wbbar_arr = zeros(Float64, nlmda)
-        wdbar_arr = zeros(Float64, nlmda)
-        total_wb_arr = zeros(Float64, nlmda)
-        sigma_arr = zeros(Int, nlmda)
-        valid = falses(nlmda)
         fsi_wb = zeros(Float64, ntheta, nlmda)
         jvtheta = zeros(ComplexF64, ntheta, nlmda)
         wmu_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
         wen_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
-
-        # Thermal speed and drift normalization
-        bhat = sqrt(2 * T_s / mass) / ro
-        dhat = (T_s / chrg) / (bo * ro^2)
-
-        # Passing-orbit (σ == 1) θ-grid, spline, Fourier, and phase samples depend only on
-        # the surface (never on λ), so build them once on the first passing pitch angle.
-        passing_cached = false
-
-        for ilmda in 1:nlmda
-            lmda = lambda[ilmda]
-
-            # Trapped/passing
-            sigma = lmda > (bo / bmax) ? 0 : 1
-            sigma_arr[ilmda] = sigma
-
-            if sigma == 1
-                if !passing_cached
-                    _fill_powspace!(scr.pass_tdt_pts, scr.pass_tdt_wts, theta_bmax, theta_bmax + 1.0, 2, "both")
-                    _prepare_passing_cache!(scr, n, q, tspl, mfac, dbob_m_f, divx_m_f, divxfac,
-                        has_perturbation, is_contig_mfac, mpert, do_matrices, vpar_source)
-                    passing_cached = true
-                end
-                total_wb, total_wd = _bounce_samples_passing!(
-                    view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
-                    do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
-                    do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
-                    lmda, bo, chi1, has_perturbation, mpert, scr)
-            else
-                # Find bounce points and fill the cached θ sub-grid in place.
-                t1, t2 = _find_bounce_points_and_grid(
-                    lmda, bo, sigma, B_vpar, theta_bmax, psi, ntheta, bf, bpts_buf, hints)
-                _fill_powspace!(scr.tdt_pts, scr.tdt_wts, t1, t2, 4, "both")
-                tdt_pts = scr.tdt_pts
-                tdt_wts = scr.tdt_wts
-
-                # Bounce integrands sampled along the orbit
-                total_wb, total_wd = _bounce_samples!(
-                    view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
-                    do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
-                    do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
-                    tdt_pts, tdt_wts, lmda, n, q, bo,
-                    tspl, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
-                    has_perturbation, is_contig_mfac, mpert, scr, vpar_source)
-            end
-
-            # Degenerate orbit: every output of this λ stays zero.
-            total_wb ≈ 0.0 && continue
-            valid[ilmda] = true
-            total_wb_arr[ilmda] = total_wb
-
-            # Units: wbbar already carries one ro and dhat removes only two, so the drift prefactor takes ro,
-            # not ro²; with ro² ω_D = wdbar·dhat would come out in m/s instead of 1/s.
-            wbbar = ro * twopi / ((2 - sigma) * total_wb)
-            wdbar = ro * bo * wdfac * wbbar * 2 * (2 - sigma) * total_wd
-            wbbar_arr[ilmda] = wbbar
-            wdbar_arr[ilmda] = wdbar
-
-            # Physical frequencies
-            wb_arr[ilmda] = wbbar * bhat
-            wd_arr[ilmda] = wdbar * dhat
-        end
-
+        lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, wdbar_arr, total_wb_arr, valid =
+            _compute_bounce_geometry_into!(
+                fsi_wb, jvtheta, wmu_mt, wen_mt,
+                psi, n, q, bo, bmax, bmin, theta_bmax,
+                tspl, B_vpar, mfac, chi1, ro, dbob_m_f, divx_m_f, divxfac, wdfac,
+                mass, chrg, T_s, method, nlmda, ntheta, do_matrices, surface_field, scr,
+                nothing, nothing)
         ok = true
         return BounceGeometry(nlmda, lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, wdbar_arr, total_wb_arr,
             fsi_wb, jvtheta, wmu_mt, wen_mt, valid)
@@ -885,6 +1064,196 @@ function bounce_harmonics(geometry::BounceGeometry, nl::Int, n::Int, q::Float64,
 end
 
 
+# Scalar-path multi-harmonic reduction directly into `dJdJ_mat[ilmda, ell + nl + 1]`.
+function _bounce_harmonics_scalar_from_arrays!(
+    dJdJ_mat::Matrix{Float64},
+    fsi_wb::AbstractMatrix{Float64},
+    jvtheta::AbstractMatrix{ComplexF64},
+    valid::AbstractVector{Bool},
+    sigma_arr::Vector{Int},
+    total_wb_arr::Vector{Float64},
+    wbbar_arr::Vector{Float64},
+    nl::Int, n::Int, q::Float64, ro::Float64, ntheta::Int, scr
+)
+    nlmda = length(valid)
+    int_w = scr.int_w
+    wjv_re = scr.bh_wjv_re
+    wjv_im = scr.bh_wjv_im
+    bh_phi = scr.bh_phi
+    bh_c = scr.bh_c
+    bh_s = scr.bh_s
+    bh_t0 = scr.bh_t0
+    bh_t1 = scr.bh_t1
+    bh_n0 = scr.bh_n0
+    bh_n1 = scr.bh_n1
+    nq = Float64(n) * q
+    inv_2ro2 = 1.0 / (2.0 * ro * ro)
+    center = nl + 1
+
+    for ilmda in 1:nlmda
+        valid[ilmda] || continue
+        sigma = sigma_arr[ilmda]
+        total_wb = total_wb_arr[ilmda]
+        wbbar = wbbar_arr[ilmda]
+        fsi = view(fsi_wb, :, ilmda)
+        jv = view(jvtheta, :, ilmda)
+
+        @inbounds @simd for i in 1:ntheta
+            w_i = int_w[i]
+            jv_i = jv[i]
+            wjv_re[i] = w_i * real(jv_i)
+            wjv_im[i] = -w_i * imag(jv_i)
+        end
+
+        if sigma == 0
+            re0 = 0.0
+            im0 = 0.0
+            @inbounds @simd for i in 1:ntheta
+                re0 += wjv_re[i]
+                im0 += wjv_im[i]
+            end
+            @inbounds dJdJ_mat[ilmda, center] = wbbar * (4.0 * (re0 * re0 + im0 * im0)) * inv_2ro2
+
+            if nl >= 1
+                phi_scale = -twopi / (2.0 * total_wb)
+                re1 = 0.0
+                im1 = 0.0
+                @inbounds for i in 1:ntheta
+                    phi_i = phi_scale * fsi[i]
+                    c_i = cos(phi_i)
+                    bh_phi[i] = phi_i
+                    bh_c[i] = c_i
+                    bh_t0[i] = 1.0
+                    bh_t1[i] = c_i
+                    re1 = muladd(c_i, wjv_re[i], re1)
+                    im1 = muladd(c_i, wjv_im[i], im1)
+                end
+                v1 = wbbar * (4.0 * (re1 * re1 + im1 * im1)) * inv_2ro2
+                @inbounds dJdJ_mat[ilmda, center + 1] = v1
+                @inbounds dJdJ_mat[ilmda, center - 1] = v1
+
+                for k in 2:nl
+                    rek = 0.0
+                    imk = 0.0
+                    if k % _HARMONIC_REANCHOR_STRIDE == 0
+                        @inbounds for i in 1:ntheta
+                            phi_i = bh_phi[i]
+                            tp = cos((k - 1) * phi_i)
+                            tc = cos(k * phi_i)
+                            bh_t0[i] = tp
+                            bh_t1[i] = tc
+                            rek = muladd(tc, wjv_re[i], rek)
+                            imk = muladd(tc, wjv_im[i], imk)
+                        end
+                    else
+                        @inbounds @simd for i in 1:ntheta
+                            t_next = muladd(2.0 * bh_c[i], bh_t1[i], -bh_t0[i])
+                            bh_t0[i] = bh_t1[i]
+                            bh_t1[i] = t_next
+                            rek = muladd(t_next, wjv_re[i], rek)
+                            imk = muladd(t_next, wjv_im[i], imk)
+                        end
+                    end
+                    vk = wbbar * (4.0 * (rek * rek + imk * imk)) * inv_2ro2
+                    @inbounds dJdJ_mat[ilmda, center + k] = vk
+                    @inbounds dJdJ_mat[ilmda, center - k] = vk
+                end
+            end
+        elseif sigma == 1
+            phi_scale = -twopi / total_wb
+            re0 = 0.0
+            im0 = 0.0
+            if nl == 0
+                @inbounds for i in 1:ntheta
+                    s0, c0 = sincos(nq * phi_scale * fsi[i])
+                    wr = wjv_re[i]
+                    wi = wjv_im[i]
+                    re0 += wr * c0 - wi * s0
+                    im0 += wr * s0 + wi * c0
+                end
+                @inbounds dJdJ_mat[ilmda, 1] = wbbar * (re0 * re0 + im0 * im0) * inv_2ro2
+            else
+                @inbounds for i in 1:ntheta
+                    phi_i = phi_scale * fsi[i]
+                    bh_phi[i] = phi_i
+                    si, ci = sincos(phi_i)
+                    bh_c[i] = ci
+                    bh_s[i] = si
+                    s0, c0 = sincos(nq * phi_i)
+                    bh_t0[i] = c0
+                    bh_t1[i] = s0
+                    bh_n0[i] = c0
+                    bh_n1[i] = s0
+                    wr = wjv_re[i]
+                    wi = wjv_im[i]
+                    re0 += wr * c0 - wi * s0
+                    im0 += wr * s0 + wi * c0
+                end
+                @inbounds dJdJ_mat[ilmda, center] = wbbar * (re0 * re0 + im0 * im0) * inv_2ro2
+
+                for k in 1:nl
+                    rep = 0.0
+                    imp = 0.0
+                    ren = 0.0
+                    imn = 0.0
+                    if k % _HARMONIC_REANCHOR_STRIDE == 0
+                        nqp = nq + k
+                        nqn = nq - k
+                        @inbounds for i in 1:ntheta
+                            phi_i = bh_phi[i]
+                            sp, cp = sincos(nqp * phi_i)
+                            sn, cn = sincos(nqn * phi_i)
+                            bh_t0[i] = cp
+                            bh_t1[i] = sp
+                            bh_n0[i] = cn
+                            bh_n1[i] = sn
+                            wr = wjv_re[i]
+                            wi = wjv_im[i]
+                            rep += wr * cp - wi * sp
+                            imp += wr * sp + wi * cp
+                            ren += wr * cn - wi * sn
+                            imn += wr * sn + wi * cn
+                        end
+                    else
+                        @inbounds @simd for i in 1:ntheta
+                            cr = bh_c[i]
+                            si = bh_s[i]
+                            pr = bh_t0[i]
+                            pi_ = bh_t1[i]
+                            nr = bh_n0[i]
+                            ni = bh_n1[i]
+                            pr_new = muladd(pr, cr, -pi_ * si)
+                            pi_new = muladd(pr, si, pi_ * cr)
+                            nr_new = muladd(nr, cr, ni * si)
+                            ni_new = muladd(ni, cr, -nr * si)
+                            bh_t0[i] = pr_new
+                            bh_t1[i] = pi_new
+                            bh_n0[i] = nr_new
+                            bh_n1[i] = ni_new
+                            wr = wjv_re[i]
+                            wi = wjv_im[i]
+                            rep += wr * pr_new - wi * pi_new
+                            imp += wr * pi_new + wi * pr_new
+                            ren += wr * nr_new - wi * ni_new
+                            imn += wr * ni_new + wi * nr_new
+                        end
+                    end
+                    @inbounds dJdJ_mat[ilmda, center + k] = wbbar * (rep * rep + imp * imp) * inv_2ro2
+                    @inbounds dJdJ_mat[ilmda, center - k] = wbbar * (ren * ren + imn * imn) * inv_2ro2
+                end
+            end
+        else
+            for l in -nl:nl
+                dJdJ_val, _ = _bounce_harmonic_tail(
+                    fsi, jv, nothing, nothing, total_wb, wbbar,
+                    l + sigma * nq, sigma, ro, 0, nothing, nothing, nothing, nothing, nothing, scr)
+                @inbounds dJdJ_mat[ilmda, l + center] = dJdJ_val
+            end
+        end
+    end
+    return dJdJ_mat
+end
+
 """
     BounceScratch(ntheta, mpert)
 
@@ -912,8 +1281,14 @@ partially are `fill!`-reset per λ.
   - `int_w::Vector{Float64}`, `cumint_W::Matrix{Float64}`: precomputed exact-cubic
     quadrature weights on the fixed unit θ-grid (`∫ = int_w·y`, `cumulative = cumint_W·y`);
     shared read-only across surfaces, see `_quadrature_weights`
+  - `bpts_buf::Vector{Float64}`, `hints_buf::Vector{Int}`: pooled bounce-point root buffers
+  - `tspl_y4`, `tspl_z4::Matrix{Float64}`: `4 × n_pts` packed `(B, dB/dψ, J, dJ/dψ)` spline data
+  - `fsi_wb_mat::Matrix{Float64}`, `jvtheta_mat::Matrix{ComplexF64}`: pooled `ntheta × nlmda`
+    orbit action arrays for fused scalar harmonic reduction
+  - `tr_B`, `tr_jac`, `tr_sv`, `tr_inv_sv`, `tr_dbob`, `tr_divx`, `tr_backfill`: trapped two-pass buffers
+  - `cl_*`: 16-lane tile scratch vectors for AVX-512 real-split Clenshaw Fourier evaluation
 """
-struct BounceScratch
+mutable struct BounceScratch
     g_wb::Vector{Float64}
     g_wd::Vector{Float64}
     cum_wb_arr::Vector{Float64}
@@ -957,6 +1332,35 @@ struct BounceScratch
     bh_n0::Vector{Float64}
     bh_n1::Vector{Float64}
     bh_wpl::Vector{ComplexF64}
+    # Pooled bounce-point buffers, packed 4-ch tspl data, orbit matrices, trapped & Clenshaw scratch
+    bpts_buf::Vector{Float64}
+    hints_buf::Vector{Int}
+    tspl_y4::Matrix{Float64}
+    tspl_z4::Matrix{Float64}
+    fsi_wb_mat::Matrix{Float64}
+    jvtheta_mat::Matrix{ComplexF64}
+    tr_B::Vector{Float64}
+    tr_jac::Vector{Float64}
+    tr_sv::Vector{Float64}
+    tr_inv_sv::Vector{Float64}
+    tr_dbob::Vector{ComplexF64}
+    tr_divx::Vector{ComplexF64}
+    tr_backfill::Vector{Bool}
+    cl_w::Vector{Float64}
+    cl_lam::Vector{Float64}
+    cl_sg::Vector{Float64}
+    cl_c::Vector{Float64}
+    cl_s::Vector{Float64}
+    cl_c0::Vector{Float64}
+    cl_s0::Vector{Float64}
+    cl_udr::Vector{Float64}
+    cl_udi::Vector{Float64}
+    cl_uvr::Vector{Float64}
+    cl_uvi::Vector{Float64}
+    cl_ddr::Vector{Float64}
+    cl_ddi::Vector{Float64}
+    cl_dvr::Vector{Float64}
+    cl_dvi::Vector{Float64}
 end
 
 function BounceScratch(ntheta::Int, mpert::Int; do_matrices::Bool=true)
@@ -1021,8 +1425,48 @@ function BounceScratch(ntheta::Int, mpert::Int; do_matrices::Bool=true)
         Vector{Float64}(undef, ntheta),
         Vector{Float64}(undef, ntheta),
         Vector{Float64}(undef, ntheta),
-        Vector{ComplexF64}(undef, ntheta)
+        Vector{ComplexF64}(undef, ntheta),
+        sizehint!(Float64[], 16),
+        Vector{Int}(undef, 16),
+        Matrix{Float64}(undef, 4, 0),
+        Matrix{Float64}(undef, 4, 0),
+        Matrix{Float64}(undef, ntheta, 0),
+        Matrix{ComplexF64}(undef, ntheta, 0),
+        Vector{Float64}(undef, ntheta),
+        Vector{Float64}(undef, ntheta),
+        Vector{Float64}(undef, ntheta),
+        Vector{Float64}(undef, ntheta),
+        Vector{ComplexF64}(undef, ntheta),
+        Vector{ComplexF64}(undef, ntheta),
+        Vector{Bool}(undef, ntheta),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE),
+        Vector{Float64}(undef, _CLENSHAW_TILE)
     )
+end
+
+function _ensure_scratch_orbit_mats!(scr::BounceScratch, ntheta::Int, nlmda::Int)
+    if size(scr.fsi_wb_mat, 1) != ntheta || size(scr.fsi_wb_mat, 2) < nlmda
+        scr.fsi_wb_mat = Matrix{Float64}(undef, ntheta, nlmda)
+        scr.jvtheta_mat = Matrix{ComplexF64}(undef, ntheta, nlmda)
+    end
+    fsi_view = view(scr.fsi_wb_mat, :, 1:nlmda)
+    jv_view = view(scr.jvtheta_mat, :, 1:nlmda)
+    fill!(fsi_view, 0.0)
+    fill!(jv_view, ComplexF64(0.0))
+    return fsi_view, jv_view
 end
 
 # Bounded, lock-guarded pool of per-surface scratch. Keys are (ntheta, mpert, do_matrices);
@@ -1031,6 +1475,8 @@ end
 const _BOUNCE_SCRATCH_POOL = Dict{Tuple{Int,Int,Bool}, Vector{BounceScratch}}()
 const _BOUNCE_SCRATCH_LOCK = ReentrantLock()
 const _BOUNCE_SCRATCH_MAX_KEYS = 32
+const _BOUNCE_SCRATCH_MAX_TSPL_PTS = 4096
+const _BOUNCE_SCRATCH_MAX_NLMDA = 1024
 const _BOUNCE_SCRATCH_HITS = Threads.Atomic{Int}(0)
 
 _reset_bounce_scratch_hits!() = (_BOUNCE_SCRATCH_HITS[] = 0)
@@ -1049,6 +1495,12 @@ function _checkout_bounce_scratch!(ntheta::Int, mpert::Int, do_matrices::Bool)::
 end
 
 function _checkin_bounce_scratch!(ntheta::Int, mpert::Int, do_matrices::Bool, scr::BounceScratch)
+    # Refuse to retain oversized lazily-grown buffers so pathological calls never leak pool memory.
+    if size(scr.tspl_y4, 2) > _BOUNCE_SCRATCH_MAX_TSPL_PTS ||
+       size(scr.fsi_wb_mat, 2) > _BOUNCE_SCRATCH_MAX_NLMDA ||
+       length(scr.bpts_buf) > 256 || length(scr.hints_buf) > 256
+        return nothing
+    end
     key = (ntheta, mpert, do_matrices)
     lock(_BOUNCE_SCRATCH_LOCK) do
         bucket = get(_BOUNCE_SCRATCH_POOL, key, nothing)
@@ -1069,14 +1521,18 @@ const _QUAD_WEIGHTS_LOCK = ReentrantLock()
 """
     reset_caches!()
 
-Empty KineticForces' run-filled module-level caches (the θ-quadrature weights by ntheta and
-the unit-interval powspace grids). Called after the precompile workload so no run state is
+Empty KineticForces' run-filled module-level caches (the θ-quadrature weights by ntheta,
+unit-interval powspace grids, bounce scratch pool, and pitch scratch pools) and reset
+internal fast-path counters. Called after the precompile workload so no run state is
 serialized into the package image.
 """
 function reset_caches!()
     @lock _QUAD_WEIGHTS_LOCK empty!(_QUAD_WEIGHTS)
     @lock _POWSPACE_CACHE_LOCK empty!(_POWSPACE_UNIT_CACHE)
     @lock _BOUNCE_SCRATCH_LOCK empty!(_BOUNCE_SCRATCH_POOL)
+    _reset_bounce_scratch_hits!()
+    _reset_tspl_4ch_hits!()
+    _reset_pitch_caches!()
     return nothing
 end
 
@@ -1547,6 +2003,409 @@ cell `hint`; any other custom callback keeps its `(out, θ) -> ...` signature (n
 @inline _eval_tspl!(out::Vector{Float64}, tspl, θmod::Float64, ::Ref{Int}) =
     tspl(out, θmod)
 
+# Direct 4-channel uniform periodic cubic evaluator for `tspl` columns (1=B, 2=dB/dψ, 4=J, 5=dJ/dψ),
+# skipping unused column 3 (`dB/dθ`) and avoiding `FastInterpolations`'s per-surface lazy transpose.
+struct _Tspl4ChFastVec
+    y4::Matrix{Float64}
+    z4::Matrix{Float64}
+    x::Vector{Float64}
+    h::Vector{Float64}
+    inv_h::Vector{Float64}
+    n_cells::Int
+end
+
+struct _Tspl4ChFastRange
+    y4::Matrix{Float64}
+    z4::Matrix{Float64}
+    h::Float64
+    inv_h::Float64
+    n_cells::Int
+end
+
+@inline _prepare_tspl_4ch!(::BounceScratch, tspl) = nothing
+
+@inline function _prepare_tspl_4ch!(
+    scr::BounceScratch,
+    tspl::FastInterpolations.CubicSeriesInterpolant{Float64,Float64}
+)
+    return _prepare_tspl_4ch_axis!(scr, tspl, tspl.cache.x)
+end
+
+@inline _prepare_tspl_4ch_axis!(::BounceScratch, tspl, cx) = nothing
+
+function _pack_tspl_4ch!(scr::BounceScratch, y::Matrix{Float64}, z::Matrix{Float64}, n_pts::Int)
+    if size(scr.tspl_y4, 2) != n_pts
+        scr.tspl_y4 = Matrix{Float64}(undef, 4, n_pts)
+        scr.tspl_z4 = Matrix{Float64}(undef, 4, n_pts)
+    end
+    y4 = scr.tspl_y4
+    z4 = scr.tspl_z4
+    @inbounds for j in 1:n_pts
+        y4[1, j] = y[j, 1]; z4[1, j] = z[j, 1]
+        y4[2, j] = y[j, 2]; z4[2, j] = z[j, 2]
+        y4[3, j] = y[j, 4]; z4[3, j] = z[j, 4]
+        y4[4, j] = y[j, 5]; z4[4, j] = z[j, 5]
+    end
+    return y4, z4
+end
+
+function _prepare_tspl_4ch_axis!(
+    scr::BounceScratch,
+    tspl::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedVector{Float64,Float64}
+)::Union{Nothing,_Tspl4ChFastVec}
+    tspl.bc_for_solve isa FastInterpolations.PeriodicBC || return nothing
+    n_pts = size(tspl.y, 1)
+    (n_pts >= 2 && size(tspl.y, 2) >= 5 && size(tspl.z) == size(tspl.y)) || return nothing
+    n_cells = n_pts - 1
+    x = cx.inner
+    h = cx.h
+    inv_h = cx.inv_h
+    (length(x) == n_pts && length(h) == n_cells && length(inv_h) == n_cells) || return nothing
+    (@inbounds(x[1]) == 0.0 && @inbounds(x[n_pts]) == 1.0) || return nothing
+    h_nom = 1.0 / n_cells
+    tol_u = 0.25 * h_nom
+    @inbounds for k in 1:n_pts
+        abs(x[k] - (k - 1) * h_nom) <= tol_u || return nothing
+    end
+    @inbounds for k in 1:n_cells
+        (h[k] > 0.0 && isfinite(inv_h[k])) || return nothing
+    end
+    y4, z4 = _pack_tspl_4ch!(scr, tspl.y, tspl.z, n_pts)
+    Threads.atomic_add!(_TSPL_4CH_HITS, 1)
+    return _Tspl4ChFastVec(y4, z4, x, h, inv_h, n_cells)
+end
+
+function _prepare_tspl_4ch_axis!(
+    scr::BounceScratch,
+    tspl::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedRange{Float64,Float64}
+)::Union{Nothing,_Tspl4ChFastRange}
+    tspl.bc_for_solve isa FastInterpolations.PeriodicBC || return nothing
+    n_pts = size(tspl.y, 1)
+    (n_pts >= 2 && size(tspl.y, 2) >= 5 && size(tspl.z) == size(tspl.y)) || return nothing
+    (cx.len == n_pts && cx.lo == 0.0 && cx.hi == 1.0 && cx.h > 0.0 && isfinite(cx.inv_h)) || return nothing
+    y4, z4 = _pack_tspl_4ch!(scr, tspl.y, tspl.z, n_pts)
+    Threads.atomic_add!(_TSPL_4CH_HITS, 1)
+    return _Tspl4ChFastRange(y4, z4, cx.h, cx.inv_h, n_pts - 1)
+end
+
+@inline function _eval_cubic_4ch(
+    y4::Matrix{Float64}, z4::Matrix{Float64},
+    idxL::Int, h::Float64, inv_h::Float64, dL::Float64
+)
+    idxR = idxL + 1
+    t = dL * inv_h
+    # Exact contraction order matching FastInterpolations' compiled CubicSeriesInterpolant kernel.
+    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
+    wyL = 1.0 - t
+    wyR = t
+    wzL = fma(c, t, -2.0 * c)
+    wzR = (-c) * t + (-c)
+    @inbounds begin
+        b_val = fma(wyR, y4[1, idxR], wyL * y4[1, idxL] + (wzR * z4[1, idxR] + wzL * z4[1, idxL]))
+        db_dp = fma(wyR, y4[2, idxR], wyL * y4[2, idxL] + (wzR * z4[2, idxR] + wzL * z4[2, idxL]))
+        jac = fma(wyR, y4[3, idxR], wyL * y4[3, idxL] + (wzR * z4[3, idxR] + wzL * z4[3, idxL]))
+        dj_dp = fma(wyR, y4[4, idxR], wyL * y4[4, idxL] + (wzR * z4[4, idxR] + wzL * z4[4, idxL]))
+    end
+    return b_val, db_dp, jac, dj_dp
+end
+
+@inline function _eval_tspl_4ch(tf::_Tspl4ChFastVec, θmod::Float64)
+    isfinite(θmod) || return (NaN, NaN, NaN, NaN)
+    n_cells = tf.n_cells
+    idx = clamp(unsafe_trunc(Int, θmod * n_cells) + 1, 1, n_cells)
+    x = tf.x
+    @inbounds begin
+        xL = x[idx]
+        if θmod < xL && idx > 1
+            idx -= 1
+            xL = x[idx]
+        elseif idx < n_cells
+            xR = x[idx + 1]
+            if θmod >= xR
+                idx += 1
+                xL = xR
+            end
+        end
+        h = tf.h[idx]
+        inv_h = tf.inv_h[idx]
+    end
+    return _eval_cubic_4ch(tf.y4, tf.z4, idx, h, inv_h, θmod - xL)
+end
+
+@inline function _eval_tspl_4ch(tf::_Tspl4ChFastRange, θmod::Float64)
+    isfinite(θmod) || return (NaN, NaN, NaN, NaN)
+    n_cells = tf.n_cells
+    h = tf.h
+    inv_h = tf.inv_h
+    idx = clamp(unsafe_trunc(Int, θmod * inv_h) + 1, 1, n_cells)
+    xL = idx == 1 ? 0.0 : muladd(Float64(idx - 1), h, 0.0)
+    if θmod < xL && idx > 1
+        idx -= 1
+        xL = idx == 1 ? 0.0 : muladd(Float64(idx - 1), h, 0.0)
+    elseif idx < n_cells
+        xR = muladd(Float64(idx), h, 0.0)
+        if θmod >= xR
+            idx += 1
+            xL = xR
+        end
+    end
+    return _eval_cubic_4ch(tf.y4, tf.z4, idx, h, inv_h, θmod - xL)
+end
+
+@inline function _eval_cubic_2ch(
+    y4::Matrix{Float64}, z4::Matrix{Float64},
+    idxL::Int, h::Float64, inv_h::Float64, dL::Float64
+)
+    idxR = idxL + 1
+    t = dL * inv_h
+    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
+    wyL = 1.0 - t
+    wyR = t
+    wzL = fma(c, t, -2.0 * c)
+    wzR = (-c) * t + (-c)
+    @inbounds begin
+        b_val = fma(wyR, y4[1, idxR], wyL * y4[1, idxL] + (wzR * z4[1, idxR] + wzL * z4[1, idxL]))
+        jac = fma(wyR, y4[3, idxR], wyL * y4[3, idxL] + (wzR * z4[3, idxR] + wzL * z4[3, idxL]))
+    end
+    return b_val, jac
+end
+
+@inline function _eval_tspl_2ch(tf::_Tspl4ChFastVec, θmod::Float64)
+    isfinite(θmod) || return (NaN, NaN)
+    n_cells = tf.n_cells
+    idx = clamp(unsafe_trunc(Int, θmod * n_cells) + 1, 1, n_cells)
+    x = tf.x
+    @inbounds begin
+        xL = x[idx]
+        if θmod < xL && idx > 1
+            idx -= 1
+            xL = x[idx]
+        elseif idx < n_cells
+            xR = x[idx + 1]
+            if θmod >= xR
+                idx += 1
+                xL = xR
+            end
+        end
+        h = tf.h[idx]
+        inv_h = tf.inv_h[idx]
+    end
+    return _eval_cubic_2ch(tf.y4, tf.z4, idx, h, inv_h, θmod - xL)
+end
+
+@inline function _eval_tspl_2ch(tf::_Tspl4ChFastRange, θmod::Float64)
+    isfinite(θmod) || return (NaN, NaN)
+    n_cells = tf.n_cells
+    h = tf.h
+    inv_h = tf.inv_h
+    idx = clamp(unsafe_trunc(Int, θmod * inv_h) + 1, 1, n_cells)
+    xL = idx == 1 ? 0.0 : muladd(Float64(idx - 1), h, 0.0)
+    if θmod < xL && idx > 1
+        idx -= 1
+        xL = idx == 1 ? 0.0 : muladd(Float64(idx - 1), h, 0.0)
+    elseif idx < n_cells
+        xR = muladd(Float64(idx), h, 0.0)
+        if θmod >= xR
+            idx += 1
+            xL = xR
+        end
+    end
+    return _eval_cubic_2ch(tf.y4, tf.z4, idx, h, inv_h, θmod - xL)
+end
+
+@inline _eval_tspl_2ch_or_fallback(tf::_Tspl4ChFastVec, tspl, tspl_f::Vector{Float64}, θmod::Float64, ::Ref{Int}) =
+    _eval_tspl_2ch(tf, θmod)
+@inline _eval_tspl_2ch_or_fallback(tf::_Tspl4ChFastRange, tspl, tspl_f::Vector{Float64}, θmod::Float64, ::Ref{Int}) =
+    _eval_tspl_2ch(tf, θmod)
+@inline function _eval_tspl_2ch_or_fallback(::Nothing, tspl, tspl_f::Vector{Float64}, θmod::Float64, hint::Ref{Int})
+    _eval_tspl!(tspl_f, tspl, θmod, hint)
+    @inbounds return tspl_f[1], tspl_f[4]
+end
+
+@inline _eval_tspl_4ch_or_fallback(tf::_Tspl4ChFastVec, tspl, tspl_f::Vector{Float64}, θmod::Float64, ::Ref{Int}) =
+    _eval_tspl_4ch(tf, θmod)
+@inline _eval_tspl_4ch_or_fallback(tf::_Tspl4ChFastRange, tspl, tspl_f::Vector{Float64}, θmod::Float64, ::Ref{Int}) =
+    _eval_tspl_4ch(tf, θmod)
+@inline function _eval_tspl_4ch_or_fallback(::Nothing, tspl, tspl_f::Vector{Float64}, θmod::Float64, hint::Ref{Int})
+    _eval_tspl!(tspl_f, tspl, θmod, hint)
+    @inbounds return tspl_f[1], tspl_f[2], tspl_f[4], tspl_f[5]
+end
+
+# AVX-512-friendly 16-lane tiled real-split Clenshaw evaluation of Σ c_k exp(2πi(m0+k)θ) for
+# both `dbob_m_f` and `divx_m_f` (with `divxfac` applied to `out_divx`). Uses standard 2*cos
+# Clenshaw for mpert <= _CLENSHAW_STANDARD_MAX_MPERT and branchless Reinsch Clenshaw for larger
+# mpert (keeping worst-case relative error < 3e-14 even near θ ≈ 0, 0.5, 1 at mpert >= 129).
+function _eval_fourier_batch!(
+    out_dbob::Vector{ComplexF64}, out_divx::Vector{ComplexF64},
+    tdt_pts::Vector{Float64}, i_lo::Int, i_hi::Int,
+    mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
+    divxfac::Float64, contig_mfac::Bool, mpert::Int, scr::BounceScratch
+)
+    i_lo > i_hi && return nothing
+    if mpert == 0
+        @inbounds for i in i_lo:i_hi
+            out_dbob[i] = ComplexF64(0.0)
+            out_divx[i] = ComplexF64(0.0)
+        end
+        return nothing
+    end
+
+    if !contig_mfac
+        @inbounds for i in i_lo:i_hi
+            θ = tdt_pts[i]
+            dbob = ComplexF64(0.0)
+            divx = ComplexF64(0.0)
+            for mi in 1:mpert
+                e = cispi(2.0 * mfac[mi] * θ)
+                dbob += dbob_m_f[mi] * e
+                divx += divx_m_f[mi] * e
+            end
+            out_dbob[i] = dbob
+            out_divx[i] = divx * divxfac
+        end
+        return nothing
+    end
+
+    m0 = @inbounds mfac[1]
+    if mpert == 1
+        d0 = @inbounds dbob_m_f[1]
+        v0 = @inbounds divx_m_f[1] * divxfac
+        @inbounds for i in i_lo:i_hi
+            s0, c0 = sincospi(2.0 * m0 * tdt_pts[i])
+            e0 = ComplexF64(c0, s0)
+            out_dbob[i] = d0 * e0
+            out_divx[i] = v0 * e0
+        end
+        return nothing
+    end
+
+    cl_w = scr.cl_w
+    cl_lam = scr.cl_lam
+    cl_sg = scr.cl_sg
+    cl_c = scr.cl_c
+    cl_s = scr.cl_s
+    cl_c0 = scr.cl_c0
+    cl_s0 = scr.cl_s0
+    cl_udr = scr.cl_udr
+    cl_udi = scr.cl_udi
+    cl_uvr = scr.cl_uvr
+    cl_uvi = scr.cl_uvi
+    cl_ddr = scr.cl_ddr
+    cl_ddi = scr.cl_ddi
+    cl_dvr = scr.cl_dvr
+    cl_dvi = scr.cl_dvi
+
+    a0r = @inbounds real(dbob_m_f[1])
+    a0i = @inbounds imag(dbob_m_f[1])
+    b0r = @inbounds real(divx_m_f[1])
+    b0i = @inbounds imag(divx_m_f[1])
+
+    if mpert <= _CLENSHAW_STANDARD_MAX_MPERT
+        for t0 in i_lo:_CLENSHAW_TILE:i_hi
+            ntile = min(_CLENSHAW_TILE, i_hi - t0 + 1)
+            @inbounds for j in 1:ntile
+                θ = tdt_pts[t0 + j - 1]
+                sj, cj = sincospi(2.0 * θ)
+                s0j, c0j = sincospi(2.0 * m0 * θ)
+                cl_c[j] = cj
+                cl_s[j] = sj
+                cl_w[j] = 2.0 * cj
+                cl_c0[j] = c0j
+                cl_s0[j] = s0j
+                cl_udr[j] = 0.0; cl_ddr[j] = 0.0
+                cl_udi[j] = 0.0; cl_ddi[j] = 0.0
+                cl_uvr[j] = 0.0; cl_dvr[j] = 0.0
+                cl_uvi[j] = 0.0; cl_dvi[j] = 0.0
+            end
+            for k in mpert:-1:2
+                ar = @inbounds real(dbob_m_f[k])
+                ai = @inbounds imag(dbob_m_f[k])
+                br = @inbounds real(divx_m_f[k])
+                bi = @inbounds imag(divx_m_f[k])
+                @inbounds @simd for j in 1:ntile
+                    wj = cl_w[j]
+                    u1 = cl_udr[j]; cl_udr[j] = muladd(wj, u1, ar - cl_ddr[j]); cl_ddr[j] = u1
+                    u1 = cl_udi[j]; cl_udi[j] = muladd(wj, u1, ai - cl_ddi[j]); cl_ddi[j] = u1
+                    u1 = cl_uvr[j]; cl_uvr[j] = muladd(wj, u1, br - cl_dvr[j]); cl_dvr[j] = u1
+                    u1 = cl_uvi[j]; cl_uvi[j] = muladd(wj, u1, bi - cl_dvi[j]); cl_dvi[j] = u1
+                end
+            end
+            @inbounds @simd for j in 1:ntile
+                cj = cl_c[j]
+                sj = cl_s[j]
+                c0j = cl_c0[j]
+                s0j = cl_s0[j]
+                dr = muladd(cj, cl_udr[j], a0r - cl_ddr[j]) - sj * cl_udi[j]
+                di = muladd(cj, cl_udi[j], a0i - cl_ddi[j]) + sj * cl_udr[j]
+                vr = muladd(cj, cl_uvr[j], b0r - cl_dvr[j]) - sj * cl_uvi[j]
+                vi = muladd(cj, cl_uvi[j], b0i - cl_dvi[j]) + sj * cl_uvr[j]
+                idx = t0 + j - 1
+                out_dbob[idx] = ComplexF64(muladd(dr, c0j, -di * s0j), muladd(dr, s0j, di * c0j))
+                out_divx[idx] = ComplexF64(muladd(vr, c0j, -vi * s0j) * divxfac, muladd(vr, s0j, vi * c0j) * divxfac)
+            end
+        end
+    else
+        # Branchless Reinsch stabilized Clenshaw for large mpert (> 48).
+        for t0 in i_lo:_CLENSHAW_TILE:i_hi
+            ntile = min(_CLENSHAW_TILE, i_hi - t0 + 1)
+            @inbounds for j in 1:ntile
+                θ = tdt_pts[t0 + j - 1]
+                sp, cp = sincospi(θ)
+                s0j, c0j = sincospi(2.0 * m0 * θ)
+                pos = abs(cp) >= abs(sp)
+                cl_sg[j] = pos ? 1.0 : -1.0
+                cl_lam[j] = pos ? -4.0 * sp * sp : 4.0 * cp * cp
+                cl_s[j] = 2.0 * sp * cp
+                cl_c0[j] = c0j
+                cl_s0[j] = s0j
+                cl_udr[j] = 0.0; cl_ddr[j] = 0.0
+                cl_udi[j] = 0.0; cl_ddi[j] = 0.0
+                cl_uvr[j] = 0.0; cl_dvr[j] = 0.0
+                cl_uvi[j] = 0.0; cl_dvi[j] = 0.0
+            end
+            for k in mpert:-1:2
+                ar = @inbounds real(dbob_m_f[k])
+                ai = @inbounds imag(dbob_m_f[k])
+                br = @inbounds real(divx_m_f[k])
+                bi = @inbounds imag(divx_m_f[k])
+                @inbounds @simd for j in 1:ntile
+                    sgj = cl_sg[j]
+                    lamj = cl_lam[j]
+                    d = muladd(lamj, cl_udr[j], muladd(sgj, cl_ddr[j], ar))
+                    cl_ddr[j] = d
+                    cl_udr[j] = muladd(sgj, cl_udr[j], d)
+                    d = muladd(lamj, cl_udi[j], muladd(sgj, cl_ddi[j], ai))
+                    cl_ddi[j] = d
+                    cl_udi[j] = muladd(sgj, cl_udi[j], d)
+                    d = muladd(lamj, cl_uvr[j], muladd(sgj, cl_dvr[j], br))
+                    cl_dvr[j] = d
+                    cl_uvr[j] = muladd(sgj, cl_uvr[j], d)
+                    d = muladd(lamj, cl_uvi[j], muladd(sgj, cl_dvi[j], bi))
+                    cl_dvi[j] = d
+                    cl_uvi[j] = muladd(sgj, cl_uvi[j], d)
+                end
+            end
+            @inbounds @simd for j in 1:ntile
+                sgj = cl_sg[j]
+                hlamj = 0.5 * cl_lam[j]
+                sj = cl_s[j]
+                c0j = cl_c0[j]
+                s0j = cl_s0[j]
+                dr = muladd(hlamj, cl_udr[j], muladd(sgj, cl_ddr[j], a0r)) - sj * cl_udi[j]
+                di = muladd(hlamj, cl_udi[j], muladd(sgj, cl_ddi[j], a0i)) + sj * cl_udr[j]
+                vr = muladd(hlamj, cl_uvr[j], muladd(sgj, cl_dvr[j], b0r)) - sj * cl_uvi[j]
+                vi = muladd(hlamj, cl_uvi[j], muladd(sgj, cl_dvi[j], b0i)) + sj * cl_uvr[j]
+                idx = t0 + j - 1
+                out_dbob[idx] = ComplexF64(muladd(dr, c0j, -di * s0j), muladd(dr, s0j, di * c0j))
+                out_divx[idx] = ComplexF64(muladd(vr, c0j, -vi * s0j) * divxfac, muladd(vr, s0j, vi * c0j) * divxfac)
+            end
+        end
+    end
+    return nothing
+end
+
 """
 `B(θ)` used for the parallel-velocity factor: `nothing` reuses the already-sampled `B_val`
 (the native fast path, where `tspl` column 1 is the `B_vpar` spline), otherwise evaluate
@@ -1612,7 +2471,7 @@ function _bounce_samples!(
     tspl, chi1::Float64,
     mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
     divxfac::Float64, has_perturbation::Bool, contig_mfac::Bool, mpert::Int, scr::BounceScratch,
-    vpar_source=nothing
+    vpar_source=nothing, tspl_fast=_prepare_tspl_4ch!(scr, tspl)
 )
     ntheta = length(tdt_pts)
     theta0 = tdt_pts[1]
@@ -1627,23 +2486,27 @@ function _bounce_samples!(
     # Action integrand
     fill!(jvtheta, ComplexF64(0.0))
 
-    # Scratch for hot-loop tspl evaluation (fully written per use).
+    # Scratch for hot-loop tspl evaluation and two-pass Clenshaw assembly.
     tspl_f = scr.tspl_f
     tspl_hint = Ref(1)
+    tr_B = scr.tr_B
+    tr_jac = scr.tr_jac
+    tr_sv = scr.tr_sv
+    tr_inv_sv = scr.tr_inv_sv
+    tr_backfill = scr.tr_backfill
 
-    # λ/bo and the perturbation Fourier sums are the hot-loop invariants.
     lmda_over_bo = lmda / bo
+    half_n = ntheta ÷ 2
+    last_restart_i = 1
+    hold_after_mid = false
+    i_break = 0
 
     for i in 2:ntheta-1  # Edge weights are 0 from powspace
         θ = tdt_pts[i]
         dt = tdt_wts[i]
-        θmod = mod(θ, 1.0)
+        θmod = θ - floor(θ)
 
-        _eval_tspl!(tspl_f, tspl, θmod, tspl_hint)
-        B_val = tspl_f[1]
-        dBdpsi = tspl_f[2]
-        jac = tspl_f[4]
-        djdpsi = tspl_f[5]
+        B_val, dBdpsi, jac, djdpsi = _eval_tspl_4ch_or_fallback(tspl_fast, tspl, tspl_f, θmod, tspl_hint)
 
         # v_par from B_vpar (the bounce-point spline), unless this tspl is that same spline,
         # in which case the sampled B_val already is B_vpar(θmod). B_val itself is untouched.
@@ -1651,17 +2514,16 @@ function _bounce_samples!(
 
         if vpar <= 0
             # Negative v_par near a bounce point: same fill rules as the Fortran bounce loop.
-            if i < ntheta ÷ 2
-                # Before midpoint: restart — zero everything up to this sample.
+            if i < half_n
                 fill!(view(g_wb, 1:i), 0.0)
                 fill!(view(g_wd, 1:i), 0.0)
-                fill!(view(jvtheta, 1:i), ComplexF64(0.0))
+                last_restart_i = i
                 continue
             else
-                # After midpoint: hold the previous sample to the end of the grid.
                 fill!(view(g_wb, i:ntheta), g_wb[i-1])
                 fill!(view(g_wd, i:ntheta), g_wd[i-1])
-                fill!(view(jvtheta, i:ntheta), jvtheta[i-1])
+                hold_after_mid = true
+                i_break = i
                 break
             end
         end
@@ -1669,49 +2531,55 @@ function _bounce_samples!(
         sv = sqrt(vpar)
         inv_sqrt_vpar = 1.0 / sv
 
-        # Bounce integrands
-        g_wb[i] = dt * jac * B_val * inv_sqrt_vpar
-        g_wd[i] = dt * jac * dBdpsi * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sqrt_vpar +
-                  dt * djdpsi * B_val * sv
-
-        if has_perturbation
-            # Fourier modes at this θ; a contiguous mfac admits the cis recurrence.
-            dbob = ComplexF64(0.0)
-            divx = ComplexF64(0.0)
-            if contig_mfac
-                m0 = mfac[1]
-                step = cispi(2.0 * θ)
-                @inbounds for b in 1:16:mpert
-                    e = cispi(2.0 * (m0 + b - 1) * θ)
-                    hi = min(b + 15, mpert)
-                    for mi in b:hi
-                        dbob += dbob_m_f[mi] * e
-                        divx += divx_m_f[mi] * e
-                        e *= step
-                    end
-                end
-            else
-                @inbounds for mi in 1:mpert
-                    e = cispi(2.0 * mfac[mi] * θ)
-                    dbob += dbob_m_f[mi] * e
-                    divx += divx_m_f[mi] * e
-                end
+        # Record whether g_wb[i-1] == 0.0 before backfilling g_wb, so Pass 2 reproduces
+        # jvtheta backfilling bit-for-bit.
+        need_bf = (i >= 3 && @inbounds(g_wb[i-1]) == 0.0)
+        @inbounds begin
+            g_wb[i] = dt * jac * B_val * inv_sqrt_vpar
+            g_wd[i] = dt * jac * dBdpsi * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sqrt_vpar +
+                      dt * djdpsi * B_val * sv
+            if has_perturbation
+                tr_B[i] = B_val
+                tr_jac[i] = jac
+                tr_sv[i] = sv
+                tr_inv_sv[i] = inv_sqrt_vpar
+                tr_backfill[i] = need_bf
             end
-            divx *= divxfac
-
-            # Action integrand
-            phase = cis(-twopi * n * q * (θ - theta0))
-            jvtheta[i] = dt * jac * B_val *
-                         (divx * sv + dbob * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sqrt_vpar) *
-                         phase
         end
 
-        # Smooth backfill for points zeroed before a restart. Exact equality with
-        # 0.0 is safe: the restart branch set these entries with fill!(…, 0.0).
-        if i >= 3 && g_wb[i-1] == 0.0
+        if need_bf
             fill!(view(g_wb, 3:i-1), g_wb[i])
             fill!(view(g_wd, 3:i-1), g_wd[i])
-            fill!(view(jvtheta, 2:i-1), jvtheta[i])
+        end
+    end
+
+    if has_perturbation
+        i_start = last_restart_i + 1
+        i_end = hold_after_mid ? (i_break - 1) : (ntheta - 1)
+        if i_start <= i_end
+            tr_dbob = scr.tr_dbob
+            tr_divx = scr.tr_divx
+            _eval_fourier_batch!(
+                tr_dbob, tr_divx, tdt_pts, i_start, i_end,
+                mfac, dbob_m_f, divx_m_f, divxfac, contig_mfac, mpert, scr)
+            nq_scale = -twopi * n * q
+            @inbounds for i in i_start:i_end
+                dt = tdt_wts[i]
+                B_val = tr_B[i]
+                jac = tr_jac[i]
+                sv = tr_sv[i]
+                inv_sv = tr_inv_sv[i]
+                phase = cis(nq_scale * (tdt_pts[i] - theta0))
+                jvtheta[i] = dt * jac * B_val *
+                             (tr_divx[i] * sv + tr_dbob[i] * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sv) *
+                             phase
+                if tr_backfill[i]
+                    fill!(view(jvtheta, 2:i-1), jvtheta[i])
+                end
+            end
+            if hold_after_mid
+                fill!(view(jvtheta, i_break:ntheta), jvtheta[i_break-1])
+            end
         end
     end
 
@@ -1725,6 +2593,170 @@ function _bounce_samples!(
     return total_wb, total_wd
 end
 
+# Perturbation-only bounce sampling reusing a cached `_EquilOrbitGeometry` (bit-exact with
+# `_bounce_samples!` / `_bounce_samples_passing!`, skipping bounce-point roots and `g_wb`/`g_wd`/`fsi_wb`).
+function _compute_jvtheta_from_orbit!(
+    jvtheta::AbstractMatrix{ComplexF64},
+    orbit::_EquilOrbitGeometry,
+    n::Int, q::Float64, bo::Float64,
+    tspl, B_vpar, mfac::Vector{Int},
+    dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
+    divxfac::Float64, scr::BounceScratch
+)
+    mpert = length(mfac)
+    has_perturbation = any(!iszero, dbob_m_f) || any(!iszero, divx_m_f)
+    has_perturbation || return nothing
+    is_contig_mfac = !isempty(mfac) &&
+                     all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
+    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
+    tspl_fast = _prepare_tspl_4ch!(scr, tspl)
+    return _compute_jvtheta_from_orbit_core!(
+        jvtheta, orbit, n, q, bo, tspl, vpar_source, tspl_fast,
+        mfac, dbob_m_f, divx_m_f, divxfac, is_contig_mfac, mpert, scr)
+end
+
+function _compute_jvtheta_from_orbit_core!(
+    jvtheta::AbstractMatrix{ComplexF64},
+    orbit::_EquilOrbitGeometry,
+    n::Int, q::Float64, bo::Float64,
+    tspl, vpar_source, tspl_fast,
+    mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
+    divxfac::Float64, is_contig_mfac::Bool, mpert::Int, scr::BounceScratch
+)
+    nlmda = orbit.nlmda
+    ntheta = orbit.ntheta
+    half_n = ntheta ÷ 2
+    nq_scale = -twopi * n * q
+    tspl_f = scr.tspl_f
+    tspl_hint = Ref(1)
+    tr_B = scr.tr_B
+    tr_jac = scr.tr_jac
+    tr_sv = scr.tr_sv
+    tr_inv_sv = scr.tr_inv_sv
+    tr_backfill = scr.tr_backfill
+    tr_dbob = scr.tr_dbob
+    tr_divx = scr.tr_divx
+
+    passing_prepared = false
+    pass_dbob = scr.pass_dbob
+    pass_divx = scr.pass_divx
+
+    for ilmda in 1:nlmda
+        orbit.valid[ilmda] || continue
+        lmda = orbit.lambda[ilmda]
+        lmda_over_bo = lmda / bo
+        sigma = orbit.sigma[ilmda]
+        jv_col = view(jvtheta, :, ilmda)
+
+        if sigma == 1
+            if !passing_prepared
+                _eval_fourier_batch!(
+                    pass_dbob, pass_divx, orbit.pass_tdt_pts, 2, ntheta - 1,
+                    mfac, dbob_m_f, divx_m_f, divxfac, is_contig_mfac, mpert, scr)
+                passing_prepared = true
+            end
+            tdt_wts = orbit.pass_tdt_wts
+            pass_B = orbit.pass_B
+            pass_Bvpar = orbit.pass_Bvpar
+            pass_jac = orbit.pass_jac
+            pass_phase = orbit.pass_phase
+            prev_gwb_zero = true
+            @inbounds for i in 2:(ntheta - 1)
+                vpar = 1.0 - lmda_over_bo * pass_Bvpar[i]
+                if vpar <= 0
+                    if i < half_n
+                        fill!(view(jv_col, 1:i), ComplexF64(0.0))
+                        prev_gwb_zero = true
+                        continue
+                    else
+                        fill!(view(jv_col, i:ntheta), jv_col[i-1])
+                        break
+                    end
+                end
+                dt = tdt_wts[i]
+                B_val = pass_B[i]
+                jac = pass_jac[i]
+                sv = sqrt(vpar)
+                inv_sv = 1.0 / sv
+                gwb_i = dt * jac * B_val * inv_sv
+                jv_col[i] = dt * jac * B_val *
+                            (pass_divx[i] * sv + pass_dbob[i] * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sv) *
+                            pass_phase[i]
+                if i >= 3 && prev_gwb_zero
+                    fill!(view(jv_col, 2:i-1), jv_col[i])
+                end
+                prev_gwb_zero = (gwb_i == 0.0)
+            end
+        else
+            t1 = @inbounds orbit.orbit_t1[ilmda]
+            t2 = @inbounds orbit.orbit_t2[ilmda]
+            _fill_powspace!(scr.tdt_pts, scr.tdt_wts, t1, t2, 4, "both")
+            tdt_pts = scr.tdt_pts
+            tdt_wts = scr.tdt_wts
+            theta0 = tdt_pts[1]
+            last_restart_i = 1
+            hold_after_mid = false
+            i_break = 0
+            prev_gwb_zero = true
+            for i in 2:(ntheta - 1)
+                θ = tdt_pts[i]
+                dt = tdt_wts[i]
+                θmod = θ - floor(θ)
+                B_val, jac = _eval_tspl_2ch_or_fallback(tspl_fast, tspl, tspl_f, θmod, tspl_hint)
+                vpar = 1.0 - lmda_over_bo * _vpar_B(vpar_source, B_val, θmod)
+                if vpar <= 0
+                    if i < half_n
+                        last_restart_i = i
+                        prev_gwb_zero = true
+                        continue
+                    else
+                        hold_after_mid = true
+                        i_break = i
+                        break
+                    end
+                end
+                sv = sqrt(vpar)
+                inv_sv = 1.0 / sv
+                gwb_i = dt * jac * B_val * inv_sv
+                need_bf = (i >= 3 && prev_gwb_zero)
+                @inbounds begin
+                    tr_B[i] = B_val
+                    tr_jac[i] = jac
+                    tr_sv[i] = sv
+                    tr_inv_sv[i] = inv_sv
+                    tr_backfill[i] = need_bf
+                end
+                prev_gwb_zero = (gwb_i == 0.0)
+            end
+            i_start = last_restart_i + 1
+            i_end = hold_after_mid ? (i_break - 1) : (ntheta - 1)
+            if i_start <= i_end
+                _eval_fourier_batch!(
+                    tr_dbob, tr_divx, tdt_pts, i_start, i_end,
+                    mfac, dbob_m_f, divx_m_f, divxfac, is_contig_mfac, mpert, scr)
+                @inbounds for i in i_start:i_end
+                    dt = tdt_wts[i]
+                    B_val = tr_B[i]
+                    jac = tr_jac[i]
+                    sv = tr_sv[i]
+                    inv_sv = tr_inv_sv[i]
+                    phase = cis(nq_scale * (tdt_pts[i] - theta0))
+                    jv_col[i] = dt * jac * B_val *
+                                (tr_divx[i] * sv + tr_dbob[i] * (1.0 - 1.5 * lmda_over_bo * B_val) * inv_sv) *
+                                phase
+                    if tr_backfill[i]
+                        fill!(view(jv_col, 2:i-1), jv_col[i])
+                    end
+                end
+                if hold_after_mid
+                    fill!(view(jv_col, i_break:ntheta), jv_col[i_break-1])
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 function _bounce_samples!(
     fsi_wb::AbstractVector{Float64}, jvtheta::AbstractVector{ComplexF64},
     wmu_mt::AbstractMatrix{ComplexF64}, wen_mt::AbstractMatrix{ComplexF64},
@@ -1733,7 +2765,7 @@ function _bounce_samples!(
     tspl, chi1::Float64,
     mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
     divxfac::Float64, has_perturbation::Bool, contig_mfac::Bool, mpert::Int, scr::BounceScratch,
-    vpar_source=nothing
+    vpar_source=nothing, tspl_fast=_prepare_tspl_4ch!(scr, tspl)
 )
     ntheta = length(tdt_pts)
     theta0 = tdt_pts[1]
@@ -1764,13 +2796,9 @@ function _bounce_samples!(
     for i in 2:ntheta-1  # Edge weights are 0 from powspace
         θ = tdt_pts[i]
         dt = tdt_wts[i]
-        θmod = mod(θ, 1.0)
+        θmod = θ - floor(θ)
 
-        _eval_tspl!(tspl_f, tspl, θmod, tspl_hint)
-        B_val = tspl_f[1]
-        dBdpsi = tspl_f[2]
-        jac = tspl_f[4]
-        djdpsi = tspl_f[5]
+        B_val, dBdpsi, jac, djdpsi = _eval_tspl_4ch_or_fallback(tspl_fast, tspl, tspl_f, θmod, tspl_hint)
 
         # v_par from B_vpar (the bounce-point spline), unless this tspl is that same spline,
         # in which case the sampled B_val already is B_vpar(θmod). B_val itself is untouched.
@@ -2046,7 +3074,8 @@ function _prepare_passing_cache!(
     tspl, mfac::Vector{Int},
     dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
     divxfac::Float64, has_perturbation::Bool, contig_mfac::Bool,
-    mpert::Int, do_matrices::Bool, vpar_source
+    mpert::Int, do_matrices::Bool, vpar_source,
+    tspl_fast=_prepare_tspl_4ch!(scr, tspl)
 )
     tdt_pts = scr.pass_tdt_pts
     ntheta = length(tdt_pts)
@@ -2062,18 +3091,18 @@ function _prepare_passing_cache!(
     pass_divx = scr.pass_divx
     pass_phase = scr.pass_phase
     pass_expm = scr.pass_expm
+    nq_scale = -twopi * n * q
 
     for i in 2:(ntheta-1)
         θ = tdt_pts[i]
-        θmod = mod(θ, 1.0)
-        _eval_tspl!(tspl_f, tspl, θmod, tspl_hint)
-        B_val = tspl_f[1]
+        θmod = θ - floor(θ)
+        B_val, dBdpsi, jac, djdpsi = _eval_tspl_4ch_or_fallback(tspl_fast, tspl, tspl_f, θmod, tspl_hint)
         @inbounds begin
             pass_B[i] = B_val
             pass_Bvpar[i] = _vpar_B(vpar_source, B_val, θmod)
-            pass_dBdpsi[i] = tspl_f[2]
-            pass_jac[i] = tspl_f[4]
-            pass_djdpsi[i] = tspl_f[5]
+            pass_dBdpsi[i] = dBdpsi
+            pass_jac[i] = jac
+            pass_djdpsi[i] = djdpsi
         end
 
         if do_matrices
@@ -2118,40 +3147,23 @@ function _prepare_passing_cache!(
                 end
             end
             @inbounds begin
-                pass_phase[i] = cis(-twopi * n * q * (θ - theta0))
+                pass_phase[i] = cis(nq_scale * (θ - theta0))
                 if has_perturbation
                     pass_dbob[i] = dbob
                     pass_divx[i] = divx * divxfac
                 end
             end
-        elseif has_perturbation
-            dbob = ComplexF64(0.0)
-            divx = ComplexF64(0.0)
-            if contig_mfac
-                m0 = mfac[1]
-                step = cispi(2.0 * θ)
-                @inbounds for b in 1:16:mpert
-                    e = cispi(2.0 * (m0 + b - 1) * θ)
-                    hi = min(b + 15, mpert)
-                    for mi in b:hi
-                        dbob += dbob_m_f[mi] * e
-                        divx += divx_m_f[mi] * e
-                        e *= step
-                    end
-                end
-            else
-                @inbounds for mi in 1:mpert
-                    e = cispi(2.0 * mfac[mi] * θ)
-                    dbob += dbob_m_f[mi] * e
-                    divx += divx_m_f[mi] * e
-                end
-            end
-            @inbounds begin
-                pass_dbob[i] = dbob
-                pass_divx[i] = divx * divxfac
-                pass_phase[i] = cis(-twopi * n * q * (θ - theta0))
-            end
+        else
+            @inbounds pass_phase[i] = cis(nq_scale * (θ - theta0))
         end
+    end
+
+    if !do_matrices && has_perturbation
+        # Use the exact same tiled Clenshaw Fourier kernel as `_bounce_samples!` so passing
+        # cache stays bit-for-bit `==` to direct `_bounce_samples!`.
+        _eval_fourier_batch!(
+            pass_dbob, pass_divx, tdt_pts, 2, ntheta - 1,
+            mfac, dbob_m_f, divx_m_f, divxfac, contig_mfac, mpert, scr)
     end
     return nothing
 end

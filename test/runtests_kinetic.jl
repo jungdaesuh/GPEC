@@ -1675,4 +1675,208 @@ end
             kf_ctrl, kinetic_profiles=kprof, species=E.ResolvedNTVSpecies[], psis=psis_eval)
         @test all(iszero, kw_empty) && all(iszero, kt_empty)
     end
+
+    # =========================================================================
+    # Clenshaw Fourier, direct 4-ch tspl, shared fbnce, and pooled scratch
+    # =========================================================================
+    @testset "Clenshaw Fourier, direct 4-ch tspl, shared fbnce, and pooled scratch" begin
+        E = GeneralizedPerturbedEquilibrium.Equilibrium
+
+        # Direct 4-ch uniform periodic tspl (Vector and Range) matches FastInterpolations bit-for-bit,
+        # and falls back cleanly on non-uniform grids, non-periodic BCs, and custom callbacks.
+        xs_vec = collect(range(0.0, 1.0; length=65))
+        xs_rng = range(0.0, 1.0; length=65)
+        B = @. 1.0 + 0.3 * cos(2pi * xs_vec) + 0.05 * sin(4pi * xs_vec)
+        dBdpsi = @. 0.1 * B + 0.02 * sin(2pi * xs_vec)
+        dBdth = @. -0.3 * 2pi * sin(2pi * xs_vec) + 0.05 * 4pi * cos(4pi * xs_vec)
+        jac = @. 1.2 + 0.15 * cos(2pi * xs_vec)
+        djdpsi = @. 0.04 * jac - 0.01 * cos(4pi * xs_vec)
+        mat5 = hcat(B, dBdpsi, dBdth, jac, djdpsi)
+        mat5[end, :] .= mat5[1, :]
+        tspl_vec = cubic_interp(xs_vec, Series(mat5); bc=PeriodicBC())
+        tspl_rng = cubic_interp(xs_rng, Series(mat5); bc=PeriodicBC())
+        scr = KF.BounceScratch(64, 5; do_matrices=false)
+        KF._reset_tspl_4ch_hits!()
+        tf_vec = KF._prepare_tspl_4ch!(scr, tspl_vec)
+        tf_rng = KF._prepare_tspl_4ch!(scr, tspl_rng)
+        @test tf_vec isa KF._Tspl4ChFastVec
+        @test tf_rng isa KF._Tspl4ChFastRange
+        @test KF._TSPL_4CH_HITS[] == 2
+        out5 = zeros(Float64, 5)
+        h5 = Ref(1)
+        for th in (0.0, 1e-15, 0.123456, 0.5, 0.999999999999999, 1.0 - 1e-15)
+            tspl_vec(out5, th; hint=h5)
+            b1, db1, j1, dj1 = KF._eval_tspl_4ch(tf_vec, th)
+            @test b1 == out5[1] && db1 == out5[2] && j1 == out5[4] && dj1 == out5[5]
+            b2, j2 = KF._eval_tspl_2ch(tf_vec, th)
+            @test b2 == out5[1] && j2 == out5[4]
+            tspl_rng(out5, th; hint=h5)
+            br, dbr, jr, djr = KF._eval_tspl_4ch(tf_rng, th)
+            @test br == out5[1] && dbr == out5[2] && jr == out5[4] && djr == out5[5]
+        end
+        @test all(isnan, KF._eval_tspl_4ch(tf_vec, NaN))
+        @test all(isnan, KF._eval_tspl_4ch(tf_rng, Inf))
+        # Guard fallbacks: non-uniform grid, non-periodic BC, and custom callable return nothing.
+        xs_nonunif = @. xs_vec^1.4
+        xs_nonunif[end] = 1.0
+        tspl_nonunif = cubic_interp(xs_nonunif, Series(mat5); bc=PeriodicBC())
+        tspl_cubicfit = cubic_interp(xs_vec, Series(mat5); bc=CubicFit())
+        custom_tspl = (out, th) -> (out[1] = 1.0; out[2] = 0.2; out[3] = 0.0; out[4] = 1.1; out[5] = 0.05; out)
+        @test KF._prepare_tspl_4ch!(scr, tspl_nonunif) === nothing
+        @test KF._prepare_tspl_4ch!(scr, tspl_cubicfit) === nothing
+        @test KF._prepare_tspl_4ch!(scr, custom_tspl) === nothing
+        @test KF._eval_tspl_4ch_or_fallback(nothing, custom_tspl, zeros(5), 0.3, Ref(1)) == (1.0, 0.2, 1.1, 0.05)
+
+        # Real-split Clenshaw Fourier (Standard mpert <= 48, Reinsch mpert > 48, single-mode,
+        # empty, and non-contiguous mfac) matches direct cispi oracle to < 1e-13 including near θ = 0, 0.5, 1.
+        ths = vcat(
+            Float64[0.0, 1e-12, 1e-7, 1e-4, 0.25, 0.5 - 1e-7, 0.5, 0.5 + 1e-7, 0.75, 1.0 - 1e-7, 1.0 - 1e-12, 1.0],
+            collect(range(0.0, 1.0; length=52))
+        )
+        nt = length(ths)
+        for mp in (0, 1, 2, 35, 48, 49, 65, 129)
+            mfac = mp == 0 ? Int[] : collect(-div(mp, 2):(mp - div(mp, 2) - 1))
+            db = ComplexF64[cos(0.7 * k) + im * sin(1.3 * k) for k in 1:mp]
+            dv = ComplexF64[sin(0.9 * k) - im * cos(0.4 * k) for k in 1:mp]
+            scr_c = KF.BounceScratch(nt, max(mp, 1); do_matrices=false)
+            out_db = zeros(ComplexF64, nt)
+            out_dv = zeros(ComplexF64, nt)
+            KF._eval_fourier_batch!(out_db, out_dv, ths, 1, nt, mfac, db, dv, 1.25, true, mp, scr_c)
+            if mp == 0
+                @test all(iszero, out_db) && all(iszero, out_dv)
+            else
+                ref_db = [sum(db[k] * cispi(2.0 * mfac[k] * ths[i]) for k in 1:mp) for i in 1:nt]
+                ref_dv = [sum(dv[k] * cispi(2.0 * mfac[k] * ths[i]) for k in 1:mp) * 1.25 for i in 1:nt]
+                @test maximum(abs.(out_db .- ref_db)) / maximum(abs, ref_db) < 1e-13
+                @test maximum(abs.(out_dv .- ref_dv)) / maximum(abs, ref_dv) < 1e-13
+            end
+        end
+        mfac_nc = [-7, -2, 0, 3, 9]
+        db_nc = ComplexF64[0.3 + 0.1im, -0.2 + 0.4im, 0.5, 0.1 - 0.3im, -0.4 - 0.2im]
+        dv_nc = ComplexF64[-0.1 + 0.2im, 0.3, -0.2im, 0.4 + 0.1im, 0.05]
+        out_db_nc = zeros(ComplexF64, nt)
+        out_dv_nc = zeros(ComplexF64, nt)
+        KF._eval_fourier_batch!(out_db_nc, out_dv_nc, ths, 1, nt, mfac_nc, db_nc, dv_nc, 0.8, false, length(mfac_nc), scr)
+        ref_db_nc = [sum(db_nc[k] * cispi(2.0 * mfac_nc[k] * ths[i]) for k in eachindex(mfac_nc)) for i in 1:nt]
+        ref_dv_nc = [sum(dv_nc[k] * cispi(2.0 * mfac_nc[k] * ths[i]) for k in eachindex(mfac_nc)) * 0.8 for i in 1:nt]
+        @test maximum(abs.(out_db_nc .- ref_db_nc)) / maximum(abs, ref_db_nc) < 1e-14
+        @test maximum(abs.(out_dv_nc .- ref_dv_nc)) / maximum(abs, ref_dv_nc) < 1e-14
+
+        # Fused compute_bounce_harmonics_scalar, _EquilOrbitGeometry reuse, and _SharedHarmonicFbnce parity.
+        B_vpar = cubic_interp(xs_vec, B; bc=PeriodicBC())
+        mfac5 = collect(-2:2)
+        db_a = ComplexF64[0.1, 0.2im, 0.5, -0.3im, 0.05]
+        dv_a = ComplexF64[0.02, -0.1, 0.3im, 0.1, 0.04]
+        db_b = ComplexF64[-0.2 + 0.1im, 0.15, -0.3 + 0.2im, 0.08im, 0.12]
+        dv_b = ComplexF64[0.05, 0.07im, -0.04, 0.09 - 0.02im, -0.03]
+        bo = 1.0
+        mass = 3.3e-27
+        chrg = 1.6e-19
+        T_s = 1.6e-16
+        ro = 1.7
+        geom_ref = KF.compute_bounce_geometry(0.5, 1, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_a, dv_a, 1.0, 1.0, mass, chrg, T_s, "fgar"; nlmda=32, ntheta=48)
+        harms_ref = KF.bounce_harmonics(geom_ref, 4, 1, 2.0, ro, 5)
+        res_a = KF.compute_bounce_harmonics_scalar(0.5, 1, 4, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_a, dv_a, 1.0, 1.0, mass, chrg, T_s, "fgar";
+            nlmda=32, ntheta=48, capture_orbit=true)
+        @test res_a.captured_orbit isa KF._EquilOrbitGeometry
+        for l in -4:4
+            col = l + 5
+            @test KF.norm(res_a.dJdJ_mat[:, col] - harms_ref[col].dJdJ) / max(KF.norm(harms_ref[col].dJdJ), 1e-30) < 1e-14
+        end
+        res_b_direct = KF.compute_bounce_harmonics_scalar(0.5, 1, 4, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_b, dv_b, 1.0, 1.0, mass, chrg, T_s, "fgar"; nlmda=32, ntheta=48)
+        res_b_orbit = KF.compute_bounce_harmonics_scalar(0.5, 1, 4, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_b, dv_b, 1.0, 1.0, mass, chrg, T_s, "fgar";
+            nlmda=32, ntheta=48, orbit_geom=res_a.captured_orbit)
+        @test res_b_orbit.dJdJ_mat == res_b_direct.dJdJ_mat
+        @test res_b_orbit.wbbar == res_b_direct.wbbar
+        @test res_b_orbit.wdbar == res_b_direct.wdbar
+
+        # Shared [wbbar, wdbar, dJdJ(-nl:nl)] spline matches per-harmonic cubic_interp + pitch quadrature.
+        fb_shared, norm_shared = KF._build_shared_scalar_fbnce(res_a.lambda, res_a.wbbar, res_a.wdbar, res_a.dJdJ_mat, 4)
+        bhat = sqrt(2 * T_s / mass) / ro
+        dhat = (T_s / chrg) / (bo * ro^2)
+        fb_l0 = KF._SharedHarmonicFbnce(fb_shared, 7, bhat, dhat)
+        lmin, lmax = KF._fbnce_lambda_bounds(fb_l0)
+        @test lmin == first(res_a.lambda) && lmax == last(res_a.lambda)
+        hint_s = Ref(1)
+        hint_r = Ref(1)
+        for lam in range(lmin, lmax; length=25)
+            wb_s, wd_s, fl_s = KF._eval_fbnce_scalar(fb_l0, Vector{ComplexF64}(undef, 3), lam, hint_s)
+            vref = fb_shared(lam; hint=hint_r)
+            @test wb_s == bhat * vref[1] && wd_s == dhat * vref[2] && fl_s == ComplexF64(vref[7], 0.0)
+        end
+        # Custom callable fbnce fallback in _eval_fbnce_scalar.
+        custom_fb = (out, lam; hint=nothing) -> (out[1] = 10.0; out[2] = -2.0; out[3] = 3.0 + 0.5im; out)
+        @test KF._eval_fbnce_scalar(custom_fb, Vector{ComplexF64}(undef, 3), 0.5, Ref(1)) == (10.0, -2.0, 3.0 + 0.5im)
+
+        # Pooled scratch activation, oversized-buffer rejection, reset_caches!, and 10-iteration zero-leak check.
+        eq_config = E.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+            grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995, mpsi=16, mtheta=64, flux_surface_rtol=1e-7)
+        equil = E.PlasmaEquilibrium(eq_config, E.SolovevConfig())
+        psi_k = collect(range(0.0, 1.0; length=21))
+        kdata = E.KineticProfileData(;
+            psi=psi_k,
+            n_i=@.(5.0e19 * (1.0 - 0.5 * psi_k)),
+            n_e=@.(5.5e19 * (1.0 - 0.5 * psi_k)),
+            T_i=@.(2.0e3 * (1.0 - 0.5 * psi_k)),
+            T_e=@.(2.5e3 * (1.0 - 0.5 * psi_k)),
+            omega_E=@.(2.0e4 * (1.0 - 0.4 * psi_k)))
+        kprof = E.kinetic_profile_splines(kdata; zi=1, zimp=6, mi=2, mimp=12, chi1=2π * equil.psio)
+        kf_intr = KF.KineticForcesInternal(equil; verbose=false)
+        kf_intr.mlow, kf_intr.mhigh, kf_intr.mpert = -2, 2, 5
+        kf_intr.nlow, kf_intr.nhigh, kf_intr.npert, kf_intr.numpert_total = 1, 1, 1, 5
+        kf_intr.mfac = collect(-2:2)
+        kf_intr.psilow, kf_intr.psilim = 0.05, 0.95
+        kf_intr.sing_psis = Float64[]
+        psi_p = collect(range(0.0, 1.0; length=17))
+        db_mat = [ComplexF64(0.05 * (1 + k) * (0.2 + p), 0.01 * k) for p in psi_p, k in 1:5]
+        dv_mat = [ComplexF64(0.02 * (0.3 + p), -0.01 * k) for p in psi_p, k in 1:5]
+        kf_intr.dbob_m = cubic_interp(psi_p, Series(db_mat); extrap=ExtendExtrap())
+        kf_intr.divx_m = cubic_interp(psi_p, Series(dv_mat); extrap=ExtendExtrap())
+        kf_ctrl = KF.KineticForcesControl(; bounce_harmonic_max=2, rtol_psi=1e-1, rtol_pitch=1e-2, axis_validity_suppression=false)
+
+        KF.reset_caches!()
+        @test isempty(KF._BOUNCE_SCRATCH_POOL)
+        @test isempty(KF._PITCH_SCALAR_SCRATCH_POOL)
+        @test isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
+        @test KF._BOUNCE_SCRATCH_HITS[] == 0 && KF._TSPL_4CH_HITS[] == 0 && KF._PITCH_SCRATCH_HITS[] == 0
+
+        pool_snap = Tuple{Int,Int,Int,Int}[]
+        for _ in 1:10
+            st = KF.KineticForcesState()
+            KF.compute_torque_all_methods!(st, kf_intr, kf_ctrl, equil, kprof; z=1, m=2)
+            push!(pool_snap, (
+                length(KF._BOUNCE_SCRATCH_POOL),
+                sum(length, values(KF._BOUNCE_SCRATCH_POOL); init=0),
+                length(KF._PITCH_SCALAR_SCRATCH_POOL),
+                sum(length, values(KF._PITCH_VECTOR_SCRATCH_POOL); init=0)
+            ))
+        end
+        @test KF._BOUNCE_SCRATCH_HITS[] > 0
+        @test KF._TSPL_4CH_HITS[] > 0
+        @test KF._PITCH_SCRATCH_HITS[] > 0
+        # Pool capacity must remain bounded (no unbounded growth across 10 repeated solves).
+        @test all(s -> s[1] == pool_snap[1][1] && s[2] <= max(8, 2 * Threads.nthreads()) &&
+                       s[3] <= max(8, 2 * Threads.nthreads()) && s[4] == 0, pool_snap)
+        @test pool_snap[end] == pool_snap[2]
+
+        # Oversized scratch buffers must be rejected on checkin rather than retained in pools.
+        KF.reset_caches!()
+        big_p = KF._PitchScalarScratch()
+        resize!(big_p.esegbuf, KF._PITCH_SCRATCH_MAX_SEGS + 1)
+        KF._checkin_pitch_scalar_scratch!(big_p)
+        @test isempty(KF._PITCH_SCALAR_SCRATCH_POOL)
+
+        big_b = KF.BounceScratch(16, 2; do_matrices=false)
+        big_b.tspl_y4 = Matrix{Float64}(undef, 4, KF._BOUNCE_SCRATCH_MAX_TSPL_PTS + 1)
+        KF._checkin_bounce_scratch!(16, 2, false, big_b)
+        @test isempty(KF._BOUNCE_SCRATCH_POOL)
+
+        KF.reset_caches!()
+        @test isempty(KF._BOUNCE_SCRATCH_POOL) && isempty(KF._PITCH_SCALAR_SCRATCH_POOL) && isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
+        @test KF._BOUNCE_SCRATCH_HITS[] == 0 && KF._TSPL_4CH_HITS[] == 0 && KF._PITCH_SCRATCH_HITS[] == 0
+    end
 end

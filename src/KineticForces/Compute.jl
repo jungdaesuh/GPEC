@@ -79,8 +79,13 @@ function integrate_psi_quadgk(
     wdfac::Float64, divxfac::Float64, electron::Bool,
     method::String, equil, intr::KineticForcesInternal, ctrl::KineticForcesControl,
     kinetic_profiles::Equilibrium.KineticProfileSplines;
-    psi_min::Float64=0.0, psi_max::Float64=1.0, axis_psi_c::Float64=0.0
+    psi_min::Float64=0.0, psi_max::Float64=1.0, axis_psi_c::Float64=0.0,
+    _surface_cache::Union{Nothing,_SurfaceBounceCache}=nothing
 )
+    if _surface_cache !== nothing && _surface_cache.equil_ref !== equil
+        throw(ArgumentError("_SurfaceBounceCache belongs to a different PlasmaEquilibrium instance"))
+    end
+
     is_matrix_method = occursin("mm", method)
     mpert = intr.mpert
 
@@ -129,7 +134,7 @@ function integrate_psi_quadgk(
             surfaces = Vector{TorqueSurface}(undef, nc)
             Threads.@threads :greedy for j in 1:nc
                 surfaces[j] = _torque_surface(Float64(x[idx[j]]), zi, mi, electron, method, equil, intr, kinetic_profiles;
-                    need_matrices=is_matrix_method, n, nl, wdfac, divxfac)
+                    need_matrices=is_matrix_method, n, nl, wdfac, divxfac, _surface_cache)
             end
 
             harm_vals = Matrix{ComplexF64}(undef, nharm, nc)
@@ -353,7 +358,8 @@ toroidal mode numbers and assembling block-diagonal kinetic matrices for the mat
 function compute_torque_all_methods!(state::KineticForcesState, intr::KineticForcesInternal,
     ctrl::KineticForcesControl, equil,
     kinetic_profiles::Equilibrium.KineticProfileSplines;
-    axis_psi_c::Float64=0.0, z::Int=main_ion(equil)[1], m::Int=main_ion(equil)[2], electron::Bool=ctrl.electron)
+    axis_psi_c::Float64=0.0, z::Int=main_ion(equil)[1], m::Int=main_ion(equil)[2], electron::Bool=ctrl.electron,
+    _surface_cache::Union{Nothing,_SurfaceBounceCache}=nothing)
 
     for entry in METHOD_REGISTRY
         getfield(ctrl, entry.flag) || continue
@@ -395,7 +401,8 @@ function compute_torque_all_methods!(state::KineticForcesState, intr::KineticFor
                 n, ctrl.bounce_harmonic_max, z, m,
                 ctrl.magnetic_drift_factor, ctrl.divxi_factor, electron,
                 method, equil, intr, ctrl, kinetic_profiles;
-                psi_min=ctrl.psilims[1], psi_max=ctrl.psilims[2], axis_psi_c=axis_psi_c)
+                psi_min=ctrl.psilims[1], psi_max=ctrl.psilims[2], axis_psi_c=axis_psi_c,
+                _surface_cache=_surface_cache)
 
             total_torque += result.total
             psi_nsteps_total += result.psi_nsteps
@@ -487,9 +494,11 @@ function kinetic_torque(pe::PerturbedEquilibrium.PerturbedEquilibriumState, ctrl
         return KineticForcesResult(total, Pair{String,KineticForcesState}[], axis_psi_c, pe, ctrl)
     end
     per_species = Pair{String,KineticForcesState}[]
+    surf_cache = length(species) > 1 ? _SurfaceBounceCache(equil) : nothing
     for sp in species
         state = KineticForcesState()
-        compute_torque_all_methods!(state, kf_intr, ctrl, equil, sp.profiles; axis_psi_c, z=sp.z, m=sp.m, electron=sp.electron)
+        compute_torque_all_methods!(state, kf_intr, ctrl, equil, sp.profiles;
+            axis_psi_c, z=sp.z, m=sp.m, electron=sp.electron, _surface_cache=surf_cache)
         push!(per_species, String(sp.label) => state)
     end
     return KineticForcesResult(combine_species_states(last.(per_species)), per_species, axis_psi_c, pe, ctrl)
