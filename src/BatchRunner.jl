@@ -99,7 +99,7 @@ mutable struct _Worker
     log_io::IO
 end
 
-const _DEFAULT_HEAP_SIZE_HINT = "2.0G"
+const _DEFAULT_HEAP_SIZE_HINT = "1.5G"
 const _FULL_GC_RSS_THRESHOLD_MIB = 1536.0
 
 function _probe_c_symbol(sym::Symbol)::Ptr{Cvoid}
@@ -175,7 +175,7 @@ function _schedule_order(tasks::AbstractVector{BatchTask}, n_active::Int)::Vecto
     return order
 end
 
-# Resolve heap_size_hint: nothing -> default ("2.0G"), "" / "none" / :none -> no flag.
+# Resolve heap_size_hint: nothing -> default ("1.5G"), "" / "none" / :none -> no flag.
 function _resolve_heap_size_hint(heap_size_hint::Union{Nothing,Symbol,AbstractString})::Union{Nothing,String}
     heap_size_hint === nothing && return _DEFAULT_HEAP_SIZE_HINT
     if heap_size_hint isa Symbol
@@ -321,7 +321,7 @@ function _run_task(req)
     if isempty(modes)
         out_dir !== nothing && _apply_output!(inputs, out_dir, "gpec.h5")
         res = GPEC.main_from_inputs(inputs, eq_config, additional, deck, "batch";
-            write_output=write_output)
+            write_output=write_output, _store_solution=write_output, _retain_mats=write_output)
         return _metrics(res)
     end
 
@@ -360,7 +360,8 @@ function _run_task(req)
         ffs["nn"] = n
         out_dir !== nothing && _apply_output!(inputs_n, out_dir, "gpec_n$(n).h5")
         res = GPEC.main_from_inputs(inputs_n, eq_config, additional, deck, "batch";
-            write_output=write_output, equil=shared_eq, local_stability=shared_ls)
+            write_output=write_output, equil=shared_eq, local_stability=shared_ls,
+            _store_solution=write_output, _retain_mats=write_output)
         if shared_eq !== nothing && res.equil === shared_eq
             shared_ls = res.local_stability
         end
@@ -789,7 +790,7 @@ Each worker is launched with `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`,
 `MKL_NUM_THREADS` and `BLIS_NUM_THREADS` set to `blas_threads`, with `-t
 threads_per_worker`, and with default glibc allocator bounds (`MALLOC_MMAP_THRESHOLD_=131072`
 and `MALLOC_ARENA_MAX=2`, preserving any caller environment overrides). `heap_size_hint` sets
-Julia's `--heap-size-hint` flag on each worker: `nothing` (the default) applies `"2.0G"`, a
+Julia's `--heap-size-hint` flag on each worker: `nothing` (the default) applies `"1.5G"`, a
 non-empty size string overrides it, and `""`, `"none"`, or `:none` omits the flag. When more
 than one worker is active, tasks are dispatched in static longest-processing-time (LPT) order
 with deterministic index tie-breaking while results are always returned in the original input

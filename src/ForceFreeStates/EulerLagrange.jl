@@ -257,8 +257,11 @@ function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::
     verbose::Bool=intr.verbose)
 
     return Utilities.with_blas_threads(1) do
-        # Start small and grow geometrically; kinetic runs never write ca_l/ca_r.
-        init_steps = min(ctrl.algorithm.numsteps_init, 256)
+        # Pre-size storage closer to expected step count to avoid repeated doubling copies;
+        # kinetic runs never write ca_l/ca_r.
+        msing_est = max(intr.msing, intr.kmsing)
+        est_steps = div(300 + 250 * msing_est, max(ctrl.algorithm.save_interval, 1))
+        init_steps = min(ctrl.algorithm.numsteps_init, max(256, est_steps))
         init_unorms = min(ctrl.algorithm.numunorms_init, 32)
         msing_alloc = ctrl.kinetic !== nothing ? 0 : intr.msing
         odet = OdeState(intr.numpert_total, init_steps, init_unorms, msing_alloc)
@@ -271,8 +274,9 @@ function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::
             @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" equil.profiles.q_spline(odet.psifac)))"
         end
 
+        integrator_ref = Ref{Any}(nothing)
         for chunk in chunks
-            integrate_el_region!(odet, ctrl, equil, mats, intr, chunk)
+            integrate_el_region!(odet, ctrl, equil, mats, intr, chunk, integrator_ref)
             if verbose
                 @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" odet.q)),  steps = $(odet.total_steps)"
             end
@@ -296,7 +300,7 @@ function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::
         if verbose
             @info "Evaluating fixed-boundary stability criterion"
         end
-        odet.nzero = evaluate_stability_criterion!(odet, equil.profiles)
+        odet.nzero = evaluate_stability_criterion!(odet, equil.profiles; npert=intr.npert)
 
         # Undo Gaussian reduction to get true solution vectors
         transform_u!(odet, intr)
@@ -702,12 +706,63 @@ function solve_el(prob, rtol; callback=COLUMN_ABSTOL_CALLBACK, save_everystep::B
     return sol
 end
 
+# Concrete parameter box for Forward Vern9 pooling via `reinit!`, avoiding per-chunk
+# callback closures and allowing `FullSpecialize` reuse across inter-surface segments.
+mutable struct _ForwardOdeParams{E<:Equilibrium.PlasmaEquilibrium,M<:MatrixSplines}
+    ctrl::ForceFreeStatesControl
+    equil::E
+    mats::M
+    intr::ForceFreeStatesInternal
+    odet::OdeState
+    q_start::Float64
+    q_end::Float64
+    q_range::Float64
+    steps_in_segment::Int
+end
+
+function _forward_el_der!(du::Array{ComplexF64,3}, u::Array{ComplexF64,3}, p::_ForwardOdeParams, psieval::Float64)
+    p.odet.q = el_derivatives!(du, u, p.ctrl.kinetic !== nothing, p.equil, p.mats, p.intr, psieval, p.odet.spline_hint, p.odet.mats_hint)
+    return nothing
+end
+
+function _forward_segment_callback!(integrator)
+    p = integrator.p::_ForwardOdeParams
+    odet = p.odet
+    ctrl = p.ctrl
+    intr = p.intr
+
+    odet.total_steps += 1
+    p.steps_in_segment += 1
+
+    compute_solution_norms!(integrator.u, odet, ctrl, intr, false)
+    column_abstol!(integrator.opts.abstol, integrator.u, integrator.opts.reltol)
+
+    # Fraction of the chunk's q-range stored densely at each end; the first step is always saved.
+    near_q_frac = 0.05
+    near_start = abs(odet.q - p.q_start) < near_q_frac * p.q_range || p.steps_in_segment == 1
+    near_end = abs(odet.q - p.q_end) < near_q_frac * p.q_range
+    # Always save in the edge scan region so findmax_dW_edge! has dense q coverage.
+    in_edge_scan = ctrl.dW_edge_scan_start < intr.psilim && integrator.t >= ctrl.dW_edge_scan_start
+
+    if near_start || near_end || (odet.total_steps % ctrl.algorithm.save_interval == 0) || in_edge_scan
+        # q at the accepted point, not the last internal Runge-Kutta stage
+        odet.q = p.equil.profiles.q_spline(integrator.t; hint=odet.spline_hint)
+        store_ode_data!(odet, integrator.t, integrator.u)
+    end
+    return nothing
+end
+
+const _FORWARD_SEGMENT_CALLBACK = DiscreteCallback((u, t, integrator) -> true, _forward_segment_callback!; save_positions=(false, false))
+const _FORWARD_REINIT_HITS = Threads.Atomic{Int}(0)
+_reset_forward_reinit_hits!() = (_FORWARD_REINIT_HITS[] = 0)
+
 """
-    integrate_el_region!(odet, ctrl, equil, mats, intr, chunk)
+    integrate_el_region!(odet, ctrl, equil, mats, intr, chunk[, integrator_ref])
 
 Integrate the Euler-Lagrange equations over `chunk`, applying Gaussian reduction and storing steps
 in `odet` from a per-step callback. Steps are stored densely near both chunk ends (in q), in the
-edge-scan band, and every `save_interval` steps otherwise.
+edge-scan band, and every `save_interval` steps otherwise. When `integrator_ref` is supplied, the
+Vern9 integrator is initialized on the first chunk and reused via `reinit!` across later chunks.
 """
 function integrate_el_region!(
     odet::OdeState,
@@ -715,45 +770,47 @@ function integrate_el_region!(
     equil::Equilibrium.PlasmaEquilibrium,
     mats::MatrixSplines,
     intr::ForceFreeStatesInternal,
-    chunk::IntegrationChunk
+    chunk::IntegrationChunk,
+    integrator_ref::Union{Nothing,Base.RefValue{Any}}=nothing
 )
-
-    # Fraction of the chunk's q-range stored densely at each end
-    near_q_frac = 0.05
-
     q_start = equil.profiles.q_spline(chunk.psi_start)
     q_end = equil.profiles.q_spline(chunk.psi_end)
     q_range = abs(q_end - q_start)
+    rtol = ctrl.algorithm.eulerlagrange_tolerance
+    tspan = (chunk.psi_start, chunk.psi_end)
 
-    steps_in_segment = Ref(0)
-
-    function segment_callback!(integrator)
-        ctrl, _, _, intr, odet, chunk = integrator.p
-
-        odet.total_steps += 1
-        steps_in_segment[] += 1
-
-        compute_solution_norms!(integrator.u, odet, ctrl, intr, false)
-        column_abstol!(integrator.opts.abstol, integrator.u, integrator.opts.reltol)
-
-        # The first step is always saved, even when q_range ≈ 0
-        near_start = abs(odet.q - q_start) < near_q_frac * q_range || steps_in_segment[] == 1
-        near_end = abs(odet.q - q_end) < near_q_frac * q_range
-        # Always save in the edge scan region so findmax_dW_edge! has dense q coverage.
-        in_edge_scan = ctrl.dW_edge_scan_start < intr.psilim && integrator.t >= ctrl.dW_edge_scan_start
-
-        if near_start || near_end || (odet.total_steps % ctrl.algorithm.save_interval == 0) || in_edge_scan
-            # q at the accepted point, not the last internal Runge-Kutta stage
-            odet.q = equil.profiles.q_spline(integrator.t; hint=odet.spline_hint)
-            store_ode_data!(odet, integrator.t, integrator.u)
-        end
+    integ = integrator_ref === nothing ? nothing : integrator_ref[]
+    can_reuse = integ !== nothing && integ.p isa _ForwardOdeParams &&
+        integ.p.ctrl === ctrl && integ.p.equil === equil &&
+        integ.p.mats === mats && integ.p.intr === intr && integ.p.odet === odet
+    if !can_reuse
+        params = _ForwardOdeParams(ctrl, equil, mats, intr, odet, q_start, q_end, q_range, 0)
+        prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
+            _forward_el_der!, copy(odet.u), tspan, params)
+        integ = init(prob, Vern9(); reltol=rtol, abstol=column_abstol(prob.u0, rtol),
+            callback=_FORWARD_SEGMENT_CALLBACK, save_everystep=false, dense=false, save_end=true)
+        integrator_ref === nothing || (integrator_ref[] = integ)
+    else
+        p = integ.p::_ForwardOdeParams
+        p.q_start = q_start
+        p.q_end = q_end
+        p.q_range = q_range
+        p.steps_in_segment = 0
+        # Refresh dtmax and per-column abstol before reinit!(reset_dt=true) selects the initial step.
+        integ.opts.dtmax = tspan[2] - tspan[1]
+        column_abstol!(integ.opts.abstol, odet.u, rtol)
+        integ.opts.reltol = rtol
+        reinit!(integ, odet.u; t0=tspan[1], tf=tspan[2], erase_sol=true, reset_dt=true)
+        Threads.atomic_add!(_FORWARD_REINIT_HITS, 1)
     end
 
-    cb = DiscreteCallback((u, t, integrator) -> true, segment_callback!)
-    prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
-        sing_der!, odet.u, (chunk.psi_start, chunk.psi_end), (ctrl, equil, mats, intr, odet, chunk))
-    rtol = ctrl.algorithm.eulerlagrange_tolerance
-    sol = solve_el(prob, rtol; callback=cb)
+    solve!(integ)
+    sol = integ.sol
+    SciMLBase.successful_retcode(sol) ||
+        error(
+            "Euler-Lagrange integration aborted at ψ = $(@sprintf("%.6f", sol.t[end])) before ψ = $(@sprintf("%.6f", tspan[2])) " *
+            "(retcode $(sol.retcode)). Loosen eulerlagrange_tolerance or refine the ψ grid; for kinetic runs, lower kinetic_factor."
+        )
 
     # Always store the final (pre-crossing or edge) state
     if odet.step == 1 || odet.psi_store[odet.step-1] != sol.t[end]
@@ -1189,9 +1246,129 @@ caller's interval-search accelerators, so concurrent callers just pass their own
     return q
 end
 
+# Return true iff square matrix `A` of size `(mpert*npert, mpert*npert)` has exact zero off-blocks
+# across its `npert` toroidal diagonal blocks. Used to guard axisymmetric multi-n block shortcuts.
+function _is_block_diagonal(A::AbstractMatrix{ComplexF64}, mpert::Int, npert::Int)::Bool
+    N = size(A, 1)
+    (npert > 1 && N == size(A, 2) && N == mpert * npert) || return false
+    @inbounds for jb in 1:npert
+        j1 = (jb - 1) * mpert + 1
+        j2 = jb * mpert
+        for j in j1:j2
+            for i in 1:(j1-1)
+                iszero(A[i, j]) || return false
+            end
+            for i in (j2+1):N
+                iszero(A[i, j]) || return false
+            end
+        end
+    end
+    return true
+end
+
+# Compute only du1 = d(u1)/dψ for the ideal system using caller-supplied scratch, skipping
+# G_spline evaluation and both du2 BLAS products. Bit-exact with the first half of `el_derivatives!`.
+function _el_du1_ideal_scratch!(
+    du1::AbstractMatrix{ComplexF64},
+    u1::AbstractMatrix{ComplexF64},
+    u2::AbstractMatrix{ComplexF64},
+    equil::Equilibrium.PlasmaEquilibrium,
+    mats::MatrixSplines,
+    intr::ModeSpace,
+    psieval::Float64,
+    spline_hint::Base.RefValue{Int},
+    mats_hint::Base.RefValue{Int},
+    singfac_vec::Vector{Float64},
+    fmat_lower::Matrix{ComplexF64},
+    kmat::Matrix{ComplexF64}
+)
+    q = equil.profiles.q_spline(psieval; hint=spline_hint)
+    idx = 1
+    @inbounds for n in intr.nlow:intr.nhigh, m in intr.mlow:intr.mhigh
+        singfac_vec[idx] = inv(m - n * q)
+        idx += 1
+    end
+
+    mats.ideal.F_spline_lower(vec(fmat_lower), psieval; hint=mats_hint)
+    mats.ideal.K_spline(vec(kmat), psieval; hint=mats_hint)
+
+    du1 .= u2 .* singfac_vec
+    mul!(du1, kmat, u1, -1.0, 1.0)
+    _solve_cholesky_lower!(fmat_lower, du1)
+    du1 .*= singfac_vec
+    return q
+end
+
+# Compute only du1 = d(u1)/dψ (ideal or kinetic), skipping G_spline / adjoint kinetic splines and
+# du2 BLAS work. Bit-exact with the first half of `el_derivatives!`.
+@with_pool pool function _el_du1!(
+    du1::AbstractMatrix{ComplexF64},
+    u1::AbstractMatrix{ComplexF64},
+    u2::AbstractMatrix{ComplexF64},
+    kinetic::Bool,
+    equil::Equilibrium.PlasmaEquilibrium,
+    mats::MatrixSplines,
+    intr::ModeSpace,
+    psieval::Float64,
+    spline_hint::Base.RefValue{Int},
+    mats_hint::Base.RefValue{Int}
+)
+    Npert = intr.numpert_total
+    if !kinetic
+        singfac_vec = acquire!(pool, Float64, Npert)
+        fmat_lower = acquire!(pool, ComplexF64, Npert, Npert)
+        kmat = similar!(pool, fmat_lower)
+        return _el_du1_ideal_scratch!(du1, u1, u2, equil, mats, intr, psieval,
+            spline_hint, mats_hint, singfac_vec, fmat_lower, kmat)
+    end
+
+    kin = mats.kinetic
+    kin === nothing && error("_el_du1! called with kinetic=true but mats carries no kinetic matrices")
+    q = equil.profiles.q_spline(psieval; hint=spline_hint)
+    singfac_direct = acquire!(pool, Float64, Npert)
+    idx = 1
+    @inbounds for n in intr.nlow:intr.nhigh, m in intr.mlow:intr.mhigh
+        singfac_direct[idx] = m - n * q
+        idx += 1
+    end
+
+    fbar = acquire!(pool, ComplexF64, Npert, Npert)
+    kmat = similar!(pool, fbar)
+    f0mat = similar!(pool, fbar)
+    pmat_kin = similar!(pool, fbar)
+    paat_kin = similar!(pool, fbar)
+    kkmat_kin = similar!(pool, fbar)
+    r1mat_kin = similar!(pool, fbar)
+    r2mat_kin = similar!(pool, fbar)
+
+    kin.F0_spline(vec(f0mat), psieval; hint=mats_hint)
+    kin.P_spline(vec(pmat_kin), psieval; hint=mats_hint)
+    kin.P_spline_adj(vec(paat_kin), psieval; hint=mats_hint)
+    kin.Kk_spline(vec(kkmat_kin), psieval; hint=mats_hint)
+    kin.R1_spline(vec(r1mat_kin), psieval; hint=mats_hint)
+    kin.R2_spline(vec(r2mat_kin), psieval; hint=mats_hint)
+
+    @inbounds for j in 1:Npert
+        q2 = singfac_direct[j]
+        for i in 1:Npert
+            q1 = singfac_direct[i]
+            fbar[i, j] = q1 * f0mat[i, j] * q2 - q1 * pmat_kin[i, j] -
+                         conj(paat_kin[j, i]) * q2 + r1mat_kin[i, j]
+            kmat[i, j] = q1 * kkmat_kin[i, j] + r2mat_kin[i, j]
+        end
+    end
+
+    du1 .= u2
+    mul!(du1, kmat, u1, -1.0, 1.0)
+    _, ipiv, _ = LAPACK.getrf!(fbar)
+    LAPACK.getrs!('N', fbar, ipiv, du1)
+    return q
+end
+
 # Single-threaded BLAS kernel of `compute_node_xi_s!` with caller-supplied scratch matrices.
 # Callers already inside `Utilities.with_blas_threads(1)` (including multi-threaded radial loops)
-# invoke this directly to avoid per-node LBT queries and share task-local scratch.
+# invoke this directly to avoid per-node LBT queries and share task-local scratch. When `npert > 1`
+# and A/B/C are block-diagonal in n, executes per M×M toroidal block.
 function _compute_node_xi_s_singlethread!(
     xi_s::AbstractMatrix{ComplexF64},
     du1::AbstractMatrix{ComplexF64},
@@ -1202,7 +1379,8 @@ function _compute_node_xi_s_singlethread!(
     bmat::Matrix{ComplexF64},
     cmat::Matrix{ComplexF64};
     kinetic::Bool=false,
-    hint::Base.RefValue{Int}=Ref(1)
+    hint::Base.RefValue{Int}=Ref(1),
+    npert::Int=1
 )
     # The kinetic A is non-Hermitian, hence LU below instead of Cholesky
     active_mats = kinetic ? mats.kinetic : mats.ideal
@@ -1210,6 +1388,36 @@ function _compute_node_xi_s_singlethread!(
     active_mats.A_spline(vec(amat), psieval; hint=hint)
     active_mats.B_spline(vec(bmat), psieval; hint=hint)
     active_mats.C_spline(vec(cmat), psieval; hint=hint)
+
+    N = size(u1, 1)
+    mpert = (npert > 1 && N % npert == 0) ? N ÷ npert : N
+    if npert > 1 && N == mpert * npert &&
+       _is_block_diagonal(amat, mpert, npert) &&
+       _is_block_diagonal(bmat, mpert, npert) &&
+       _is_block_diagonal(cmat, mpert, npert)
+        block_rhs = size(u1, 2) == N && _is_block_diagonal(u1, mpert, npert) && _is_block_diagonal(du1, mpert, npert)
+        block_rhs && fill!(xi_s, zero(ComplexF64))
+        for ib in 1:npert
+            r = ((ib - 1) * mpert + 1):(ib * mpert)
+            ab = @view amat[r, r]
+            bb = @view bmat[r, r]
+            cb = @view cmat[r, r]
+            xb = block_rhs ? @view(xi_s[r, r]) : @view(xi_s[r, :])
+            db = block_rhs ? @view(du1[r, r]) : @view(du1[r, :])
+            ub = block_rhs ? @view(u1[r, r]) : @view(u1[r, :])
+            mul!(xb, bb, db)
+            mul!(xb, cb, ub, 1.0, 1.0)
+            xb .*= -1
+            if kinetic
+                _, ipiv, _ = LAPACK.getrf!(ab)
+                LAPACK.getrs!('N', ab, ipiv, xb)
+            else
+                LAPACK.potrf!('U', ab)
+                LAPACK.potrs!('U', ab, xb)
+            end
+        end
+        return xi_s
+    end
 
     # Form the right-hand side first, then solve A·xi_s = rhs once.
     mul!(xi_s, bmat, du1)
@@ -1227,20 +1435,23 @@ function _compute_node_xi_s_singlethread!(
 end
 
 """
-    compute_node_xi_s!(xi_s, du1, u1, mats, psieval; kinetic=false, hint=Ref(1))
+    compute_node_xi_s!(xi_s, du1, u1, mats, psieval; kinetic=false, hint=Ref(1), npert=1)
 
 Evaluate Ξ_s = -A⁻¹(B·Ξ′_ψ + C·Ξ_ψ) [Glasser Phys. Plasmas 2016 112506 Eq. 18] at `psieval` into
 `xi_s`. `du1` and `u1` are the Ξ′_ψ and Ξ_ψ blocks at that ψ (an `el_derivatives!` result and its input).
-With `kinetic=true` the non-Hermitian kinetic A is used.
+With `kinetic=true` the non-Hermitian kinetic A is used. Passing `npert > 1` enables per-n block
+execution when `A`, `B`, `C` are axisymmetric block-diagonal.
 """
 @with_pool pool function compute_node_xi_s!(xi_s::AbstractMatrix{ComplexF64}, du1::AbstractMatrix{ComplexF64},
-    u1::AbstractMatrix{ComplexF64}, mats::MatrixSplines, psieval::Float64; kinetic::Bool=false, hint::Base.RefValue{Int}=Ref(1))
+    u1::AbstractMatrix{ComplexF64}, mats::MatrixSplines, psieval::Float64;
+    kinetic::Bool=false, hint::Base.RefValue{Int}=Ref(1), npert::Int=1)
 
     return Utilities.with_blas_threads(1) do
         Npert = size(u1, 1)
         amat = acquire!(pool, ComplexF64, Npert, Npert)
         bmat = similar!(pool, amat)
         cmat = similar!(pool, amat)
-        return _compute_node_xi_s_singlethread!(xi_s, du1, u1, mats, psieval, amat, bmat, cmat; kinetic=kinetic, hint=hint)
+        return _compute_node_xi_s_singlethread!(xi_s, du1, u1, mats, psieval, amat, bmat, cmat;
+            kinetic=kinetic, hint=hint, npert=npert)
     end
 end

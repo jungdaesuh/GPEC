@@ -374,49 +374,85 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
     # Keep per-column `mul!` (`zgemv`/`zhemv`) rather than batched `zgemm`/`zhemm` for the
     # `ff_lower` and `k'` sums: a 1e-16 BLAS-3 vs BLAS-2 FMA shift in `m0mat`/`vmat` is amplified
     # by ~1e7× across near-singular resonant quadrature and adaptive Vern9 crossings (cf. `sing_matvec!`).
-    # Reordering `j` outside `isol`, eliminating the identity `v` multiplies, and using in-place
-    # `_solve_cholesky_lower!` remain bit-exact (0.0 ULP) while removing the allocating `\` solves.
-    tmp_vec = acquire!(pool, ComplexF64, Npert)
+    # `f0_lower`, `ff_lower`, `k`, and `g_lower` are strictly block-diagonal across toroidal blocks `1:npert`
+    # by construction above, so each block solves on its own M×M slice and 2M active columns.
+    mpert = intr.mpert
+    npert = intr.npert
+    tmp_vec = acquire!(pool, ComplexF64, mpert)
+    tmp_al_buf = acquire!(pool, ComplexF64, min(Npert, mpert + 6))
 
     # 0ᵗʰ order: x¹₀ = F₀⁻¹(v² - K₀ v¹) = F₀⁻¹([-K₀  I_N])
+    # Keep full `_solve_cholesky_lower!` on `f0_lower` (only sing_order+1 calls total) so
+    # ill-conditioned multi-n resonant crossings stay bit-exact with the dense N×N Cholesky solve.
     x1_0 = @view x[:, :, 1, 1]
-    @views x1_0[:, 1:Npert] .= .-k[:, :, 1]
-    @inbounds for ipert in 1:Npert
-        x1_0[ipert, Npert+ipert] = one(ComplexF64)
+    for ib in 1:npert
+        r = ((ib - 1) * mpert + 1):(ib * mpert)
+        @views x1_0[r, r] .= .-k[r, r, 1]
+        @inbounds for idx in r
+            x1_0[idx, Npert + idx] = one(ComplexF64)
+        end
     end
     _solve_cholesky_lower!(f0_lower, x1_0)
 
     # Higher-order: ∑Fⱼx¹ₙ₋ⱼ = -Kₙv¹ → x¹ₙ = F₀⁻¹(-∑Fⱼx¹ₙ₋ⱼ - Kₙv¹)
+    # Pad each block slice to 4-element alignment (0–3 zero entries in x) so zhemv stays bit-exact.
     for i in 1:sing_order
         x1_i = @view x[:, :, 1, i+1]
-        for j in 1:i
-            Hff = Hermitian(@view(ff_lower[:, :, j+1]), :L)
-            for isol in 1:(2*Npert)
-                @views mul!(tmp_vec, Hff, x[:, isol, 1, i-j+1])
-                @views x1_i[:, isol] .-= tmp_vec
+        for ib in 1:npert
+            r = ((ib - 1) * mpert + 1):(ib * mpert)
+            r_hi = (Npert + (ib - 1) * mpert + 1):(Npert + ib * mpert)
+            r0 = 1 + ((first(r) - 1) & ~3)
+            r1 = min(Npert, last(r) + ((4 - (last(r) % 4)) % 4))
+            r_al = r0:r1
+            off = first(r) - r0
+            tmp_al = @view tmp_al_buf[1:length(r_al)]
+            tmp_r = @view tmp_al[(off + 1):(off + mpert)]
+            for j in 1:i
+                Hff = Hermitian(@view(ff_lower[r_al, r_al, j+1]), :L)
+                for isol in r
+                    @views mul!(tmp_al, Hff, x[r_al, isol, 1, i-j+1])
+                    @views x1_i[r, isol] .-= tmp_r
+                end
+                for isol in r_hi
+                    @views mul!(tmp_al, Hff, x[r_al, isol, 1, i-j+1])
+                    @views x1_i[r, isol] .-= tmp_r
+                end
             end
+            @views x1_i[r, r] .-= k[r, r, i+1]
         end
-        @views x1_i[:, 1:Npert] .-= k[:, :, i+1]
         _solve_cholesky_lower!(f0_lower, x1_i)
     end
 
     # Solve x²ₙ = Gₙv¹ + ∑Kⱼ^† x¹ₙ₋ⱼ at each order (g_lower is nonzero only for i <= 3).
+    # Pad each block's reduction range to 4-element alignment (only 0–3 zero entries in x) so
+    # zgemv reduction trees remain bit-identical to full N×N across odd mpert values.
     for i in 0:sing_order
         x2_i = @view x[:, :, 2, i+1]
-        for j in 0:i
-            Kadj = adjoint(@view(k[:, :, j+1]))
-            for isol in 1:(2*Npert)
-                @views mul!(tmp_vec, Kadj, x[:, isol, 1, i-j+1])
-                @views x2_i[:, isol] .+= tmp_vec
+        for ib in 1:npert
+            r = ((ib - 1) * mpert + 1):(ib * mpert)
+            r_hi = (Npert + (ib - 1) * mpert + 1):(Npert + ib * mpert)
+            k0 = 1 + ((first(r) - 1) & ~3)
+            k1 = min(Npert, last(r) + ((4 - (last(r) % 4)) % 4))
+            k_al = k0:k1
+            for j in 0:i
+                Kadj = adjoint(@view(k[k_al, r, j+1]))
+                for isol in r
+                    @views mul!(tmp_vec, Kadj, x[k_al, isol, 1, i-j+1])
+                    @views x2_i[r, isol] .+= tmp_vec
+                end
+                for isol in r_hi
+                    @views mul!(tmp_vec, Kadj, x[k_al, isol, 1, i-j+1])
+                    @views x2_i[r, isol] .+= tmp_vec
+                end
             end
-        end
-        if i <= 3
-            @inbounds for col in 1:Npert
-                x2_i[col, col] += real(g_lower[col, col, i+1])
-                for row in (col+1):Npert
-                    gij = g_lower[row, col, i+1]
-                    x2_i[row, col] += gij
-                    x2_i[col, row] += conj(gij)
+            if i <= 3
+                @inbounds for col in r
+                    x2_i[col, col] += real(g_lower[col, col, i+1])
+                    for row in (col+1):(ib*mpert)
+                        gij = g_lower[row, col, i+1]
+                        x2_i[row, col] += gij
+                        x2_i[col, row] += conj(gij)
+                    end
                 end
             end
         end
@@ -430,24 +466,50 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
     n2 = vec([i + j * intr.numpert_total for j in 0:1, i in n1])
 
     j = 0
-    # S⁻¹LS part (Glasser 2023 Eq. 39): order k of L feeds z^k (RLR), z^(k+1/2) (RLA, ALR), z^(k+1) (ALA)
-    @inbounds for i in 0:sing_order
-        for h in 1:2
-            for c in r2, r in r1
-                mmat[r, c, h, j+1] = x[r, c, h, i+1]
+    # S⁻¹LS part (Glasser 2023 Eq. 39): order k of L feeds z^k (RLR), z^(k+1/2) (RLA, ALR), z^(k+1) (ALA).
+    # Only scatter within matching toroidal blocks since x is zero off-block.
+    if npert == 1
+        @inbounds for i in 0:sing_order
+            for h in 1:2
+                for c in r2, r in r1
+                    mmat[r, c, h, j+1] = x[r, c, h, i+1]
+                end
+                for c in n2, r in r1
+                    mmat[r, c, h, j+2] = x[r, c, h, i+1]
+                end
+                for c in r2, r in n1
+                    mmat[r, c, h, j+2] = x[r, c, h, i+1]
+                end
+                for c in n2, r in n1
+                    mmat[r, c, h, j+3] = x[r, c, h, i+1]
+                end
             end
-            for c in n2, r in r1
-                mmat[r, c, h, j+2] = x[r, c, h, i+1]
-            end
-            for c in r2, r in n1
-                mmat[r, c, h, j+2] = x[r, c, h, i+1]
-            end
-            for c in n2, r in n1
-                mmat[r, c, h, j+3] = x[r, c, h, i+1]
-            end
+            j += 2
         end
-        # Half-power index steps by 2 per order
-        j += 2
+    else
+        @inbounds for i in 0:sing_order
+            for h in 1:2
+                for c in r2
+                    cb = div((c <= Npert ? c : c - Npert) - 1, mpert)
+                    for r in r1
+                        div(r - 1, mpert) == cb && (mmat[r, c, h, j+1] = x[r, c, h, i+1])
+                    end
+                    for r in n1
+                        div(r - 1, mpert) == cb && (mmat[r, c, h, j+2] = x[r, c, h, i+1])
+                    end
+                end
+                for c in n2
+                    cb = div((c <= Npert ? c : c - Npert) - 1, mpert)
+                    for r in r1
+                        div(r - 1, mpert) == cb && (mmat[r, c, h, j+2] = x[r, c, h, i+1])
+                    end
+                    for r in n1
+                        div(r - 1, mpert) == cb && (mmat[r, c, h, j+3] = x[r, c, h, i+1])
+                    end
+                end
+            end
+            j += 2
+        end
     end
     # Shearing term -zS⁻¹S' = 0.5 [R, 0; 0, -R] at zeroth order (Glasser 2023 Eqs. 25, 28)
     for i in eachindex(r1)
@@ -487,15 +549,27 @@ Solve for order `k` of the power series `vmat` (Glasser 2016 Eq. 47). Port of Fo
 )
 
     tmp_arr = zeros!(pool, ComplexF64, size(vmat)[1:3])
-    # Compute ∑Mₗvₖ₋ₗ
-    for l in 1:k
-        @views sing_matmul!(tmp_arr, mmat[:, :, :, l+1], vmat[:, :, :, k-l+1])
-        @views vmat[:, :, :, k+1] .+= tmp_arr
+    Npert = intr.numpert_total
+    mpert = intr.mpert
+    npert = intr.npert
+    # Compute ∑Mₗvₖ₋ₗ; when npert > 1 both mmat and vmat are block-diagonal in n by construction.
+    if npert > 1 && Npert == mpert * npert
+        for l in 1:k
+            @views _sing_matmul_blockdiag!(tmp_arr, mmat[:, :, :, l+1], vmat[:, :, :, k-l+1], mpert, npert)
+            @views vmat[:, :, :, k+1] .+= tmp_arr
+        end
+    else
+        for l in 1:k
+            @views sing_matmul!(tmp_arr, mmat[:, :, :, l+1], vmat[:, :, :, k-l+1])
+            @views vmat[:, :, :, k+1] .+= tmp_arr
+        end
     end
 
     a = zeros!(pool, ComplexF64, 2, 2)
-    for isol in 1:(2*intr.numpert_total)
+    for isol in 1:(2*Npert)
+        col_blk = npert > 1 ? div((isol <= Npert ? isol : isol - Npert) - 1, mpert) : 0
         for i in eachindex(r1)
+            npert > 1 && div(r1[i] - 1, mpert) != col_blk && continue
             # Fortran sing_solve: a(i,i) = m0mat(i,i) - sig*(k/2 + power(isol))
             @views m0mat_block = m0mat[(2*(i-1)+1):(2*i), (2*(i-1)+1):(2*i)]
             a .= m0mat_block
@@ -510,10 +584,69 @@ Solve for order `k` of the power series `vmat` (Glasser 2016 Eq. 47). Port of Fo
         end
         # Fortran sing_solve: vmat(n1,isol,:,k) *= sig/(power(isol)+k/2)
         scale = sig / (power[isol] + k / 2.0)
-        @inbounds for idx in n1, j in 1:2
-            vmat[idx, isol, j, k+1] *= scale
+        if npert == 1
+            @inbounds for idx in n1, j in 1:2
+                vmat[idx, isol, j, k+1] *= scale
+            end
+        else
+            @inbounds for idx in n1
+                div(idx - 1, mpert) == col_blk || continue
+                vmat[idx, isol, 1, k+1] *= scale
+                vmat[idx, isol, 2, k+1] *= scale
+            end
         end
     end
+end
+
+# Block-diagonal toroidal-mode specialization of `sing_matmul!` preserving exact j-outer zgemv
+# accumulation per M×M block when both operands are axisymmetric block-diagonal across `1:npert`.
+@with_pool pool function _sing_matmul_blockdiag!(
+    out::AbstractArray{ComplexF64,3},
+    a::AbstractArray{ComplexF64,3},
+    b::AbstractArray{ComplexF64,3},
+    mpert::Int,
+    npert::Int
+)
+    N = mpert * npert
+    ncols = size(b, 2)
+    if size(a, 1) != N || size(a, 2) != 2 * N || size(b, 1) != N || (ncols != N && ncols != 2 * N)
+        return sing_matmul!(out, a, b)
+    end
+    has_hi = ncols == 2 * N
+    fill!(out, zero(ComplexF64))
+    # Pad each block slice to 4-element alignment (0–3 zero entries in b) so per-column zgemv
+    # preserves exact bit-level parity with dense N×N `sing_matmul!` across resonant crossings.
+    tmp_buf = acquire!(pool, ComplexF64, min(N, mpert + 6))
+    @views for ib in 1:npert
+        r = ((ib - 1) * mpert + 1):(ib * mpert)
+        r_hi = (N + (ib - 1) * mpert + 1):(N + ib * mpert)
+        r0 = 1 + ((first(r) - 1) & ~3)
+        r1 = min(N, last(r) + ((4 - (last(r) % 4)) % 4))
+        r_al = r0:r1
+        r_al_hi = (N + r0):(N + r1)
+        off = first(r) - r0
+        tmp = tmp_buf[1:length(r_al)]
+        tmp_r = tmp[(off + 1):(off + mpert)]
+        for j in 1:2
+            a1 = a[r_al, r_al, j]
+            a2 = a[r_al, r_al_hi, j]
+            for i in r
+                mul!(tmp, a1, b[r_al, i, 1])
+                out[r, i, j] .+= tmp_r
+                mul!(tmp, a2, b[r_al, i, 2])
+                out[r, i, j] .+= tmp_r
+            end
+            if has_hi
+                for i in r_hi
+                    mul!(tmp, a1, b[r_al, i, 1])
+                    out[r, i, j] .+= tmp_r
+                    mul!(tmp, a2, b[r_al, i, 2])
+                    out[r, i, j] .+= tmp_r
+                end
+            end
+        end
+    end
+    return out
 end
 
 """
@@ -752,7 +885,8 @@ a 1e-16 change into ~1e-3 in Δ′.
 """
 function sing_matvec!(matvec::AbstractMatrix{ComplexF64}, kmat::Matrix{ComplexF64}, gmat::Matrix{ComplexF64},
     d1::Vector{ComplexF64}, tmp::Vector{ComplexF64}, sfvec::Vector{Float64}, mats::MatrixSplines,
-    intr::ForceFreeStatesInternal, psi::Float64, q::Float64, ua::AbstractArray{ComplexF64,3}, dua::AbstractArray{ComplexF64,3})
+    intr::ForceFreeStatesInternal, psi::Float64, q::Float64, ua::AbstractArray{ComplexF64,3}, dua::AbstractArray{ComplexF64,3};
+    hint::Base.RefValue{Int}=mats._hint)
 
     N = intr.numpert_total
     msol = size(ua, 2)
@@ -764,8 +898,8 @@ function sing_matvec!(matvec::AbstractMatrix{ComplexF64}, kmat::Matrix{ComplexF6
         sfvec[idx] = mm - q * nn
     end
 
-    mats.ideal.K_spline(vec(kmat), psi; hint=mats._hint)
-    mats.ideal.G_spline(vec(gmat), psi; hint=mats._hint)
+    mats.ideal.K_spline(vec(kmat), psi; hint=hint)
+    mats.ideal.G_spline(vec(gmat), psi; hint=hint)
     kdag = adjoint(kmat)
 
     for isol in 1:msol
@@ -788,21 +922,22 @@ Asymptotic expansion coefficients `ca` of `u` in the basis `ua` (Glasser 2016 Eq
   - `u::Array{ComplexF64,3}`: Current solution matrix, shape (numpert_total, numpert_total, 2)
   - `ua::Array{ComplexF64,3}`: Asymptotic solution matrix, shape (numpert_total, 2·numpert_total, 2)
 """
-function sing_get_ca(u::Array{ComplexF64,3}, ua::Array{ComplexF64,3}, intr::ForceFreeStatesInternal)
+@with_pool pool function sing_get_ca(u::Array{ComplexF64,3}, ua::Array{ComplexF64,3}, intr::ForceFreeStatesInternal)
+    N = intr.numpert_total
+    ca = zeros(ComplexF64, N, N, 2)
 
-    temp1 = zeros(ComplexF64, 2 * intr.numpert_total, 2 * intr.numpert_total)
-    temp1[1:intr.numpert_total, :] .= ua[:, :, 1]
-    temp1[(intr.numpert_total+1):(2*intr.numpert_total), :] .= ua[:, :, 2]
+    temp1 = acquire!(pool, ComplexF64, 2N, 2N)
+    @views temp1[1:N, :] .= ua[:, :, 1]
+    @views temp1[(N+1):(2N), :] .= ua[:, :, 2]
 
-    temp2 = zeros(ComplexF64, 2 * intr.numpert_total, intr.numpert_total)
-    temp2[1:intr.numpert_total, :] .= u[:, :, 1]
-    temp2[(intr.numpert_total+1):(2*intr.numpert_total), :] .= u[:, :, 2]
+    temp2 = acquire!(pool, ComplexF64, 2N, N)
+    @views temp2[1:N, :] .= u[:, :, 1]
+    @views temp2[(N+1):(2N), :] .= u[:, :, 2]
 
-    temp2 .= lu!(temp1) \ temp2
+    ldiv!(lu!(temp1), temp2)
 
-    ca = zeros(ComplexF64, intr.numpert_total, intr.numpert_total, 2)
-    @views ca[:, :, 1] .= temp2[1:intr.numpert_total, :]
-    @views ca[:, :, 2] .= temp2[(intr.numpert_total+1):(2*intr.numpert_total), :]
+    @views ca[:, :, 1] .= temp2[1:N, :]
+    @views ca[:, :, 2] .= temp2[(N+1):(2N), :]
 
     return ca
 end

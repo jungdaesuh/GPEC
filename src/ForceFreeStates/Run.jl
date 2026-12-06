@@ -51,7 +51,9 @@ function run_force_free_states(
     mats,
     intr::ForceFreeStatesInternal,
     metric;
-    cut_solution::Bool=false
+    cut_solution::Bool=false,
+    _store_solution::Bool=true,
+    _retain_mats::Bool=true
 )
     nstring = _mode_range_label(intr)
 
@@ -86,7 +88,7 @@ function run_force_free_states(
                 @info "Computing free boundary energies ($wall_desc)"
             end
             free_energies = free_run(odet, ctrl, equil, mats, intr)
-            normalize_eigenfunctions!(odet, free_energies.wt, equil.psio)
+            _store_solution && normalize_eigenfunctions!(odet, free_energies.wt, equil.psio)
             if real(free_energies.et[1]) < 0
                 if intr.verbose
                     @warn "Free-boundary mode unstable for n = $nstring"
@@ -105,7 +107,7 @@ function run_force_free_states(
                 warn_unresolved_surfaces(riccati.bases, intr.sing[1:intr.msing], ctrl.algorithm.eulerlagrange_tolerance)
                 delta_prime, coefficients = compute_delta_prime_matrix(intr, riccati.propagators, riccati.chunks, riccati.columns.axis_state;
                     wv=free_energies.wv, wp=free_energies.wp, psio=equil.psio, extended_precision=ctrl.algorithm.extended_precision_bvp)
-                if coefficients !== nothing
+                if coefficients !== nothing && _store_solution
                     basis = outer_solution_basis(coefficients, riccati.propagators, riccati.chunks, riccati.columns, riccati.bases,
                         intr.sing, equil, mats, ModeIndices(intr), crossing_fill_fractions(ctrl))
                 end
@@ -114,7 +116,8 @@ function run_force_free_states(
     end
 
     # Publish the solve: from here on the downstream stages read the result, never `intr`.
-    result = build_result(_integrator_symbol(ctrl.algorithm), ctrl, equil, intr, metric, mats, odet, free_energies, gal_data, delta_prime, basis)
+    result = build_result(_integrator_symbol(ctrl.algorithm), ctrl, equil, intr, metric, mats, odet, free_energies, gal_data, delta_prime, basis;
+        _store_solution=_store_solution, _retain_mats=_retain_mats)
 
     return result
 end

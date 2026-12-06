@@ -1136,3 +1136,171 @@ end
     FFS.compute_node_xi_s!(ref_xis, @view(dxi_m[:, 1, :]), @view(xi_m[:, 1, :]), mats, psi_grid[1])
     @test prof_one.xi_s_store[:, :, 1] == ref_xis
 end
+
+@testset "Multi-n block-diagonal kernels, Forward Vern9 pooling, and FixedBoundaryStability guards" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    rng = Random.MersenneTwister(20261209)
+
+    ex = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example")
+    inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+    equil = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+        GeneralizedPerturbedEquilibrium.equilibrium_config(inputs, ex),
+        GeneralizedPerturbedEquilibrium.analytic_config(inputs))
+    intr2 = FFS.ForceFreeStatesInternal(; mlow=-6, mhigh=12, mpert=19, nlow=1, nhigh=2, npert=2, numpert_total=38)
+    metric2 = FFS.make_metric(equil, intr2.mpert)
+    mats2 = FFS.build_matrix_splines(equil, intr2, metric2; need_primitives=false, need_abc=true, need_f_gal=false)
+    N = intr2.numpert_total
+    M = intr2.mpert
+
+    # Pick a nonresonant flux surface.
+    psi = 0.0
+    for cand in range(0.2, 0.9; length=141)
+        qc = equil.profiles.q_spline(cand)
+        if all(abs(m - n * qc) > 1e-3 for n in intr2.nlow:intr2.nhigh, m in intr2.mlow:intr2.mhigh)
+            psi = cand
+            break
+        end
+    end
+    @test psi > 0
+
+    @testset "compute_node_xi_s! multi-n block-diagonal and dense RHS parity" begin
+        u1_blk = zeros(ComplexF64, N, N)
+        du1_blk = zeros(ComplexF64, N, N)
+        for ib in 1:2
+            r = ((ib - 1) * M + 1):(ib * M)
+            u1_blk[r, r] .= randn(rng, ComplexF64, M, M)
+            du1_blk[r, r] .= randn(rng, ComplexF64, M, M)
+        end
+        xi_ref = zeros(ComplexF64, N, N)
+        xi_blk = zeros(ComplexF64, N, N)
+        FFS.compute_node_xi_s!(xi_ref, du1_blk, u1_blk, mats2, psi; npert=1)
+        FFS.compute_node_xi_s!(xi_blk, du1_blk, u1_blk, mats2, psi; npert=2)
+        @test norm(xi_blk - xi_ref) / norm(xi_ref) < 1e-14
+        @test iszero(xi_blk[1:M, (M+1):N]) && iszero(xi_blk[(M+1):N, 1:M])
+
+        # Dense RHS (off-block nonzeros): must match full dense reference without dropping off-blocks.
+        u1_dense = randn(rng, ComplexF64, N, N)
+        du1_dense = randn(rng, ComplexF64, N, N)
+        FFS.compute_node_xi_s!(xi_ref, du1_dense, u1_dense, mats2, psi; npert=1)
+        FFS.compute_node_xi_s!(xi_blk, du1_dense, u1_dense, mats2, psi; npert=2)
+        @test norm(xi_blk - xi_ref) / norm(xi_ref) < 1e-14
+    end
+
+    @testset "_el_du1! bit-exact parity with el_derivatives! first half" begin
+        u = randn(rng, ComplexF64, N, N, 2)
+        du_full = zeros(ComplexF64, N, N, 2)
+        du1_only = zeros(ComplexF64, N, N)
+        q_full = FFS.el_derivatives!(du_full, u, false, equil, mats2, intr2, psi, Ref(1), Ref(1))
+        q_only = FFS._el_du1!(du1_only, @view(u[:, :, 1]), @view(u[:, :, 2]), false,
+            equil, mats2, intr2, psi, Ref(1), Ref(1))
+        @test q_only == q_full
+        @test du1_only == du_full[:, :, 1]
+    end
+
+    @testset "FixedBoundaryStability block-diagonal, off-block fallback guard, reduced skip-LU, and 0-alloc zheevr" begin
+        # Block-diagonal Hermitian U1 * U2^{-1} state: npert=2 matches npert=1 to < 1e-13.
+        u_blk = zeros(ComplexF64, N, N, 2)
+        for ib in 1:2
+            r = ((ib - 1) * M + 1):(ib * M)
+            A = randn(rng, ComplexF64, M, M)
+            H = 0.5 * (A + A') + (ib == 1 ? 0.25 : 2.5) * I
+            B = randn(rng, ComplexF64, M, M) + 3.0 * I
+            u_blk[r, r, 1] .= H * B
+            u_blk[r, r, 2] .= B
+        end
+        val_ref, nh_ref = FFS.compute_smallest_eigenvalue(u_blk; npert=1)
+        val_blk, nh_blk = FFS.compute_smallest_eigenvalue(u_blk; npert=2)
+        @test abs(val_blk - val_ref) / max(abs(val_ref), 1.0) < 1e-13
+        @test nh_blk == nh_ref
+
+        # Reduced (S, I) state: reduced=true skips lu!(I) and matches reduced=false to < 1e-14.
+        u_red = zeros(ComplexF64, N, N, 2)
+        u_red[:, :, 1] .= u_blk[:, :, 1] / u_blk[:, :, 2]
+        u_red[:, :, 2] .= Matrix{ComplexF64}(I, N, N)
+        val_r0, _ = FFS.compute_smallest_eigenvalue(u_red; npert=2, reduced=false)
+        val_r1, _ = FFS.compute_smallest_eigenvalue(u_red; npert=2, reduced=true)
+        @test abs(val_r1 - val_r0) / max(abs(val_r0), 1.0) < 1e-14
+
+        # Non-zero off-block coupling guard: if off-block entries are non-zero, npert=2 MUST fall back
+        # to full N×N zheevr rather than ignoring the off-diagonal blocks.
+        u_coupled = zeros(ComplexF64, N, N, 2)
+        for i in 1:N
+            u_coupled[i, i, 1] = 2.0
+            u_coupled[i, i, 2] = 1.0
+        end
+        # Strong off-block coupling shifts full smallest eigenvalue from 2.0 to 2.0 - 1.5 = 0.5.
+        u_coupled[1, M + 1, 1] = 1.5
+        u_coupled[M + 1, 1, 1] = 1.5
+        val_c_ref, _ = FFS.compute_smallest_eigenvalue(u_coupled; npert=1)
+        val_c_got, _ = FFS.compute_smallest_eigenvalue(u_coupled; npert=2)
+        @test abs(val_c_ref - 0.5) < 1e-13
+        @test abs(val_c_got - val_c_ref) < 1e-13
+
+        # Reusable _SyevrWorkspace runs zero-allocation.
+        ws = FFS._SyevrWorkspace(M)
+        H_mat = randn(rng, ComplexF64, M, M)
+        H_mat = 0.5 * (H_mat + H_mat')
+        H_tmp = copy(H_mat)
+        function _measure_zheevr_alloc(A, A0, w)
+            copyto!(A, A0)
+            ev0 = GeneralizedPerturbedEquilibrium.ForceFreeStates._zheevr_min_abs_eigval!(A, w)
+            copyto!(A, A0)
+            return ev0, (@allocated GeneralizedPerturbedEquilibrium.ForceFreeStates._zheevr_min_abs_eigval!(A, w))
+        end
+        ev, zheevr_bytes = _measure_zheevr_alloc(H_tmp, H_mat, ws)
+        @test isfinite(ev)
+        @test zheevr_bytes == 0
+
+        # Non-finite entries strictly in the lower triangle must throw ArgumentError (matching baseline
+        # hermitianpart! + eigvals!), never silently return a finite eigenvalue from the upper triangle.
+        for bad_u1 in (ComplexF64[1.0 0.0; Inf 1.0], ComplexF64[0.0 0.0; NaN 0.0],
+                       ComplexF64[1.0 0.0; -Inf 1.0], ComplexF64[1.0 0.0; ComplexF64(0.0, NaN) 1.0])
+            u_bad = zeros(ComplexF64, 2, 2, 2)
+            u_bad[:, :, 1] .= bad_u1
+            u_bad[1, 1, 2] = 1.0
+            u_bad[2, 2, 2] = 1.0
+            @test_throws ArgumentError FFS.compute_smallest_eigenvalue(u_bad; npert=1, reduced=true)
+            @test_throws ArgumentError FFS.compute_smallest_eigenvalue(u_bad; npert=1, reduced=false)
+        end
+        u_bad_blk = zeros(ComplexF64, 4, 4, 2)
+        for i in 1:4
+            u_bad_blk[i, i, 1] = 1.0
+            u_bad_blk[i, i, 2] = 1.0
+        end
+        u_bad_blk[4, 3, 1] = Inf
+        @test_throws ArgumentError FFS.compute_smallest_eigenvalue(u_bad_blk; npert=2, reduced=true)
+        @test_throws ArgumentError FFS.compute_smallest_eigenvalue(u_bad_blk; npert=2, reduced=false)
+    end
+
+    @testset "Asymptotics _sing_matmul_blockdiag! and multi-n block-diagonal parity" begin
+        a = zeros(ComplexF64, N, 2N, 2)
+        b = zeros(ComplexF64, N, N, 2)
+        for ib in 1:2
+            r = ((ib - 1) * M + 1):(ib * M)
+            a[r, r, 1] .= randn(rng, ComplexF64, M, M)
+            a[r, r .+ N, 1] .= randn(rng, ComplexF64, M, M)
+            a[r, r, 2] .= randn(rng, ComplexF64, M, M)
+            a[r, r .+ N, 2] .= randn(rng, ComplexF64, M, M)
+            b[r, r, 1] .= randn(rng, ComplexF64, M, M)
+            b[r, r, 2] .= randn(rng, ComplexF64, M, M)
+        end
+        out_ref = zeros(ComplexF64, N, N, 2)
+        out_blk = zeros(ComplexF64, N, N, 2)
+        FFS.sing_matmul!(out_ref, a, b)
+        FFS._sing_matmul_blockdiag!(out_blk, a, b, M, 2)
+        @test norm(out_blk - out_ref) / norm(out_ref) < 1e-14
+        @test iszero(out_blk[1:M, (M+1):N, :]) && iszero(out_blk[(M+1):N, 1:M, :])
+    end
+
+    @testset "Forward Vern9 integrator pooling activates reinit! across segments" begin
+        prob = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            equil; GeneralizedPerturbedEquilibrium.force_balance_keywords(inputs, ex)...)
+        ctrl, intr, eq_p, _, mats = GeneralizedPerturbedEquilibrium._prepare_solve(
+            prob, GeneralizedPerturbedEquilibrium.force_balance_algorithm(inputs))
+        @test intr.msing >= 1
+        FFS._reset_forward_reinit_hits!()
+        odet, _ = FFS.forward_eulerlagrange_integration(ctrl, eq_p, mats, intr)
+        @test FFS._FORWARD_REINIT_HITS[] >= intr.msing
+        @test odet.step > 0 && isfinite(odet.crit_store[end])
+    end
+end

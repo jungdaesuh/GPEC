@@ -449,4 +449,103 @@ include("display_check.jl")
             end
         end
     end
+
+    @testset "internal slimming kwargs preserve types, scalar parity, and downstream gating" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+
+        # Forward solve: slimming skips solution materialization and spline retention while keeping
+        # concrete ForceFreeStatesResult{...,MatrixSplines} types and exact scalar energies.
+        inputs = TOML.parsefile(joinpath(template, "gpec.toml"))
+        eq = GPEC.Equilibrium.PlasmaEquilibrium(GPEC.equilibrium_config(inputs, template), GPEC.analytic_config(inputs))
+        prob = ForceBalanceProblem(eq; GPEC.force_balance_keywords(inputs, template)...)
+        alg_fwd = GPEC.force_balance_algorithm(inputs)
+
+        full_fwd = solve(prob, alg_fwd; verbose=false)
+        slim_fwd = solve(prob, alg_fwd; verbose=false, _store_solution=false, _retain_mats=false)
+        @test full_fwd.solution !== nothing
+        @test slim_fwd isa FFS.ForceFreeStatesResult
+        @test typeof(slim_fwd) === typeof(full_fwd)
+        @test slim_fwd.mats isa FFS.MatrixSplines
+        @test slim_fwd.solution === nothing
+        @test slim_fwd.free_boundary.et == full_fwd.free_boundary.et
+        @test slim_fwd.wp == full_fwd.wp
+        @test slim_fwd.diagnostics.nzero == full_fwd.diagnostics.nzero
+
+        # Riccati solve: slimming skips solution & outer_solution_basis while keeping exact Δ′ and energies.
+        ric_inputs = deepcopy(inputs)
+        ric_inputs["ForceFreeStates"]["integrator"] = "Riccati"
+        ric_inputs["Riccati"] = delete!(pop!(ric_inputs, "Forward"), "renorm_threshold")
+        alg_ric = GPEC.force_balance_algorithm(ric_inputs)
+        full_ric = solve(prob, alg_ric; verbose=false)
+        slim_ric = solve(prob, alg_ric; verbose=false, _store_solution=false, _retain_mats=false)
+        @test full_ric.solution !== nothing && full_ric.basis !== nothing
+        @test typeof(slim_ric) === typeof(full_ric)
+        @test slim_ric.solution === nothing && slim_ric.basis === nothing
+        @test slim_ric.free_boundary.et == full_ric.free_boundary.et
+        @test slim_ric.delta_prime.matrix == full_ric.delta_prime.matrix
+
+        # main_from_inputs gating: slimming applies ONLY when write_output=false and no downstream stage runs.
+        mktempdir() do dir
+            _stage_deck(dir, template)
+            inp_plain, eq_plain, add_plain = GPEC.build_inputs_from_toml(dir)
+            ret_slim = GPEC.main_from_inputs(inp_plain, eq_plain, add_plain, dir, "test";
+                write_output=false, _store_solution=false, _retain_mats=false)
+            @test ret_slim.ffs.solution === nothing
+            @test ret_slim.ffs.free_boundary.et == full_fwd.free_boundary.et
+
+            # write_output=true overrides slimming so HDF5 writers always receive complete state.
+            ret_out = GPEC.main_from_inputs(inp_plain, eq_plain, add_plain, dir, "test";
+                write_output=true, _store_solution=false, _retain_mats=false)
+            @test ret_out.ffs.solution !== nothing
+            @test !iszero(ret_out.ffs.solution.du_store)
+        end
+
+        # Downstream [PerturbedEquilibrium] forces full solution + mats even when write_output=false
+        # and slimming kwargs are passed.
+        mktempdir() do dir
+            _stage_deck(dir, joinpath(@__DIR__, "test_data", "regression_tj_ideal_example");
+                extra_sections=Dict{String,Any}(
+                    "ForcingTerms" => Dict{String,Any}(
+                        "forcing_data_file" => "forcing.dat",
+                        "forcing_data_format" => "ascii"),
+                    "PerturbedEquilibrium" => Dict{String,Any}(
+                        "compute_singular_coupling" => true)))
+            cp(joinpath(@__DIR__, "..", "examples", "TJ_ideal_example", "forcing.dat"),
+                joinpath(dir, "forcing.dat"))
+            inp_pe, eq_pe, add_pe = GPEC.build_inputs_from_toml(dir)
+            deck_pe = GPEC.parse_deck(inp_pe, dir)
+            @test GPEC._deck_requires_ffs_state(deck_pe, false)
+            ret_pe = GPEC.main_from_inputs(inp_pe, eq_pe, add_pe, dir, "test";
+                write_output=false, _store_solution=false, _retain_mats=false)
+            @test ret_pe.ffs.solution !== nothing
+            @test ret_pe.pe !== nothing
+            @test !isempty(ret_pe.pe.response.permeability)
+            @test !isempty(ret_pe.pe.resonant_area_weighted_field)
+        end
+
+        # Downstream [Match] also forces full solution + mats when write_output=false.
+        mktempdir() do dir
+            _stage_deck(dir, joinpath(@__DIR__, "..", "examples", "LAR_ideal_match_test"))
+            inp_match, eq_match, add_match = GPEC.build_inputs_from_toml(dir)
+            deck_match = GPEC.parse_deck(inp_match, dir)
+            @test GPEC._deck_requires_ffs_state(deck_match, false)
+            ret_match = GPEC.main_from_inputs(inp_match, eq_match, add_match, dir, "test";
+                write_output=false, _store_solution=false, _retain_mats=false)
+            @test ret_match.match !== nothing
+            @test ret_match.ffs.solution !== nothing
+        end
+
+        # Unit check for every downstream stage flag in _deck_requires_ffs_state.
+        plain_deck = GPEC.parse_deck(inputs, template)
+        @test !GPEC._deck_requires_ffs_state(plain_deck, false)
+        @test GPEC._deck_requires_ffs_state(plain_deck, true)
+        for field in (:match, :perturbed_equilibrium, :kinetic_forces, :error_fields, :tearing)
+            fake_deck = merge(
+                (; match=nothing, perturbed_equilibrium=nothing, kinetic_forces=nothing,
+                    error_fields=nothing, tearing=nothing),
+                NamedTuple{(field,)}((:present,))
+            )
+            @test GPEC._deck_requires_ffs_state(fake_deck, false)
+        end
+    end
 end

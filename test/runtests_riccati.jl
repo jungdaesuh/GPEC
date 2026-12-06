@@ -361,4 +361,67 @@ end
         end
     end
 
+    @testset "Riccati on-the-fly stability criterion matches full reduced u_store reference" begin
+        # Compare _evaluate_riccati_stability_criterion! (computed directly from chunk propagators
+        # without writing (S, I) to u_store) against the full store_propagated!(reduce=true) +
+        # evaluate_stability_criterion! reference.
+        ctrl_s, intr_s, equil_s, _, mats_s = prepared_solovev(; fixture="regression_solovev_ideal_example")
+        odet_ref = FFS._initialize_parallel_odet(ctrl_s, equil_s, mats_s, intr_s)
+        chunks = FFS.balance_integration_chunks(
+            FFS.chunk_el_integration_bounds(odet_ref, ctrl_s, intr_s; bidirectional=true), ctrl_s, intr_s)
+        bases = FFS.asymptotic_bases(chunks, ctrl_s, equil_s, mats_s, intr_s)
+        props = FFS.chunk_propagators(chunks, bases, ctrl_s.algorithm.eulerlagrange_tolerance,
+            equil_s, mats_s, FFS.ModeIndices(intr_s))
+
+        cols_ref = FFS._assemble_propagators_serially!(odet_ref, props, chunks, ctrl_s, equil_s, intr_s;
+            populate_u_store=:all)
+        nzero_ref = FFS.evaluate_stability_criterion!(odet_ref, equil_s.profiles; npert=intr_s.npert)
+
+        # Fresh OdeState with populate_u_store=:none and on-the-fly stability evaluation.
+        odet_otf = FFS._initialize_parallel_odet(ctrl_s, equil_s, mats_s, intr_s)
+        cols_otf = FFS._assemble_propagators_serially!(odet_otf, props, chunks, ctrl_s, equil_s, intr_s;
+            populate_u_store=:none)
+        nzero_otf = FFS._evaluate_riccati_stability_criterion!(odet_otf, props, cols_otf, equil_s.profiles;
+            npert=intr_s.npert)
+
+        @test nzero_otf == nzero_ref
+        @test length(odet_otf.crit_store) == length(odet_ref.crit_store)
+        @test maximum(abs.(odet_otf.crit_store .- odet_ref.crit_store) ./
+            max.(abs.(odet_ref.crit_store), 1e-30)) < 1e-14
+
+        # Synthetic zero-crossing test: verify on-the-fly midpoint confirmation counts genuine sign
+        # changes identically to evaluate_stability_criterion! on full u_store.
+        let N_syn = 2
+            I2 = Matrix{ComplexF64}(I, N_syn, N_syn)
+            S_pos = ComplexF64[1.0 0.0; 0.0 2.0]
+            S_neg = ComplexF64[-1.0 0.0; 0.0 2.0]
+            # 2-step propagator stepping from (S_pos, I) to (S_neg, I).
+            p1 = zeros(ComplexF64, N_syn, 2 * N_syn, 2)
+            p1[:, 1:N_syn, 1] .= S_pos
+            p1[:, 1:N_syn, 2] .= I2
+            p2 = zeros(ComplexF64, N_syn, 2 * N_syn, 2)
+            p2[:, 1:N_syn, 1] .= S_neg
+            p2[:, 1:N_syn, 2] .= I2
+            prop_syn = FFS.ChunkPropagator(p2, [0.2, 0.3], [p1, p2])
+            coeff_syn = [I2; zeros(ComplexF64, N_syn, N_syn)]
+            cols_syn = (; starts=[coeff_syn], stored=[[1, 2]], slots=[0, 2])
+
+            odet_syn_ref = FFS.OdeState(N_syn, 2, 1, 0)
+            odet_syn_ref.step = 2
+            odet_syn_ref.psi_store = [0.2, 0.3]
+            odet_syn_ref.u_store = Array{ComplexF64,4}(undef, N_syn, N_syn, 2, 2)
+            FFS.store_propagated!(odet_syn_ref.u_store, [prop_syn], [coeff_syn], [[1, 2]], [0, 2]; reduce=true)
+            nz_syn_ref = FFS.evaluate_stability_criterion!(odet_syn_ref, equil_s.profiles; npert=1)
+
+            odet_syn_otf = FFS.OdeState(N_syn, 2, 1, 0)
+            odet_syn_otf.step = 2
+            odet_syn_otf.psi_store = [0.2, 0.3]
+            nz_syn_otf = FFS._evaluate_riccati_stability_criterion!(odet_syn_otf, [prop_syn], cols_syn, equil_s.profiles;
+                npert=1)
+            @test nz_syn_ref == 1
+            @test nz_syn_otf == nz_syn_ref
+            @test odet_syn_otf.crit_store ≈ odet_syn_ref.crit_store rtol = 1e-14
+        end
+    end
+
 end

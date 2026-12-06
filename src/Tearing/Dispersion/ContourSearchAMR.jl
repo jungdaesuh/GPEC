@@ -105,7 +105,8 @@ end
               max_cells=10_000_000,
               max_cells_action=:error,
               snapshot_callback=nothing,
-              parallel=Threads.nthreads() > 1) -> AMRResult
+              parallel=Threads.nthreads() > 1,
+              initial_cache=nothing) -> AMRResult
 
 Adaptively refine a Q-plane scan of the residual `f(Q)`. Starting from an `nre0 × nim0` grid of cells
 over `Q_re_range × Q_im_range`, each of `passes` passes splits every cell whose corner residuals
@@ -123,6 +124,8 @@ one evaluation. The `AMRResult` holds the final cells and every unique Q/Δ eval
     each pass; the arguments are live references, so copy them to keep them
   - `parallel`       -- evaluate `f` with `Threads.@threads`; `f` must be thread-safe. The result does
     not depend on the thread count.
+  - `initial_cache`  -- optional pre-populated `Dict{ComplexF64,ComplexF64}` of previously evaluated
+    `Q => Δ` pairs (copied into the scan's cache without mutating the caller's dict).
 """
 function amr_scan(f, Q_re_range::NTuple{2,<:Real},
     Q_im_range::NTuple{2,<:Real};
@@ -130,7 +133,8 @@ function amr_scan(f, Q_re_range::NTuple{2,<:Real},
     max_cells::Integer=10_000_000,
     max_cells_action::Symbol=:error,
     snapshot_callback::Union{Nothing,Function}=nothing,
-    parallel::Bool=Threads.nthreads() > 1)
+    parallel::Bool=Threads.nthreads() > 1,
+    initial_cache::Union{Nothing,AbstractDict{ComplexF64,ComplexF64}}=nothing)
     nre0 >= 1 || throw(ArgumentError("amr_scan: nre0 must be ≥ 1"))
     nim0 >= 1 || throw(ArgumentError("amr_scan: nim0 must be ≥ 1"))
     passes >= 0 || throw(ArgumentError("amr_scan: passes must be ≥ 0"))
@@ -143,7 +147,7 @@ function amr_scan(f, Q_re_range::NTuple{2,<:Real},
     re_step = (re_hi - re_lo) / nre0
     im_step = (im_hi - im_lo) / nim0
 
-    cache = Dict{ComplexF64,ComplexF64}()
+    cache = initial_cache === nothing ? Dict{ComplexF64,ComplexF64}() : Dict{ComplexF64,ComplexF64}(initial_cache)
 
     # Coarse initial grid: evaluate all corners, then build cells from the cache.
     ncorners_x = nre0 + 1
@@ -423,7 +427,8 @@ function multi_box_amr_scan(f,
                 nre0=nre0, nim0=nim0, passes=passes,
                 max_cells=max_cells,
                 max_cells_action=max_cells_action,
-                parallel=parallel)
+                parallel=parallel,
+                initial_cache=box_cache)
             box_results[b_idx] = res
             append!(cells_aggregate, res.cells)
             for k in eachindex(res.Q)

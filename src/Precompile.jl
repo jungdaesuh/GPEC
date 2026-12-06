@@ -151,6 +151,7 @@ import Logging
     LocalStability.reset_caches!()
     Equilibrium._reset_direct_reinit_hits!()
     ForceFreeStates._reset_riccati_reinit_hits!()
+    ForceFreeStates._reset_forward_reinit_hits!()
     ForceFreeStates._reset_auto_equil_reuse_hits!()
     KineticForces._reset_bounce_scratch_hits!()
 end

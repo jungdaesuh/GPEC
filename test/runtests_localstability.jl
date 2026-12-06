@@ -453,6 +453,8 @@ end
         @test LS._BALLOONING_DIRECT_CUBIC_HITS[] == 0
         @test G.Equilibrium._DIRECT_REINIT_HITS[] == 0
         @test G.ForceFreeStates._RICCATI_REINIT_HITS[] == 0
+        @test G.ForceFreeStates._FORWARD_REINIT_HITS[] == 0
+        @test G.ForceFreeStates._AUTO_EQUIL_REUSE_HITS[] == 0
         @test G.KineticForces._BOUNCE_SCRATCH_HITS[] == 0
         @test G.KineticForces._TSPL_4CH_HITS[] == 0
         @test G.KineticForces._PITCH_SCRATCH_HITS[] == 0

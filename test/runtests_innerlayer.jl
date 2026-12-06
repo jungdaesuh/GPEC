@@ -125,6 +125,62 @@ end
         @test E' * E ≈ I(2) atol = 1e-10          # columns orthonormal
     end
 
+    @testset "Ray inner kernels are zero-allocation" begin
+        function _check_ray_kernel_allocs(pp, ::Type{D64}) where {D64}
+            Q = 5.0im
+            θ = angle(Q) / 4
+            eip = cis(θ)
+
+            M = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.ode_matrix(pp, Q, 1.5 * eip)
+            b_ode = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.ode_matrix(pp, Q, 1.5 * eip)
+            GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.ode_matrix(Complex{D64}, pp, Q, 1.5 * eip)
+            b_ode_d = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.ode_matrix(Complex{D64}, pp, Q, 1.5 * eip)
+
+            geev_ws = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._Geev6Workspace()
+            GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._eigvals6!(geev_ws, M)
+            b_geev = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._eigvals6!(geev_ws, M)
+
+            E0 = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.decaying_pair(pp, Q, θ, 20.0)
+            E_s = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,2,ComplexF64}(E0)
+            GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._rk4_decaying_pair(pp, Q, eip, 20.0, 0.5, 4, E_s)
+            b_rk4 = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._rk4_decaying_pair(pp, Q, eip, 20.0, 0.5, 4, E_s)
+
+            rws = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._RadauWorkspace(ComplexF64)
+            W_s = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,2,ComplexF64}(E0)
+            F_s = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,2,ComplexF64}(Matrix{ComplexF64}(I, 6, 2))
+            M1 = eip * GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.ode_matrix(pp, Q, 10.0 * eip)
+            M2 = eip * GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.ode_matrix(pp, Q, 9.95 * eip)
+            GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._radau_step_one!(rws, M1, M2, W_s, -0.05)
+            b_r1 = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._radau_step_one!(rws, M1, M2, W_s, -0.05)
+            GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._radau_step_pair!(rws, M1, M2, W_s, F_s, -0.05)
+            b_r2 = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._radau_step_pair!(rws, M1, M2, W_s, F_s, -0.05)
+
+            rws_d = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._RadauWorkspace(Complex{D64})
+            M1_d = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,6,Complex{D64}}(M1)
+            M2_d = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,6,Complex{D64}}(M2)
+            W_d = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,2,Complex{D64}}(E0)
+            GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._radau_step_one!(rws_d, M1_d, M2_d, W_d, -0.05)
+            b_r1d = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._radau_step_one!(rws_d, M1_d, M2_d, W_d, -0.05)
+            return (; b_ode, b_ode_d, b_geev, b_rk4, b_r1, b_r2, b_r1d)
+        end
+        a = _check_ray_kernel_allocs(p, GeneralizedPerturbedEquilibrium.InnerLayer.GGJ.Double64)
+        @test a.b_ode == 0
+        @test a.b_ode_d == 0
+        @test a.b_geev == 0
+        @test a.b_rk4 == 0
+        @test a.b_r1 == 0
+        @test a.b_r2 == 0
+        @test a.b_r1d == 0
+
+        # Singular 12×12 Radau matrix throws LinearAlgebra.SingularException for both ComplexF64 and Complex{Double64}.
+        for CT in (ComplexF64, Complex{GeneralizedPerturbedEquilibrium.InnerLayer.GGJ.Double64})
+            ws_s = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._RadauWorkspace(CT)
+            fill!(ws_s.Ablk, zero(CT))
+            B_s = zeros(CT, 12, 2)
+            @test_throws LinearAlgebra.SingularException GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._radau_lu_solve!(ws_s, B_s)
+        end
+    end
+
     @testset "profile diagnostics reconstruct finite fields" begin
         res = IL.solve_ray(p, 5.0im)
         prof = IL.solution_profile(res; npc=6)

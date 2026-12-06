@@ -227,133 +227,163 @@ function _compute_fkg_matrices(
     r3_flat = zeros(ComplexF64, mpsi, np^2)
     ga_flat = zeros(ComplexF64, mpsi, np^2)
 
-    # Each ψ writes its own row of the *_flat arrays; the only shared mutable is the
-    # bracket-search hint, one per thread. `:static` pins tasks so threadid() indexing is sound.
-    thread_hints = [Ref(1) for _ in 1:Threads.maxthreadid()]
+    # Worker computing FKG Schur complements over a contiguous ψ range with task-local scratch.
+    # Deduplicates the 10 linear solves per (ψ, n) down to 5 distinct solves against `amat_lu`
+    # (preserving exact `amat_lu \ b1mat` rounding so FKG splines stay bit-identical).
+    function _compute_fkg_range!(irange::UnitRange{Int})
+        hint = Ref(1)
+        amat_full = Matrix{ComplexF64}(undef, np, np)
+        bmat_full = Matrix{ComplexF64}(undef, np, np)
+        cmat_full = Matrix{ComplexF64}(undef, np, np)
+        dmat_full = Matrix{ComplexF64}(undef, np, np)
+        emat_full = Matrix{ComplexF64}(undef, np, np)
+        hmat_full = Matrix{ComplexF64}(undef, np, np)
+        fmat_prim_full = Matrix{ComplexF64}(undef, np, np)
 
-    Threads.@threads :static for ipsi in 1:mpsi
-        hint = thread_hints[Threads.threadid()]
-        psi = xs[ipsi]
+        amat_kin = Matrix{ComplexF64}(undef, mpert, mpert)
+        bmat_kin = Matrix{ComplexF64}(undef, mpert, mpert)
+        cmat_kin = Matrix{ComplexF64}(undef, mpert, mpert)
+        hmat_kin = Matrix{ComplexF64}(undef, mpert, mpert)
+        caat = Matrix{ComplexF64}(undef, mpert, mpert)
+        b1mat = Matrix{ComplexF64}(undef, mpert, mpert)
+        bkmat = Matrix{ComplexF64}(undef, mpert, mpert)
+        bkaat = Matrix{ComplexF64}(undef, mpert, mpert)
+        dmat = Matrix{ComplexF64}(undef, mpert, mpert)
+        emat = Matrix{ComplexF64}(undef, mpert, mpert)
+        fmat_prim = Matrix{ComplexF64}(undef, mpert, mpert)
+        amat_work = Matrix{ComplexF64}(undef, mpert, mpert)
+        inv_d = Matrix{ComplexF64}(undef, mpert, mpert)
+        inv_b1 = Matrix{ComplexF64}(undef, mpert, mpert)
+        inv_bk = Matrix{ComplexF64}(undef, mpert, mpert)
+        inv_ck = Matrix{ComplexF64}(undef, mpert, mpert)
+        aamat_temp = Matrix{ComplexF64}(undef, mpert, mpert)
+        kwmat = Array{ComplexF64,3}(undef, mpert, mpert, 6)
+        ktmat = Array{ComplexF64,3}(undef, mpert, mpert, 6)
 
-        # Evaluate ideal and kinetic matrices from splines (full np×np, block-diagonal in n)
-        amat_full = reshape(ideal.A_spline(psi; hint=hint), np, np)
-        bmat_full = reshape(ideal.B_spline(psi; hint=hint), np, np)
-        cmat_full = reshape(ideal.C_spline(psi; hint=hint), np, np)
-        dmat_full = reshape(ideal.D_spline_prim(psi; hint=hint), np, np)
-        emat_full = reshape(ideal.E_spline_prim(psi; hint=hint), np, np)
-        hmat_full = reshape(ideal.H_spline(psi; hint=hint), np, np)
-        fmat_prim_full = reshape(ideal.F_spline_prim(psi; hint=hint), np, np)
+        for ipsi in irange
+            psi = xs[ipsi]
 
-        kwmat_full = zeros(ComplexF64, np, np, 6)
-        ktmat_full = zeros(ComplexF64, np, np, 6)
-        for ic in 1:6
-            kwmat_full[:, :, ic] .= reshape(@view(kw_flat[ipsi, :, ic]), np, np)
-            ktmat_full[:, :, ic] .= reshape(@view(kt_flat[ipsi, :, ic]), np, np)
-        end
+            # Evaluate ideal matrices into task-local buffers (full np×np, block-diagonal in n).
+            ideal.A_spline(vec(amat_full), psi; hint=hint)
+            ideal.B_spline(vec(bmat_full), psi; hint=hint)
+            ideal.C_spline(vec(cmat_full), psi; hint=hint)
+            ideal.D_spline_prim(vec(dmat_full), psi; hint=hint)
+            ideal.E_spline_prim(vec(emat_full), psi; hint=hint)
+            ideal.H_spline(vec(hmat_full), psi; hint=hint)
+            ideal.F_spline_prim(vec(fmat_prim_full), psi; hint=hint)
 
-        # Process each n-block independently (matrices are block-diagonal in n)
-        for in_idx in 1:npert
-            n = intr.nlow + in_idx - 1
-            rng = ((in_idx-1)*mpert+1):(in_idx*mpert)
+            # Process each n-block independently (matrices are block-diagonal in n)
+            for in_idx in 1:npert
+                n = intr.nlow + in_idx - 1
+                off = (in_idx - 1) * mpert
+                rng = (off+1):(off+mpert)
 
-            # Extract n-block slices
-            amat = amat_full[rng, rng]
-            bmat = bmat_full[rng, rng]
-            cmat = cmat_full[rng, rng]
-            dmat = dmat_full[rng, rng]
-            emat = emat_full[rng, rng]
-            hmat = hmat_full[rng, rng]
-            fmat_prim = fmat_prim_full[rng, rng]
-            kwmat = zeros(ComplexF64, mpert, mpert, 6)
-            ktmat = zeros(ComplexF64, mpert, mpert, 6)
-            for ic in 1:6
-                kwmat[:, :, ic] .= kwmat_full[rng, rng, ic]
-                ktmat[:, :, ic] .= ktmat_full[rng, rng, ic]
-            end
+                @inbounds for j in 1:mpert
+                    jg = off + j
+                    col_offset = (jg - 1) * np
+                    for i in 1:mpert
+                        ig = off + i
+                        idx_flat = ig + col_offset
+                        dmat[i, j] = dmat_full[ig, jg]
+                        emat[i, j] = emat_full[ig, jg]
+                        fmat_prim[i, j] = fmat_prim_full[ig, jg]
+                        for ic in 1:6
+                            kwmat[i, j, ic] = kw_flat[ipsi, idx_flat, ic]
+                            ktmat[i, j, ic] = kt_flat[ipsi, idx_flat, ic]
+                        end
+                        kw1 = kwmat[i, j, 1]; kt1 = ktmat[i, j, 1]
+                        kw2 = kwmat[i, j, 2]; kt2 = ktmat[i, j, 2]
+                        kw3 = kwmat[i, j, 3]; kt3 = ktmat[i, j, 3]
+                        amat_kin[i, j] = amat_full[ig, jg] + kw1 + kt1
+                        bmat_kin[i, j] = bmat_full[ig, jg] + kw2 + kt2
+                        cmat_kin[i, j] = cmat_full[ig, jg] + kw3 + kt3
+                        hmat_kin[i, j] = hmat_full[ig, jg] + kwmat[i, j, 6] + ktmat[i, j, 6]
+                        caat[i, j] = cmat_kin[i, j] - 2 * kt3
+                        b1mat[i, j] = im * dmat[i, j]
+                    end
+                end
 
-            # Add kinetic contributions to ideal matrices
-            amat_kin = amat .+ kwmat[:, :, 1] .+ ktmat[:, :, 1]
-            bmat_kin = bmat .+ kwmat[:, :, 2] .+ ktmat[:, :, 2]
-            cmat_kin = cmat .+ kwmat[:, :, 3] .+ ktmat[:, :, 3]
-            hmat_kin = hmat .+ kwmat[:, :, 6] .+ ktmat[:, :, 6]
-            caat = cmat_kin .- 2 .* ktmat[:, :, 3]  # C† analog for non-Hermitian system
+                psio_over_n = equil.psio / n  # chi1/(2πn) = psio/n — toroidal flux per mode number
+                @inbounds for j in 1:mpert, i in 1:mpert
+                    s1 = kwmat[i, j, 1] + ktmat[i, j, 1]
+                    bkmat[i, j] = kwmat[i, j, 2] + ktmat[i, j, 2] + im * psio_over_n * s1
+                    bkaat[i, j] = kwmat[i, j, 2] - ktmat[i, j, 2] + im * psio_over_n * s1
+                end
 
-            # b1mat = i*D (Fortran convention)
-            b1mat = im .* dmat
+                # Single LU factorization of kinetic A matrix + 5 deduplicated linear solves (down from 10).
+                copyto!(amat_work, amat_kin)
+                amat_lu = lu!(amat_work)
+                copyto!(inv_d, dmat); ldiv!(amat_lu, inv_d)
+                copyto!(inv_b1, b1mat); ldiv!(amat_lu, inv_b1)
+                copyto!(inv_bk, bkmat); ldiv!(amat_lu, inv_bk)
+                copyto!(inv_ck, cmat_kin); ldiv!(amat_lu, inv_ck)
+                copyto!(aamat_temp, amat_kin); ldiv!(amat_lu', aamat_temp)
+                aamat = aamat_temp'                # = amat_kin^H · A_kin⁻¹
+                umat_diff = I - aamat
 
-            # LU factorization of kinetic A matrix (non-Hermitian)
-            amat_lu = lu(amat_kin)
+                f0mat = fmat_prim .- dmat' * inv_d
+                pmat_val = b1mat' * inv_bk
+                paat_val = (bkaat' * inv_b1 .- im * psio_over_n .* umat_diff * b1mat)'
 
-            # f0mat = F_prim - D†A_kin⁻¹D
-            temp1 = amat_lu \ dmat
-            f0mat = fmat_prim .- dmat' * temp1
+                temp1_r1 = @view(kwmat[:, :, 1]) .+ @view(ktmat[:, :, 1])
+                r1mat_val =
+                    @view(kwmat[:, :, 4]) .+ @view(ktmat[:, :, 4]) .-
+                    psio_over_n^2 .* temp1_r1' .+
+                    im * psio_over_n .* bkaat' .-
+                    im * psio_over_n .* aamat * bkmat .-
+                    bkaat' * inv_bk
 
-            # pmat
-            psio_over_n = equil.psio / n  # chi1/(2πn) = psio/n — toroidal flux per mode number
-            bkmat = kwmat[:, :, 2] .+ ktmat[:, :, 2] .+ im * psio_over_n .* (kwmat[:, :, 1] .+ ktmat[:, :, 1])
-            bkaat = kwmat[:, :, 2] .- ktmat[:, :, 2] .+ im * psio_over_n .* (kwmat[:, :, 1] .+ ktmat[:, :, 1])
-            temp2 = amat_lu \ bkmat
-            pmat_val = b1mat' * temp2
+                kkmat_val = emat .- b1mat' * inv_ck
+                kkaat_val = emat' .- caat' * inv_b1
 
-            # paat
-            temp2 = amat_lu \ b1mat
-            # aamat = amat_kin^H · A_kin⁻¹ (as Fortran sing.f); not the identity for non-Hermitian amat_kin.
-            aamat_temp = amat_lu' \ amat_kin      # = A_kin^{-H} · amat_kin
-            aamat = aamat_temp'                   # = amat_kin^H · A_kin⁻¹
-            umat_diff = I - aamat
-            paat_val = (bkaat' * temp2 .- im * psio_over_n .* umat_diff * b1mat)'
+                temp1_r2 = @view(kwmat[:, :, 5]) .+ @view(ktmat[:, :, 5]) .-
+                    im * psio_over_n .* (@view(kwmat[:, :, 3]) .+ @view(ktmat[:, :, 3]))
+                r2mat_val = temp1_r2 .+ im * psio_over_n .* umat_diff * cmat_kin .- bkaat' * inv_ck
 
-            # r1mat
-            temp1_r1 = kwmat[:, :, 1] .+ ktmat[:, :, 1]
-            temp2 = amat_lu \ bkmat
-            r1mat_val =
-                kwmat[:, :, 4] .+ ktmat[:, :, 4] .-
-                psio_over_n^2 .* temp1_r1' .+
-                im * psio_over_n .* bkaat' .-
-                im * psio_over_n .* aamat * bkmat .-
-                bkaat' * temp2
+                temp1_r3 = @view(kwmat[:, :, 5]) .- @view(ktmat[:, :, 5]) .-
+                    im * psio_over_n .* (@view(kwmat[:, :, 3]) .- @view(ktmat[:, :, 3]))
+                r3mat_val = temp1_r3' .- caat' * inv_bk
 
-            # kkmat
-            temp1 = amat_lu \ cmat_kin
-            kkmat_val = emat .- b1mat' * temp1
+                gaat_val = hmat_kin .- caat' * inv_ck
 
-            # kkaat
-            temp1 = amat_lu \ b1mat
-            kkaat_val = emat' .- caat' * temp1
-
-            # r2mat
-            temp1_r2 = kwmat[:, :, 5] .+ ktmat[:, :, 5] .- im * psio_over_n .* (kwmat[:, :, 3] .+ ktmat[:, :, 3])
-            temp2 = amat_lu \ cmat_kin
-            r2mat_val = temp1_r2 .+ im * psio_over_n .* umat_diff * cmat_kin .- bkaat' * temp2
-
-            # r3mat
-            temp1_r3 = kwmat[:, :, 5] .- ktmat[:, :, 5] .- im * psio_over_n .* (kwmat[:, :, 3] .- ktmat[:, :, 3])
-            temp2 = amat_lu \ bkmat
-            r3mat_val = temp1_r3' .- caat' * temp2
-
-            # gaat
-            temp2 = amat_lu \ cmat_kin
-            gaat_val = hmat_kin .- caat' * temp2
-
-            # Store n-block results into full flat arrays
-            for (j_local, j_global) in enumerate(rng)
-                col_offset = (j_global - 1) * np
-                for (i_local, i_global) in enumerate(rng)
-                    idx = i_global + col_offset
-                    ak_flat[ipsi, idx] = amat_kin[i_local, j_local]
-                    bk_flat[ipsi, idx] = bmat_kin[i_local, j_local]
-                    ck_flat[ipsi, idx] = cmat_kin[i_local, j_local]
-                    f0_flat[ipsi, idx] = f0mat[i_local, j_local]
-                    p_flat[ipsi, idx] = pmat_val[i_local, j_local]
-                    pa_flat[ipsi, idx] = paat_val[i_local, j_local]
-                    kk_flat[ipsi, idx] = kkmat_val[i_local, j_local]
-                    kka_flat[ipsi, idx] = kkaat_val[i_local, j_local]
-                    r1_flat[ipsi, idx] = r1mat_val[i_local, j_local]
-                    r2_flat[ipsi, idx] = r2mat_val[i_local, j_local]
-                    r3_flat[ipsi, idx] = r3mat_val[i_local, j_local]
-                    ga_flat[ipsi, idx] = gaat_val[i_local, j_local]
+                # Store n-block results into full flat arrays
+                @inbounds for (j_local, j_global) in enumerate(rng)
+                    col_offset = (j_global - 1) * np
+                    for (i_local, i_global) in enumerate(rng)
+                        idx = i_global + col_offset
+                        ak_flat[ipsi, idx] = amat_kin[i_local, j_local]
+                        bk_flat[ipsi, idx] = bmat_kin[i_local, j_local]
+                        ck_flat[ipsi, idx] = cmat_kin[i_local, j_local]
+                        f0_flat[ipsi, idx] = f0mat[i_local, j_local]
+                        p_flat[ipsi, idx] = pmat_val[i_local, j_local]
+                        pa_flat[ipsi, idx] = paat_val[i_local, j_local]
+                        kk_flat[ipsi, idx] = kkmat_val[i_local, j_local]
+                        kka_flat[ipsi, idx] = kkaat_val[i_local, j_local]
+                        r1_flat[ipsi, idx] = r1mat_val[i_local, j_local]
+                        r2_flat[ipsi, idx] = r2mat_val[i_local, j_local]
+                        r3_flat[ipsi, idx] = r3mat_val[i_local, j_local]
+                        ga_flat[ipsi, idx] = gaat_val[i_local, j_local]
+                    end
                 end
             end
+        end
+        return nothing
+    end
+
+    Utilities.with_blas_threads(1) do
+        nthreads = Threads.nthreads()
+        if nthreads > 1 && mpsi >= 2
+            # Warm surface 1 serially so lazy spline transposes initialize once before spawning tasks.
+            _compute_fkg_range!(1:1)
+            rem = mpsi - 1
+            nchunk = min(nthreads, rem)
+            Threads.@threads :greedy for t in 1:nchunk
+                i1 = 2 + div((t - 1) * rem, nchunk)
+                i2 = 1 + div(t * rem, nchunk)
+                _compute_fkg_range!(i1:i2)
+            end
+        else
+            _compute_fkg_range!(1:mpsi)
         end
     end
 

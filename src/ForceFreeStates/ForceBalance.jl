@@ -92,10 +92,18 @@ ffs = solve(prob, Riccati())
 ffs = solve(eq, Riccati(); nn=1, vac_flag=true)   # equivalent one-line form
 ```
 """
-function CommonSolve.solve(prob::ForceBalanceProblem, alg::AbstractIntegrator; verbose::Bool=false)
+function CommonSolve.solve(
+    prob::ForceBalanceProblem,
+    alg::AbstractIntegrator;
+    verbose::Bool=false,
+    _store_solution::Bool=true,
+    _retain_mats::Bool=true
+)
     total_start = time()
     ctrl, intr, equil, metric, mats, layer_overlap = _prepare_solve(prob, alg; verbose)
-    result = run_force_free_states(ctrl, equil, mats, intr, metric; cut_solution=alg isa Galerkin && alg.cut_solution)
+    result = run_force_free_states(ctrl, equil, mats, intr, metric;
+        cut_solution=alg isa Galerkin && alg.cut_solution,
+        _store_solution=_store_solution, _retain_mats=_retain_mats)
     solved_prob = equil === prob.equil ? prob : _with(prob; equil=equil)
     result = _with(result; problem=solved_prob, algorithm=alg, layer_overlap=layer_overlap)
 

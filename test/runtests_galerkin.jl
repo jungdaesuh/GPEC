@@ -309,3 +309,160 @@ end
     @test_throws DimensionMismatch FFS.gal_zpbtrs_blocked!(zeros(ComplexF64, 2, 4), 2, zeros(ComplexF64, 4, 2))
     @test_throws DimensionMismatch FFS.gal_zpbtrs_blocked!(zeros(ComplexF64, 3, 4), 2, zeros(ComplexF64, 5, 2))
 end
+
+@testset "GalerkinAssembly strict Hermitian fast-pass, fallback boundary, and typed barrier" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    GPEC = GeneralizedPerturbedEquilibrium
+    rng = Random.MersenneTwister(20261210)
+
+    template = joinpath(@__DIR__, "test_data", "regression_tj_ideal_example")
+    deck = TOML.parsefile(joinpath(template, "gpec.toml"))
+    equil = GPEC.Equilibrium.PlasmaEquilibrium(
+        GPEC.equilibrium_config(deck, template), GPEC.analytic_config(deck))
+    alg = Galerkin(; nx=16, rpec_flag=true)
+    prob = ForceBalanceProblem(equil; nn=1, vac_flag=false, qlow=1.02, qhigh=1e3,
+        delta_mlow=2, delta_mhigh=2, singfac_min=1e-6)
+    ctrl, intr, equil, _, mats, _, _ = FFS._prepare_solve(prob, alg; verbose=false)
+    sings, psilow, psihigh = FFS.gal_resonant_surfaces(intr, equil)
+    msing = length(sings)
+    @test msing >= 1
+    N = intr.numpert_total
+
+    # Ideal mats pass the strict 1e-14 knot Hermitian pre-check.
+    @test FFS._mats_knots_strictly_hermitian(mats, nothing, equil.profiles)
+
+    # gal_gauss_quad! hermitian=true matches hermitian=false to machine precision.
+    nodes, weights = FFS.gausslobatto(ctrl.algorithm.nq + 1)
+    cell = FFS.GalCell(N; alloc_mat=false)
+    cell.x = (0.15, 0.25)
+    cm_full = Array{ComplexF64}(undef, N, N, FFS.GAL_NP + 1, FFS.GAL_NP + 1)
+    cm_herm = Array{ComplexF64}(undef, N, N, FFS.GAL_NP + 1, FFS.GAL_NP + 1)
+    FFS.gal_gauss_quad!(cell, mats, equil.profiles, intr, nodes, weights, false;
+        cell_mat=cm_full, hermitian=false)
+    FFS.gal_gauss_quad!(cell, mats, equil.profiles, intr, nodes, weights, false;
+        cell_mat=cm_herm, hermitian=true, fill_upper=true)
+    @test norm(cm_herm - cm_full) / norm(cm_full) < 1e-14
+
+    # Perturbing G_spline knots beyond 1e-14 must disable the strict fast-pass and engage the
+    # exact per-cell _hermitian_pair_ok fallback: a 1e-12 skew perturbation stays below the 1e-10
+    # cell tolerance (accepted), while a 1e-7 skew perturbation exceeds it (rejected).
+    asymps = FFS.GalSingAsymp[]
+    for s in sings
+        ar = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=ctrl.frobenius_order)
+        al = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=-1.0, sing_order=ctrl.frobenius_order)
+        push!(asymps, FFS.GalSingAsymp(ar, al))
+    end
+    function make_ws()
+        nx = ctrl.algorithm.nx
+        kl = N * (FFS.GAL_NP + 1)
+        nsol = 2 * msing + N
+        intvl = [FFS.GalInterval(zeros(Float64, nx + 1), zeros(Float64, nx + 1),
+                     [FFS.GalCell(N; alloc_mat=false) for _ in 1:nx]) for _ in 0:msing]
+        ws = FFS.GalWorkspace("auto", nx, ctrl.algorithm.nq, FFS.GAL_NP, 0, kl, kl, kl + 1, nsol, intvl,
+            Matrix{ComplexF64}(undef, 0, 0), Matrix{ComplexF64}(undef, 0, 0),
+            Matrix{ComplexF64}(undef, 0, 0))
+        for ising in 0:msing
+            FFS.gal_make_grid!(ws.intvl[ising+1], ising, msing, sings, intr.nlow, psilow, psihigh, ctrl)
+        end
+        FFS.gal_make_map!(ws, N)
+        fixed = falses(ws.ndim)
+        for ipert in 1:N
+            fixed[ws.intvl[1].cells[1].map[ipert, 1]] = true
+            fixed[ws.intvl[msing+1].cells[ws.nx].map[ipert, 4]] = true
+        end
+        ws.sol = zeros(ComplexF64, ws.ndim, nsol)
+        ws.rhs = ws.sol
+        ws.mat = zeros(ComplexF64, kl + 1, ws.ndim)
+        return ws, fixed
+    end
+    function mats_with_skew_G(eps_skew::Float64)
+        Gy = copy(mats.ideal.G_spline.y)
+        gscale = maximum(abs, Gy)
+        # Add skew-Hermitian coupling (i=1, j=2) across all knots so G(x) is uniformly non-Hermitian.
+        for k in axes(Gy, 1)
+            Gy[k, (2 - 1) * N + 1] += eps_skew * gscale
+            Gy[k, (1 - 1) * N + 2] -= eps_skew * gscale
+        end
+        new_G = FFS.cubic_interp(collect(mats.ideal.G_spline.cache.x), FFS.Series(Gy); extrap=FFS.ExtendExtrap())
+        ideal = mats.ideal
+        new_ideal = FFS.IdealMatrices(;
+            A_spline=ideal.A_spline, B_spline=ideal.B_spline, C_spline=ideal.C_spline,
+            D_spline_prim=ideal.D_spline_prim, E_spline_prim=ideal.E_spline_prim, H_spline=ideal.H_spline,
+            F_spline_prim=ideal.F_spline_prim, F_spline_lower=ideal.F_spline_lower, F_spline_gal=ideal.F_spline_gal,
+            G_spline=new_G, K_spline=ideal.K_spline, J_spline=ideal.J_spline)
+        return FFS.MatrixSplines(new_ideal, mats.kinetic, Ref(1))
+    end
+
+    # Mild 1e-12 skew: fails 1e-14 knot pre-check, passes exact per-cell 1e-10 fallback.
+    mats_mild = mats_with_skew_G(1e-12)
+    @test !FFS._mats_knots_strictly_hermitian(mats_mild, nothing, equil.profiles)
+    ws_mild, fixed_mild = make_ws()
+    @test FFS.gal_stream_arrays!(ws_mild, ctrl, equil, mats_mild, intr, asymps, sings,
+        intr.nlow, nothing, ws_mild.mat, ws_mild.sol, fixed_mild, copy(cm_full), false)
+
+    # Strong 1e-7 skew: fails 1e-14 knot pre-check AND fails exact per-cell _hermitian_pair_ok fallback.
+    mats_bad = mats_with_skew_G(1e-7)
+    @test !FFS._mats_knots_strictly_hermitian(mats_bad, nothing, equil.profiles)
+    ws_bad, fixed_bad = make_ws()
+    @test !FFS.gal_stream_arrays!(ws_bad, ctrl, equil, mats_bad, intr, asymps, sings,
+        intr.nlow, nothing, ws_bad.mat, ws_bad.sol, fixed_bad, copy(cm_full), false)
+
+    # Non-Hermitian edge vacuum matrix must also disable the fast-pass, including multi-scale
+    # diagonal imaginary skew and multi-scale G_spline skew hidden below 1e-14 * max_abs.
+    wv_bad = Matrix{ComplexF64}(I, N, N)
+    wv_bad[1, 2] = 1e-12
+    @test !FFS._mats_knots_strictly_hermitian(mats, wv_bad, equil.profiles)
+
+    wv_ms_diag = Matrix{ComplexF64}(I, N, N)
+    wv_ms_diag[N, N] = 1e10
+    wv_ms_diag[1, 1] = 1.0 + 1e-5im
+    @test !FFS._mats_knots_strictly_hermitian(mats, wv_ms_diag, equil.profiles)
+
+    let Gy_ms = copy(mats.ideal.G_spline.y)
+        for k in axes(Gy_ms, 1)
+            Gy_ms[k, (N - 1) * N + N] = 1e10
+            Gy_ms[k, (1 - 1) * N + 1] = 1.0
+            Gy_ms[k, (2 - 1) * N + 2] = 1.0
+            Gy_ms[k, (2 - 1) * N + 1] = 1e-5
+            Gy_ms[k, (1 - 1) * N + 2] = -1e-5
+        end
+        new_G = FFS.cubic_interp(collect(mats.ideal.G_spline.cache.x), FFS.Series(Gy_ms); extrap=FFS.ExtendExtrap())
+        ideal = mats.ideal
+        mats_ms = FFS.MatrixSplines(
+            FFS.IdealMatrices(; A_spline=ideal.A_spline, B_spline=ideal.B_spline, C_spline=ideal.C_spline,
+                D_spline_prim=ideal.D_spline_prim, E_spline_prim=ideal.E_spline_prim, H_spline=ideal.H_spline,
+                F_spline_prim=ideal.F_spline_prim, F_spline_lower=ideal.F_spline_lower, F_spline_gal=ideal.F_spline_gal,
+                G_spline=new_G, K_spline=ideal.K_spline, J_spline=ideal.J_spline),
+            mats.kinetic, Ref(1))
+        @test !FFS._mats_knots_strictly_hermitian(mats_ms, nothing, equil.profiles)
+    end
+    let Gy_diag = copy(mats.ideal.G_spline.y)
+        for k in axes(Gy_diag, 1)
+            Gy_diag[k, (N - 1) * N + N] = 1e10
+            Gy_diag[k, (1 - 1) * N + 1] = 1.0 + 1e-5im
+        end
+        new_G = FFS.cubic_interp(collect(mats.ideal.G_spline.cache.x), FFS.Series(Gy_diag); extrap=FFS.ExtendExtrap())
+        ideal = mats.ideal
+        mats_diag = FFS.MatrixSplines(
+            FFS.IdealMatrices(; A_spline=ideal.A_spline, B_spline=ideal.B_spline, C_spline=ideal.C_spline,
+                D_spline_prim=ideal.D_spline_prim, E_spline_prim=ideal.E_spline_prim, H_spline=ideal.H_spline,
+                F_spline_prim=ideal.F_spline_prim, F_spline_lower=ideal.F_spline_lower, F_spline_gal=ideal.F_spline_gal,
+                G_spline=new_G, K_spline=ideal.K_spline, J_spline=ideal.J_spline),
+            mats.kinetic, Ref(1))
+        @test !FFS._mats_knots_strictly_hermitian(mats_diag, nothing, equil.profiles)
+    end
+
+    # Typed Dirichlet elimination barrier allocates zero bytes.
+    let ndim = 64, bw = 8, nsol = 10, nfixed = 4
+        sol_d = randn(rng, ComplexF64, ndim, nsol)
+        bcoup_d = randn(rng, ComplexF64, 2 * bw + 1, nfixed)
+        nzf = [ndim - 3, ndim - 2, ndim - 1, ndim]
+        sol_ref = copy(sol_d)
+        function _measure_dirichlet_alloc(s1, s2, bc, nz, b, nd)
+            GeneralizedPerturbedEquilibrium.ForceFreeStates._eliminate_dirichlet_columns!(s1, bc, nz, b, nd)
+            return @allocated GeneralizedPerturbedEquilibrium.ForceFreeStates._eliminate_dirichlet_columns!(s2, bc, nz, b, nd)
+        end
+        @test _measure_dirichlet_alloc(sol_ref, sol_d, bcoup_d, nzf, bw, ndim) == 0
+        @test sol_d == sol_ref
+    end
+end

@@ -20,14 +20,309 @@ ode_matrix(p::ToroidalLayerParameters, Q::ComplexF64, x::Number) =
 
 function ode_matrix(::Type{CT}, p::ToroidalLayerParameters, Q::Number, x::Number) where {CT<:Complex}
     Ũ, Ṽ = layer_rows(CT, p, Q, CT(x))
-    m = zeros(MMatrix{6,6,CT})
-    # rows 1–3: (Ψ, Ξ, Υ)' = (Ψ', Ξ', Υ'); rows 4–6: the layer equations
-    m[1, 4] = 1
-    m[2, 5] = 1
-    m[3, 6] = 1
-    m[4:6, 1:3] = Ũ
-    m[4:6, 4:6] = Ṽ
-    return SMatrix{6,6,CT}(m)
+    z = zero(CT)
+    o = one(CT)
+    # rows 1–3: (Ψ, Ξ, Υ)' = (Ψ', Ξ', Υ'); rows 4–6: the layer equations (column-major SMatrix)
+    return @inbounds SMatrix{6,6,CT}(
+        z, z, z, Ũ[1, 1], Ũ[2, 1], Ũ[3, 1],
+        z, z, z, Ũ[1, 2], Ũ[2, 2], Ũ[3, 2],
+        z, z, z, Ũ[1, 3], Ũ[2, 3], Ũ[3, 3],
+        o, z, z, Ṽ[1, 1], Ṽ[2, 1], Ṽ[3, 1],
+        z, o, z, Ṽ[1, 2], Ṽ[2, 2], Ṽ[3, 2],
+        z, z, o, Ṽ[1, 3], Ṽ[2, 3], Ṽ[3, 3]
+    )
+end
+
+# Reusable 6×6 ComplexF64 LAPACK zgeev workspace for allocation-free eigenvalue checks.
+const _RayBlasInt = LinearAlgebra.BlasInt
+
+struct _Geev6Workspace
+    A::Matrix{ComplexF64}
+    W::Vector{ComplexF64}
+    VL::Matrix{ComplexF64}
+    VR::Matrix{ComplexF64}
+    work::Vector{ComplexF64}
+    rwork::Vector{Float64}
+    info::Base.RefValue{_RayBlasInt}
+end
+
+function _Geev6Workspace()
+    A = Matrix{ComplexF64}(undef, 6, 6)
+    W = Vector{ComplexF64}(undef, 6)
+    VL = Matrix{ComplexF64}(undef, 6, 0)
+    VR = Matrix{ComplexF64}(undef, 6, 0)
+    work = Vector{ComplexF64}(undef, 1)
+    rwork = Vector{Float64}(undef, 12)
+    info = Ref{_RayBlasInt}(0)
+    ccall((BLAS.@blasfunc(zgeev_), BLAS.libblastrampoline), Cvoid,
+        (Ref{UInt8}, Ref{UInt8}, Ref{_RayBlasInt}, Ptr{ComplexF64},
+         Ref{_RayBlasInt}, Ptr{ComplexF64}, Ptr{ComplexF64}, Ref{_RayBlasInt},
+         Ptr{ComplexF64}, Ref{_RayBlasInt}, Ptr{ComplexF64}, Ref{_RayBlasInt},
+         Ptr{Float64}, Ref{_RayBlasInt}, Clong, Clong),
+        UInt8('N'), UInt8('N'), _RayBlasInt(6), A,
+        _RayBlasInt(6), W, VL, _RayBlasInt(6),
+        VR, _RayBlasInt(6), work, _RayBlasInt(-1),
+        rwork, info, 1, 1)
+    LAPACK.chklapackerror(info[])
+    resize!(work, max(1, Int(_RayBlasInt(real(work[1])))))
+    return _Geev6Workspace(A, W, VL, VR, work, rwork, info)
+end
+
+# Compute all 6 eigenvalues of `M::SMatrix{6,6,ComplexF64}` into `ws.W` with zero heap allocations.
+function _eigvals6!(ws::_Geev6Workspace, M::SMatrix{6,6,ComplexF64})::Vector{ComplexF64}
+    A = ws.A
+    @inbounds for i in 1:36
+        v = M[i]
+        isfinite(v) || throw(ArgumentError("matrix contains Infs or NaNs"))
+        A[i] = v
+    end
+    ccall((BLAS.@blasfunc(zgeev_), BLAS.libblastrampoline), Cvoid,
+        (Ref{UInt8}, Ref{UInt8}, Ref{_RayBlasInt}, Ptr{ComplexF64},
+         Ref{_RayBlasInt}, Ptr{ComplexF64}, Ptr{ComplexF64}, Ref{_RayBlasInt},
+         Ptr{ComplexF64}, Ref{_RayBlasInt}, Ptr{ComplexF64}, Ref{_RayBlasInt},
+         Ptr{Float64}, Ref{_RayBlasInt}, Clong, Clong),
+        UInt8('N'), UInt8('N'), _RayBlasInt(6), A,
+        _RayBlasInt(6), ws.W, ws.VL, _RayBlasInt(6),
+        ws.VR, _RayBlasInt(6), ws.work, _RayBlasInt(length(ws.work)),
+        ws.rwork, ws.info, 1, 1)
+    LAPACK.chklapackerror(ws.info[])
+    return ws.W
+end
+
+# Allocation-free re-orthogonalized Modified Gram-Schmidt QR on a 6×2 frame.
+@inline function _orthonormalize_6x2(v::SMatrix{6,2,CT})::SMatrix{6,2,CT} where {CT<:Complex}
+    c1 = @inbounds SVector{6,CT}(v[1, 1], v[2, 1], v[3, 1], v[4, 1], v[5, 1], v[6, 1])
+    c2 = @inbounds SVector{6,CT}(v[1, 2], v[2, 2], v[3, 2], v[4, 2], v[5, 2], v[6, 2])
+    q1 = c1 * inv(norm(c1))
+    # Two-pass MGS keeps columns orthonormal to machine precision even under rapid exponential growth.
+    c2 = c2 - dot(q1, c2) * q1
+    c2 = c2 - dot(q1, c2) * q1
+    q2 = c2 * inv(norm(c2))
+    return hcat(q1, q2)
+end
+
+# Allocation-free 6×2 RK4 backward march for the decaying exponential pair.
+function _rk4_decaying_pair(
+    params::ToroidalLayerParameters,
+    Q::ComplexF64,
+    ph::ComplexF64,
+    S::Float64,
+    ΔS::Float64,
+    nsteps::Int,
+    v0::SMatrix{6,2,ComplexF64}
+)::SMatrix{6,2,ComplexF64}
+    h = -ΔS / nsteps
+    h2 = 0.5 * h
+    h6 = h / 6.0
+    v = v0
+    s = S + ΔS
+    for istep in 1:nsteps
+        k1 = (ph * ode_matrix(params, Q, ph * s)) * v
+        Mmid = ph * ode_matrix(params, Q, ph * (s + h2))
+        k2 = Mmid * (v + h2 * k1)
+        k3 = Mmid * (v + h2 * k2)
+        k4 = (ph * ode_matrix(params, Q, ph * (s + h))) * (v + h * k3)
+        v = v + h6 * (k1 + 2 * k2 + 2 * k3 + k4)
+        s += h
+        if istep % 50 == 0
+            v = _orthonormalize_6x2(v)
+        end
+    end
+    return _orthonormalize_6x2(v)
+end
+
+# Reusable 12×12 Radau IIA linear-solve scratch for `march_boundary`.
+struct _RadauWorkspace{CT<:Complex}
+    Ablk::Matrix{CT}
+    rhs2::Matrix{CT}
+    rhs4::Matrix{CT}
+    ipiv::Vector{_RayBlasInt}
+    info::Base.RefValue{_RayBlasInt}
+end
+
+function _RadauWorkspace(::Type{CT}) where {CT<:Complex}
+    return _RadauWorkspace{CT}(
+        Matrix{CT}(undef, 12, 12),
+        Matrix{CT}(undef, 12, 2),
+        Matrix{CT}(undef, 12, 4),
+        Vector{_RayBlasInt}(undef, 12),
+        Ref{_RayBlasInt}(0)
+    )
+end
+
+@inline function _radau_fill_Ablk!(Ablk::Matrix{CT}, M1::SMatrix{6,6,CT}, M2::SMatrix{6,6,CT}, hc) where {CT<:Complex}
+    c11 = -(CT(5) / 12) * hc
+    c12 = (CT(1) / 12) * hc
+    c21 = -(CT(3) / 4) * hc
+    c22 = -(CT(1) / 4) * hc
+    o = one(CT)
+    @inbounds for j in 1:6, i in 1:6
+        m1 = M1[i, j]
+        m2 = M2[i, j]
+        diag_add = i == j ? o : zero(CT)
+        Ablk[i, j] = diag_add + c11 * m1
+        Ablk[i, j+6] = c12 * m1
+        Ablk[i+6, j] = c21 * m2
+        Ablk[i+6, j+6] = diag_add + c22 * m2
+    end
+    return Ablk
+end
+
+# Zero-allocation 12×12 LU factorization and multi-RHS solve via LAPACK zgetrf_/zgetrs_.
+function _radau_lu_solve!(ws::_RadauWorkspace{ComplexF64}, B::Matrix{ComplexF64})
+    n = _RayBlasInt(12)
+    nrhs = _RayBlasInt(size(B, 2))
+    ccall((BLAS.@blasfunc(zgetrf_), BLAS.libblastrampoline), Cvoid,
+        (Ref{_RayBlasInt}, Ref{_RayBlasInt}, Ptr{ComplexF64}, Ref{_RayBlasInt}, Ptr{_RayBlasInt}, Ptr{_RayBlasInt}),
+        n, n, ws.Ablk, n, ws.ipiv, ws.info)
+    info = ws.info[]
+    info > 0 && throw(LinearAlgebra.SingularException(Int(info)))
+    LAPACK.chklapackerror(info)
+    ccall((BLAS.@blasfunc(zgetrs_), BLAS.libblastrampoline), Cvoid,
+        (Ref{UInt8}, Ref{_RayBlasInt}, Ref{_RayBlasInt}, Ptr{ComplexF64}, Ref{_RayBlasInt},
+         Ptr{_RayBlasInt}, Ptr{ComplexF64}, Ref{_RayBlasInt}, Ptr{_RayBlasInt}, Clong),
+        UInt8('N'), n, nrhs, ws.Ablk, n, ws.ipiv, B, n, ws.info, 1)
+    LAPACK.chklapackerror(ws.info[])
+    return B
+end
+
+# Zero-allocation generic partial-pivoting LU solve for extended precision (Complex{Double64}).
+function _radau_lu_solve!(ws::_RadauWorkspace{CT}, B::Matrix{CT}) where {CT<:Complex}
+    A = ws.Ablk
+    n = 12
+    nrhs = size(B, 2)
+    @inbounds for k in 1:n
+        piv = k
+        best = abs(A[k, k])
+        for i in (k+1):n
+            a = abs(A[i, k])
+            if a > best
+                best = a
+                piv = i
+            end
+        end
+        best == 0 && throw(LinearAlgebra.SingularException(k))
+        if piv != k
+            for j in k:n
+                A[k, j], A[piv, j] = A[piv, j], A[k, j]
+            end
+            for j in 1:nrhs
+                B[k, j], B[piv, j] = B[piv, j], B[k, j]
+            end
+        end
+        inv_akk = inv(A[k, k])
+        for i in (k+1):n
+            fac = A[i, k] * inv_akk
+            A[i, k] = fac
+            for j in (k+1):n
+                A[i, j] -= fac * A[k, j]
+            end
+            for j in 1:nrhs
+                B[i, j] -= fac * B[k, j]
+            end
+        end
+    end
+    @inbounds for k in n:-1:1
+        inv_akk = inv(A[k, k])
+        for j in 1:nrhs
+            s = B[k, j]
+            for i in (k+1):n
+                s -= A[k, i] * B[i, j]
+            end
+            B[k, j] = s * inv_akk
+        end
+    end
+    return B
+end
+
+function _radau_step_one!(
+    ws::_RadauWorkspace{CT},
+    M1::SMatrix{6,6,CT},
+    M2::SMatrix{6,6,CT},
+    W::SMatrix{6,2,CT},
+    h::Float64
+)::SMatrix{6,2,CT} where {CT<:Complex}
+    hc = real(CT)(h)
+    _radau_fill_Ablk!(ws.Ablk, M1, M2, hc)
+    R1 = M1 * W
+    R2 = M2 * W
+    rhs = ws.rhs2
+    @inbounds for j in 1:2, i in 1:6
+        rhs[i, j] = R1[i, j]
+        rhs[i+6, j] = R2[i, j]
+    end
+    _radau_lu_solve!(ws, rhs)
+    c1 = hc * (CT(3) / 4)
+    c2 = hc * (CT(1) / 4)
+    return @inbounds SMatrix{6,2,CT}(
+        W[1, 1] + c1 * rhs[1, 1] + c2 * rhs[7, 1],
+        W[2, 1] + c1 * rhs[2, 1] + c2 * rhs[8, 1],
+        W[3, 1] + c1 * rhs[3, 1] + c2 * rhs[9, 1],
+        W[4, 1] + c1 * rhs[4, 1] + c2 * rhs[10, 1],
+        W[5, 1] + c1 * rhs[5, 1] + c2 * rhs[11, 1],
+        W[6, 1] + c1 * rhs[6, 1] + c2 * rhs[12, 1],
+        W[1, 2] + c1 * rhs[1, 2] + c2 * rhs[7, 2],
+        W[2, 2] + c1 * rhs[2, 2] + c2 * rhs[8, 2],
+        W[3, 2] + c1 * rhs[3, 2] + c2 * rhs[9, 2],
+        W[4, 2] + c1 * rhs[4, 2] + c2 * rhs[10, 2],
+        W[5, 2] + c1 * rhs[5, 2] + c2 * rhs[11, 2],
+        W[6, 2] + c1 * rhs[6, 2] + c2 * rhs[12, 2]
+    )
+end
+
+# Advance both W and F using one shared 12×12 LU factorization of `Ablk` (4 batched RHS columns).
+function _radau_step_pair!(
+    ws::_RadauWorkspace{ComplexF64},
+    M1::SMatrix{6,6,ComplexF64},
+    M2::SMatrix{6,6,ComplexF64},
+    W::SMatrix{6,2,ComplexF64},
+    F::SMatrix{6,2,ComplexF64},
+    h::Float64
+)::Tuple{SMatrix{6,2,ComplexF64},SMatrix{6,2,ComplexF64}}
+    _radau_fill_Ablk!(ws.Ablk, M1, M2, h)
+    RW1 = M1 * W
+    RW2 = M2 * W
+    RF1 = M1 * F
+    RF2 = M2 * F
+    rhs = ws.rhs4
+    @inbounds for j in 1:2, i in 1:6
+        rhs[i, j] = RW1[i, j]
+        rhs[i+6, j] = RW2[i, j]
+        rhs[i, j+2] = RF1[i, j]
+        rhs[i+6, j+2] = RF2[i, j]
+    end
+    _radau_lu_solve!(ws, rhs)
+    c1 = 0.75 * h
+    c2 = 0.25 * h
+    Wnew = @inbounds SMatrix{6,2,ComplexF64}(
+        W[1, 1] + c1 * rhs[1, 1] + c2 * rhs[7, 1],
+        W[2, 1] + c1 * rhs[2, 1] + c2 * rhs[8, 1],
+        W[3, 1] + c1 * rhs[3, 1] + c2 * rhs[9, 1],
+        W[4, 1] + c1 * rhs[4, 1] + c2 * rhs[10, 1],
+        W[5, 1] + c1 * rhs[5, 1] + c2 * rhs[11, 1],
+        W[6, 1] + c1 * rhs[6, 1] + c2 * rhs[12, 1],
+        W[1, 2] + c1 * rhs[1, 2] + c2 * rhs[7, 2],
+        W[2, 2] + c1 * rhs[2, 2] + c2 * rhs[8, 2],
+        W[3, 2] + c1 * rhs[3, 2] + c2 * rhs[9, 2],
+        W[4, 2] + c1 * rhs[4, 2] + c2 * rhs[10, 2],
+        W[5, 2] + c1 * rhs[5, 2] + c2 * rhs[11, 2],
+        W[6, 2] + c1 * rhs[6, 2] + c2 * rhs[12, 2]
+    )
+    Fnew = @inbounds SMatrix{6,2,ComplexF64}(
+        F[1, 1] + c1 * rhs[1, 3] + c2 * rhs[7, 3],
+        F[2, 1] + c1 * rhs[2, 3] + c2 * rhs[8, 3],
+        F[3, 1] + c1 * rhs[3, 3] + c2 * rhs[9, 3],
+        F[4, 1] + c1 * rhs[4, 3] + c2 * rhs[10, 3],
+        F[5, 1] + c1 * rhs[5, 3] + c2 * rhs[11, 3],
+        F[6, 1] + c1 * rhs[6, 3] + c2 * rhs[12, 3],
+        F[1, 2] + c1 * rhs[1, 4] + c2 * rhs[7, 4],
+        F[2, 2] + c1 * rhs[2, 4] + c2 * rhs[8, 4],
+        F[3, 2] + c1 * rhs[3, 4] + c2 * rhs[9, 4],
+        F[4, 2] + c1 * rhs[4, 4] + c2 * rhs[10, 4],
+        F[5, 2] + c1 * rhs[5, 4] + c2 * rhs[11, 4],
+        F[6, 2] + c1 * rhs[6, 4] + c2 * rhs[12, 4]
+    )
+    return Wnew, Fnew
 end
 
 """
@@ -77,15 +372,15 @@ Orthonormal basis of the forward-decaying pair at s = S on the ray: random
 seeds integrated backward over [S, S+ΔS] with fully-resolved RK4, ΔS sized so
 the pair separates from everything else by ≈ `growth` e-folds.
 """
-function decaying_pair(params::ToroidalLayerParameters, Q::ComplexF64, θ::Float64, S::Float64;
-    growth::Float64=30.0, seed::Int=20260707, dp_res::Float64=20.0)
+function _decaying_pair_smat(params::ToroidalLayerParameters, Q::ComplexF64, θ::Float64, S::Float64,
+    geev_ws::_Geev6Workspace; growth::Float64=30.0, seed::Int=20260707, dp_res::Float64=20.0)::SMatrix{6,2,ComplexF64}
     ρ = parabolic_rate(params, Q, θ)
     ρ > 0 || throw(ArgumentError("θ=$θ gives ρ=$ρ ≤ 0; decaying pair undefined"))
     ph = cis(θ)
     # Window ΔS: the slowest backward grower separates from the power pair by `growth` e-folds.
     g2 = Inf
     gmax_loc = 0.0
-    for λ in eigvals(Matrix(ph * ode_matrix(params, Q, ph * S)))
+    for λ in _eigvals6!(geev_ws, ph * ode_matrix(params, Q, ph * S))
         g = -real(λ)
         g > 20.0 / S && (g2 = min(g2, g))
         gmax_loc = max(gmax_loc, abs(real(λ)))
@@ -94,32 +389,21 @@ function decaying_pair(params::ToroidalLayerParameters, Q::ComplexF64, θ::Float
     ΔS = min(growth / gsep, 3.0 * S)
 
     # Resolve the true local spectrum; ρs + |√Q| under-counts the Υ-family rate √|Q(G+KF)|.
-    for λ in eigvals(Matrix(ph * ode_matrix(params, Q, ph * (S + ΔS))))
+    for λ in _eigvals6!(geev_ws, ph * ode_matrix(params, Q, ph * (S + ΔS)))
         gmax_loc = max(gmax_loc, abs(real(λ)))
     end
     rate = max(parabolic_resolution_rate(params, Q, θ) * (S + ΔS) + ohm_rate(params, Q), gmax_loc)
     nsteps = clamp(ceil(Int, dp_res * rate * ΔS), 200, 2_000_000)
-    h = -ΔS / nsteps
 
     rng = MersenneTwister(seed)
-    v = randn(rng, ComplexF64, 6, 2)
-    v = Matrix(qr(v).Q)
+    v0 = _orthonormalize_6x2(SMatrix{6,2,ComplexF64}(ntuple(_ -> randn(rng, ComplexF64), 12)))
+    return _rk4_decaying_pair(params, Q, ph, S, ΔS, nsteps, v0)
+end
 
-    f(s, y) = (ph * ode_matrix(params, Q, ph * s)) * y
-
-    s = S + ΔS
-    for istep in 1:nsteps
-        k1 = f(s, v)
-        k2 = f(s + h / 2, v + (h / 2) * k1)
-        k3 = f(s + h / 2, v + (h / 2) * k2)
-        k4 = f(s + h, v + h * k3)
-        v = v + (h / 6) * (k1 + 2k2 + 2k3 + k4)
-        s += h
-        if istep % 50 == 0
-            v = Matrix(qr(v).Q)
-        end
-    end
-    return Matrix(qr(v).Q)
+function decaying_pair(params::ToroidalLayerParameters, Q::ComplexF64, θ::Float64, S::Float64;
+    growth::Float64=30.0, seed::Int=20260707, dp_res::Float64=20.0)
+    geev_ws = _Geev6Workspace()
+    return Matrix(_decaying_pair_smat(params, Q, θ, S, geev_ws; growth=growth, seed=seed, dp_res=dp_res))
 end
 
 """
@@ -138,61 +422,40 @@ function march_boundary(params::ToroidalLayerParameters, Q::ComplexF64, θ::Floa
     rtol::Float64=1e-9, growth::Float64=30.0, seed::Int=20260707,
     ztrk::Float64=0.3, purge_budget::Float64=2.5, dp_res::Float64=20.0)
     ph = cis(θ)
-    𝔐(s) = ph * ode_matrix(params, Q, ph * s)
-
-    W = hcat(copy(Us), copy(Ub))
-    function purge!(W, s)
-        Floc = decaying_pair(params, Q, θ, s; growth=growth, seed=seed, dp_res=dp_res)
-        W .-= Floc * (Floc' * W)
-        return Floc
-    end
-
-    # One Radau IIA step in the precision of W (`Mfun` returns the matrix in that precision):
-    # A = [5/12 -1/12; 3/4 1/4], c = (1/3, 1), b = A[2,:].
-    function radau_step(Mfun, s, W, h)
-        CT = eltype(W)
-        hc = real(CT)(h)
-        Id = Matrix{CT}(I, 6, 6)
-        M1 = Mfun(s + h / 3)
-        M2 = Mfun(s + h)
-        Ablk = [Id-(5hc/12)*M1 (hc/12)*M1; -(3hc / 4)*M2 Id-(hc/4)*M2]
-        K = Ablk \ [M1 * W; M2 * W]
-        return W + hc * ((CT(3) / 4) * @view(K[1:6, :]) + (CT(1) / 4) * @view(K[7:12, :]))
-    end
+    geev_ws = _Geev6Workspace()
+    radau_f64 = _RadauWorkspace(ComplexF64)
 
     # Damped-zone steps have cond ~ z ≫ 1; their structured LU backward error mixes u_small into u_big
     # by ~eps·ρS²/2·‖u_big‖/‖u_small‖, so that zone runs in Double64.
     CTd = Complex{Double64}
+    radau_d64 = _RadauWorkspace(CTd)
     phd = CTd(cos(Double64(θ)), sin(Double64(θ)))
-    𝔐d(s) = phd * Matrix(ode_matrix(CTd, params, Q, phd * Double64(s)))
 
-    # Step law, from the local growth rates g of 𝔐(s):
-    #   damped zone (every grower has g·c·s > 8): h = −c·s with c = (rtol/100)^{1/3}, so the step
-    #     count grows only like ln(S/s_m);
-    #   resolved band: h = −min(c·s, ztrk/g_max), with the decaying frame F carried by the same
-    #     steps and purged from W every `purge_budget` e-folds.
-    # On the real axis with imaginary Q the band entry lands on the turning point x² = −Q²(G+KF),
-    # where F cannot be identified; the default θ keeps it off the contour.
     c = clamp(cbrt(rtol / 100.0), 2e-5, 2e-3)
 
     # Damped zone, in Double64 from the first purge at S to the resolved-band entry.
-    Wd = CTd.(W)
-    let Floc = decaying_pair(params, Q, θ, S; growth=growth, seed=seed, dp_res=dp_res)
+    W0 = @inbounds SMatrix{6,2,ComplexF64}(
+        Us[1], Us[2], Us[3], Us[4], Us[5], Us[6],
+        Ub[1], Ub[2], Ub[3], Ub[4], Ub[5], Ub[6])
+    Wd = CTd.(W0)
+    let Floc = _decaying_pair_smat(params, Q, θ, S, geev_ws; growth=growth, seed=seed, dp_res=dp_res)
         Fd = CTd.(Floc)
-        Wd .-= Fd * (Fd' * Wd)
+        Wd = Wd - Fd * (Fd' * Wd)
     end
     s = S
     nstep = 0
     while s > s_m + 1e-12 * S
-        λs = eigvals(Matrix(𝔐(s)))
+        λs = _eigvals6!(geev_ws, ph * ode_matrix(params, Q, ph * s))
         gmin = Inf
-        for λ in λs
+        @inbounds for λ in λs
             g = -real(λ)
             g > 10.0 / s && (gmin = min(gmin, g))
         end
         (isfinite(gmin) && gmin * c * s < 8.0) && break   # resolved-band entry
         h = -min(c * s, s - s_m)
-        Wd = radau_step(𝔐d, s, Wd, h)
+        M1d = phd * ode_matrix(CTd, params, Q, phd * Double64(s + h / 3))
+        M2d = phd * ode_matrix(CTd, params, Q, phd * Double64(s + h))
+        Wd = _radau_step_one!(radau_d64, M1d, M2d, Wd, h)
         s += h
         nstep += 1
         nstep > 5_000_000 && error("march_boundary: step limit exceeded (s=$s)")
@@ -201,13 +464,13 @@ function march_boundary(params::ToroidalLayerParameters, Q::ComplexF64, θ::Floa
 
     # Resolved band, in Float64 with the carried frame.
     Φ = 0.0
-    F = Matrix{ComplexF64}(undef, 6, 2)
+    F = zero(SMatrix{6,2,ComplexF64})
     have_F = false
     while s > s_m + 1e-12 * S
         # Backward-growing rates (Re λ < 0); rates ≲ 10/s belong to the algebraic power pair.
-        λs = eigvals(Matrix(𝔐(s)))
+        λs = _eigvals6!(geev_ws, ph * ode_matrix(params, Q, ph * s))
         gmin, gmax = Inf, 0.0
-        for λ in λs
+        @inbounds for λ in λs
             g = -real(λ)
             if g > 10.0 / s
                 gmin = min(gmin, g)
@@ -217,20 +480,23 @@ function march_boundary(params::ToroidalLayerParameters, Q::ComplexF64, θ::Floa
         resolved = isfinite(gmin) && gmin * c * s < 8.0
         h = resolved ? -min(c * s, ztrk / gmax, s - s_m) : -min(c * s, s - s_m)
         if resolved && !have_F
-            F = decaying_pair(params, Q, θ, s; growth=growth, seed=seed, dp_res=dp_res)
-            W .-= F * (F' * W)
+            F = _decaying_pair_smat(params, Q, θ, s, geev_ws; growth=growth, seed=seed, dp_res=dp_res)
+            W = W - F * (F' * W)
             have_F = true
             Φ = 0.0
         end
-        W = radau_step(𝔐, s, W, h)
+        M1 = ph * ode_matrix(params, Q, ph * (s + h / 3))
+        M2 = ph * ode_matrix(params, Q, ph * (s + h))
         if have_F
-            F = radau_step(𝔐, s, F, h)
-            F = Matrix(qr(F).Q)
+            W, F = _radau_step_pair!(radau_f64, M1, M2, W, F, h)
+            F = _orthonormalize_6x2(F)
             Φ += gmax * abs(h)
             if Φ > purge_budget
-                W .-= F * (F' * W)
+                W = W - F * (F' * W)
                 Φ = 0.0
             end
+        else
+            W = _radau_step_one!(radau_f64, M1, M2, W, h)
         end
         s += h
         nstep += 1
@@ -240,11 +506,12 @@ function march_boundary(params::ToroidalLayerParameters, Q::ComplexF64, θ::Floa
     # s_m once the mode families morph (s ~ |Q|); the carried F is that subspace. Local extraction is
     # the fallback when the march never entered the resolved band.
     if have_F
-        W .-= F * (F' * W)
+        W = W - F * (F' * W)
     else
-        F = purge!(W, s_m)
+        F = _decaying_pair_smat(params, Q, θ, s_m, geev_ws; growth=growth, seed=seed, dp_res=dp_res)
+        W = W - F * (F' * W)
     end
-    return W[:, 1], W[:, 2], F
+    return Vector{ComplexF64}(W[:, 1]), Vector{ComplexF64}(W[:, 2]), Matrix{ComplexF64}(F)
 end
 
 """
@@ -341,16 +608,12 @@ function solve_ray(params::ToroidalLayerParameters, Q::ComplexF64;
     # When s_m ≳ S (small |Q|) the series data are applied at S directly.
     eθ = cis(θ)
     s_m = let acc = 0.0, sprev = 0.0, out = Sv
-        A_work = Matrix{ComplexF64}(undef, 6, 6)
+        geev_ws = _Geev6Workspace()
         Utilities.with_blas_threads(1) do
             for t in range(-2.0, log10(Sv); length=400)
                 sk = exp10(t)
                 gdec = Inf
-                M = eθ * ode_matrix(params, Q, eθ * sk)
-                @inbounds for j in 1:6, i in 1:6
-                    A_work[i, j] = M[i, j]
-                end
-                for λ in eigvals!(A_work)
+                for λ in _eigvals6!(geev_ws, eθ * ode_matrix(params, Q, eθ * sk))
                     g = -real(λ)                # backward-growth = forward-decay rate
                     g > 10.0 / sk && (gdec = min(gdec, g))
                 end

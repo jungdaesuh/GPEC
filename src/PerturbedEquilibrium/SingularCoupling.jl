@@ -29,15 +29,25 @@ function _psi_bracket(psi_store::AbstractVector, psi::Float64, nstep::Int)
 end
 
 
-# Cubic Hermite interpolant value at psi given endpoint values and derivatives.
-function _hermite_cubic_val(u_a, u_b, du_a, du_b, psi_a, psi_b, psi)
+# In-place cubic Hermite interpolant value at psi given endpoint values and derivatives.
+function _hermite_cubic_val!(out, u_a, u_b, du_a, du_b, psi_a, psi_b, psi)
     h = psi_b - psi_a
     t = (psi - psi_a) / h
-    h00 = 2t^3 - 3t^2 + 1
-    h10 = t^3 - 2t^2 + t
-    h01 = -2t^3 + 3t^2
-    h11 = t^3 - t^2
-    return @. h00 * u_a + h * h10 * du_a + h01 * u_b + h * h11 * du_b
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2 * t3 - 3 * t2 + 1
+    h10 = h * (t3 - 2 * t2 + t)
+    h01 = -2 * t3 + 3 * t2
+    h11 = h * (t3 - t2)
+    @inbounds for i in eachindex(out, u_a, u_b, du_a, du_b)
+        out[i] = h00 * u_a[i] + h10 * du_a[i] + h01 * u_b[i] + h11 * du_b[i]
+    end
+    return out
+end
+
+# Cubic Hermite interpolant value at psi given endpoint values and derivatives.
+function _hermite_cubic_val(u_a, u_b, du_a, du_b, psi_a, psi_b, psi)
+    return _hermite_cubic_val!(similar(u_a, ComplexF64), u_a, u_b, du_a, du_b, psi_a, psi_b, psi)
 end
 
 # Cubic Hermite interpolant DERIVATIVE at psi, consistent with `_hermite_cubic_val`.
@@ -150,6 +160,91 @@ function _solution_at(
     return u_e, du_e
 end
 
+# Reusable per-task scratch for `_el_solution_at!` (avoids ~8 MiB of temporary matrices per solve).
+struct _ElSolScratch
+    u_buf::Array{ComplexF64,3}
+    du_a::Array{ComplexF64,3}
+    du_b::Array{ComplexF64,3}
+    u1_e::Matrix{ComplexF64}
+    u2_e::Matrix{ComplexF64}
+    du1_e::Matrix{ComplexF64}
+    fmat_lower::Matrix{ComplexF64}
+    kmat::Matrix{ComplexF64}
+    singfac_inv::Vector{Float64}
+    q_hint::Base.RefValue{Int}
+    m_hint::Base.RefValue{Int}
+end
+
+function _ElSolScratch(npert::Int)
+    return _ElSolScratch(
+        Array{ComplexF64,3}(undef, npert, npert, 2),
+        Array{ComplexF64,3}(undef, npert, npert, 2),
+        Array{ComplexF64,3}(undef, npert, npert, 2),
+        Matrix{ComplexF64}(undef, npert, npert),
+        Matrix{ComplexF64}(undef, npert, npert),
+        Matrix{ComplexF64}(undef, npert, npert),
+        Matrix{ComplexF64}(undef, npert, npert),
+        Matrix{ComplexF64}(undef, npert, npert),
+        Vector{Float64}(undef, npert),
+        Ref(1),
+        Ref(1)
+    )
+end
+
+function _el_solution_at!(
+    u_out::Vector{ComplexF64},
+    du_out::Vector{ComplexF64},
+    psi::Float64,
+    resnum::Int,
+    odet::SolutionProfiles,
+    mats::MatrixSplines,
+    equil::Equilibrium.PlasmaEquilibrium,
+    ffs::ForceFreeStatesResult,
+    nstep::Int,
+    scr::_ElSolScratch
+)
+    npert = ffs.numpert_total
+    il, ir, _ = _psi_bracket(odet.psi_store, psi, nstep)
+    psi_a, psi_b = odet.psi_store[il], odet.psi_store[ir]
+
+    u1_a = @view odet.u_store[:, :, 1, il]
+    u1_b = @view odet.u_store[:, :, 1, ir]
+    u2_a = @view odet.u_store[:, :, 2, il]
+    u2_b = @view odet.u_store[:, :, 2, ir]
+
+    copyto!(scr.u_buf, @view(odet.u_store[:, :, :, il]))
+    ForceFreeStates.el_derivatives!(scr.du_a, scr.u_buf, false, equil, mats, ffs, psi_a, scr.q_hint, scr.m_hint)
+    copyto!(scr.u_buf, @view(odet.u_store[:, :, :, ir]))
+    ForceFreeStates.el_derivatives!(scr.du_b, scr.u_buf, false, equil, mats, ffs, psi_b, scr.q_hint, scr.m_hint)
+    du1_a = @view scr.du_a[:, :, 1]
+    du1_b = @view scr.du_b[:, :, 1]
+    du2_a = @view scr.du_a[:, :, 2]
+    du2_b = @view scr.du_b[:, :, 2]
+
+    _hermite_cubic_val!(scr.u1_e, u1_a, u1_b, du1_a, du1_b, psi_a, psi_b, psi)
+    _hermite_cubic_val!(scr.u2_e, u2_a, u2_b, du2_a, du2_b, psi_a, psi_b, psi)
+
+    # Ξ′ = Q⁻¹·F̄⁻¹·(Q⁻¹·u₂ − K̄·u₁) with Q⁻¹ = diag(1/(m − n·q))
+    q_e = equil.profiles.q_spline(psi; hint=scr.q_hint)
+    idx = 1
+    @inbounds for n in ffs.nlow:ffs.nhigh, m in ffs.mlow:ffs.mhigh
+        scr.singfac_inv[idx] = inv(m - q_e * n)
+        idx += 1
+    end
+    mats.ideal.F_spline_lower(vec(scr.fmat_lower), psi; hint=scr.m_hint)
+    mats.ideal.K_spline(vec(scr.kmat), psi; hint=scr.m_hint)
+    @inbounds for j in 1:npert, i in 1:npert
+        scr.du1_e[i, j] = scr.u2_e[i, j] * scr.singfac_inv[i]
+    end
+    mul!(scr.du1_e, scr.kmat, scr.u1_e, -1.0, 1.0)
+    ForceFreeStates._solve_cholesky_lower!(scr.fmat_lower, scr.du1_e)
+    @inbounds for j in 1:npert
+        u_out[j] = scr.u1_e[resnum, j]
+        du_out[j] = scr.du1_e[resnum, j] * scr.singfac_inv[resnum]
+    end
+    return u_out, du_out
+end
+
 """
     _el_solution_at(psi, resnum, odet, mats, equil, ffs, nstep) -> (u, du)
 
@@ -171,44 +266,9 @@ function _el_solution_at(
     nstep::Int
 )
     npert = ffs.numpert_total
-    il, ir, _ = _psi_bracket(odet.psi_store, psi, nstep)
-    psi_a, psi_b = odet.psi_store[il], odet.psi_store[ir]
-
-    u1_a = @view odet.u_store[:, :, 1, il]
-    u1_b = @view odet.u_store[:, :, 1, ir]
-    u2_a = @view odet.u_store[:, :, 2, il]
-    u2_b = @view odet.u_store[:, :, 2, ir]
-
-    # Own hints: this runs inside a threaded loop over rational surfaces.
-    hint = Ref(1)
-    q_hint = Ref(1)
-    du_a = zeros(ComplexF64, npert, npert, 2)
-    du_b = zeros(ComplexF64, npert, npert, 2)
-    ForceFreeStates.el_derivatives!(du_a, odet.u_store[:, :, :, il], false, equil, mats, ffs, psi_a, q_hint, hint)
-    ForceFreeStates.el_derivatives!(du_b, odet.u_store[:, :, :, ir], false, equil, mats, ffs, psi_b, q_hint, hint)
-    du1_a = @view du_a[:, :, 1]
-    du1_b = @view du_b[:, :, 1]
-    du2_a = @view du_a[:, :, 2]
-    du2_b = @view du_b[:, :, 2]
-
-    kmat = Matrix{ComplexF64}(undef, npert, npert)
-
-    u1_e = _hermite_cubic_val(u1_a, u1_b, du1_a, du1_b, psi_a, psi_b, psi)
-    u2_e = _hermite_cubic_val(u2_a, u2_b, du2_a, du2_b, psi_a, psi_b, psi)
-
-    # Ξ′ = Q⁻¹·F̄⁻¹·(Q⁻¹·u₂ − K̄·u₁) with Q⁻¹ = diag(1/(m − n·q))
-    q_e = equil.profiles.q_spline(psi)
-    singfac_inv = vec([1.0 / (m - q_e * n) for m in ffs.mlow:ffs.mhigh, n in ffs.nlow:ffs.nhigh])
-    fmat_lower = Matrix{ComplexF64}(undef, npert, npert)
-    mats.ideal.F_spline_lower(vec(fmat_lower), psi; hint=hint)
-    mats.ideal.K_spline(vec(kmat), psi; hint=hint)
-    du1_e = u2_e .* singfac_inv
-    du1_e .-= kmat * u1_e
-    ldiv!(LowerTriangular(fmat_lower), du1_e)
-    ldiv!(UpperTriangular(fmat_lower'), du1_e)
-    du1_e .*= singfac_inv
-
-    return u1_e[resnum, :], du1_e[resnum, :]
+    u_out = Vector{ComplexF64}(undef, npert)
+    du_out = Vector{ComplexF64}(undef, npert)
+    return _el_solution_at!(u_out, du_out, psi, resnum, odet, mats, equil, ffs, nstep, _ElSolScratch(npert))
 end
 
 """
@@ -304,13 +364,23 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
     C_coeffs = u_bnd \ edge_mn  # mpert × numpert_total
     resp.C_coeffs = C_coeffs
 
-    # Rows are independent (own vacuum solve, disjoint output row), so thread them; a surface can own several rows
-    # at integer q, so never write per-surface state. BLAS is pinned to one thread and restored in `finally`.
+    # Rows are independent (own vacuum solve, disjoint output row), so thread across rows when
+    # multiple surfaces exist and run inner vacuum serially to avoid nested `@threads` oversubscription.
     nstep = solution.step
     # ξ′ evaluation preference: the ideal EL relation, or the interpolated stored RHS for kinetic runs.
     use_el = mats.kinetic === nothing
+    inner_vac_threaded = length(resonant_pairs) == 1
+    μ₀ = 4π * 1e-7
     Utilities.with_blas_threads(1) do
-        Threads.@threads :static for row in 1:length(resonant_pairs)
+        # Warm matrix spline lazy transposes serially before spawning row tasks.
+        if use_el && !resp.unit_edge_basis && length(resonant_pairs) > 1 && Threads.nthreads() > 1
+            warm_buf = Vector{ComplexF64}(undef, numpert_total * numpert_total)
+            warm_psi = ffs.surfaces[resonant_pairs[1][1]].psifac
+            mats.ideal.F_spline_lower(warm_buf, warm_psi; hint=Ref(1))
+            mats.ideal.K_spline(warm_buf, warm_psi; hint=Ref(1))
+            mats.ideal.G_spline(warm_buf, warm_psi; hint=Ref(1))
+        end
+        Threads.@threads :greedy for row in 1:length(resonant_pairs)
             (s, nn) = resonant_pairs[row]
             sing_surf = ffs.surfaces[s]
             m_res = round(Int, sing_surf.q * nn)
@@ -321,8 +391,10 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
                 continue
             end
 
-            # Surface inductance at this surface for this n (once per pair)
-            L_surf = calc_surface_inductance(equil, sing_surf.psifac, mtheta, mlow:mhigh, nn)
+            # Surface inductance at this surface for this n (once per pair), disabling nested Vacuum threads.
+            vac_input = Vacuum.VacuumInput(equil, sing_surf.psifac, mtheta, 1, mlow:mhigh, [nn])
+            I_v = Vacuum.compute_vacuum_response(vac_input, nothing; compute_Iv=true, threaded=inner_vac_threaded).I_v
+            L_surf = inv(I_v) .* (μ₀ * (2π)^2)
 
             # Only the (m_res, m_res) diagonal element is needed for singflx
             m_idx = m_res - mlow + 1
@@ -339,12 +411,18 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
             rpsi = sing_surf.psifac + spot_psi
 
             # Ξ, Ξ′ at lpsi/rpsi as in Fortran gpeq_sol: matched → its stored Ξ′, ideal → EL relation, kinetic → stored Ξ′.
+            local u_l, ud_l, u_r, ud_r
             if resp.unit_edge_basis
                 u_l, ud_l = _matched_solution_at(lpsi, resnum, solution, nstep)
                 u_r, ud_r = _matched_solution_at(rpsi, resnum, solution, nstep)
             elseif use_el
-                u_l, ud_l = _el_solution_at(lpsi, resnum, solution, mats, equil, ffs, nstep)
-                u_r, ud_r = _el_solution_at(rpsi, resnum, solution, mats, equil, ffs, nstep)
+                el_scr = _ElSolScratch(numpert_total)
+                u_l = Vector{ComplexF64}(undef, numpert_total)
+                ud_l = Vector{ComplexF64}(undef, numpert_total)
+                u_r = Vector{ComplexF64}(undef, numpert_total)
+                ud_r = Vector{ComplexF64}(undef, numpert_total)
+                _el_solution_at!(u_l, ud_l, lpsi, resnum, solution, mats, equil, ffs, nstep, el_scr)
+                _el_solution_at!(u_r, ud_r, rpsi, resnum, solution, mats, equil, ffs, nstep, el_scr)
             else
                 u_l, ud_l = _solution_at(lpsi, sing_surf.psifac, resnum, m_res, nn, solution, equil, nstep)
                 u_r, ud_r = _solution_at(rpsi, sing_surf.psifac, resnum, m_res, nn, solution, equil, nstep)

@@ -281,7 +281,7 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
 
     @testset "heap_size_hint defaults, overrides, opt-out and allocator env hygiene" begin
         BR = GeneralizedPerturbedEquilibrium.BatchRunner
-        @test BR._resolve_heap_size_hint(nothing) == "2.0G"
+        @test BR._resolve_heap_size_hint(nothing) == "1.5G"
         @test BR._resolve_heap_size_hint("4G") == "4G"
         @test BR._resolve_heap_size_hint(" 1.5G ") == "1.5G"
         @test BR._resolve_heap_size_hint("") === nothing
@@ -294,7 +294,7 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
 
         cmd_default = BR._worker_cmd(1, "julia", ".", 1, 1, nothing, nothing, String[],
             BR._resolve_heap_size_hint(nothing), "worker.jl", "TOK")
-        @test "--heap-size-hint=2.0G" in cmd_default
+        @test "--heap-size-hint=1.5G" in cmd_default
         cmd_override = BR._worker_cmd(1, "julia", ".", 1, 1, nothing, nothing, String[],
             BR._resolve_heap_size_hint("3G"), "worker.jl", "TOK")
         @test "--heap-size-hint=3G" in cmd_override
@@ -311,11 +311,19 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         @test env_custom["MALLOC_MMAP_THRESHOLD_"] == "262144"
         @test env_custom["MALLOC_ARENA_MAX"] == "4"
 
-        # Live worker runs cleanly with heap_size_hint opt-out (:none).
-        results = run_batch([BatchTask(_BATCH_SOLOVEV; id="opt_out_hint")];
-            nworkers=1, heap_size_hint=:none, task_timeout_s=900.0, worker_startup_timeout_s=300.0)
-        @test length(results) == 1 && results[1].ok
-        @test isfinite(Float64(results[1].metrics["et1"]))
+        # Live worker runs cleanly with heap_size_hint opt-out (:none) and slimmed scalar sweep
+        # matches write_output=true bit-for-bit.
+        mktempdir() do out_dir
+            t_slim = BatchTask(_BATCH_SOLOVEV; id="opt_out_hint", write_output=false)
+            t_full = BatchTask(_BATCH_SOLOVEV; id="with_output", write_output=true, output_dir=joinpath(out_dir, "out"))
+            results = run_batch([t_slim, t_full];
+                nworkers=1, heap_size_hint=:none, task_timeout_s=900.0, worker_startup_timeout_s=300.0)
+            @test length(results) == 2 && results[1].ok && results[2].ok
+            @test isfinite(Float64(results[1].metrics["et1"]))
+            @test Float64(results[1].metrics["et1"]) == Float64(results[2].metrics["et1"])
+            @test Float64(results[1].metrics["et1_im"]) == Float64(results[2].metrics["et1_im"])
+            @test Float64(results[1].metrics["q95"]) == Float64(results[2].metrics["q95"])
+        end
     end
 
     @testset "malloc_trim probe portability and safety" begin

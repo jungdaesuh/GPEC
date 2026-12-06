@@ -196,6 +196,17 @@ Returns `(; equil, local_stability, ffs, match, resp, pe, kinetic, error_fields,
 the two-pass grid), `ffs` the result the later stages read (the matched one when the deck has
 `[Match]`), and `match` its `MatchResult`.
 """
+# True when HDF5 output or any downstream stage requires full `ForceFreeStatesResult` solution
+# profiles, outer basis, or retained matrix splines.
+function _deck_requires_ffs_state(deck, write_output::Bool)::Bool
+    return write_output ||
+        deck.match !== nothing ||
+        deck.perturbed_equilibrium !== nothing ||
+        deck.kinetic_forces !== nothing ||
+        deck.error_fields !== nothing ||
+        deck.tearing !== nothing
+end
+
 function main_from_inputs(
     inputs::Dict{String,Any},
     eq_config::Equilibrium.EquilibriumConfig,
@@ -205,7 +216,9 @@ function main_from_inputs(
     preloaded_coil_sets::Union{Nothing,Vector{ForcingTerms.CoilSet}}=nothing,
     write_output::Bool=true,
     equil::Union{Nothing,Equilibrium.PlasmaEquilibrium}=nothing,
-    local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing
+    local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing,
+    _store_solution::Bool=true,
+    _retain_mats::Bool=true
 )
     total_start = time()
     # Per-stage wall-clock seconds, written to Info/Runtimes at the end of the run.
@@ -233,8 +246,12 @@ function main_from_inputs(
     total_dt = 0.0
     try
         if deck.force_balance !== nothing
+            needs_ffs_state = _deck_requires_ffs_state(deck, write_output)
+            eff_store_solution = _store_solution || needs_ffs_state
+            eff_retain_mats = _retain_mats || needs_ffs_state
             ffs = _timed_stage(runtimes, "force_free_states", "Force-Free States") do
-                solve(ForceBalanceProblem(equil; deck.force_balance.keywords...), deck.force_balance.algorithm; verbose)
+                solve(ForceBalanceProblem(equil; deck.force_balance.keywords...), deck.force_balance.algorithm;
+                    verbose, _store_solution=eff_store_solution, _retain_mats=eff_retain_mats)
             end
             # Every later stage, local stability included, sees the equilibrium the solve formed (re-formed on the two-pass grid).
             # A supplied local stability is only valid if it was solved on this exact equilibrium with this deck's settings.

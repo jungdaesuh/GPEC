@@ -235,16 +235,34 @@ function build_result(
     free_energies::Union{Nothing,FreeBoundaryResult},
     gal_data::Union{Nothing,GalerkinResult},
     delta_prime::Union{Nothing,DeltaPrimeData},
-    basis::Union{Nothing,OuterSolutionBasis}
+    basis::Union{Nothing,OuterSolutionBasis};
+    _store_solution::Bool=true,
+    _retain_mats::Bool=true
 )
     # The ODE integrators' stores need materializing; doing it here keeps
-    # `SolutionProfiles.du_store`/`xi_s_store` populated by construction.
-    solution = if odet !== nothing
+    # `SolutionProfiles.du_store`/`xi_s_store` populated by construction unless
+    # an internal scalar-only pipeline explicitly opts out.
+    solution = if odet !== nothing && _store_solution
         materialize_derivative_stores!(odet, equil, mats, intr)
         SolutionProfiles(:el_axis, odet.step, odet.psi_store, odet.q_store,
             odet.u_store, odet.du_store, odet.xi_s_store)
     else
         nothing
+    end
+
+    # When internal scalar-only sweeps discard matrix splines, substitute minimal 1-series
+    # empty interpolants so `ForceFreeStatesResult{..., F<:MatrixSplines}` stays intact.
+    published_mats = if _retain_mats
+        mats
+    else
+        empty_spline = _empty_series_interp_complex(1; extrap=ExtendExtrap())
+        empty_ideal = IdealMatrices(;
+            A_spline=empty_spline, B_spline=empty_spline, C_spline=empty_spline,
+            D_spline_prim=empty_spline, E_spline_prim=empty_spline, H_spline=empty_spline,
+            F_spline_lower=empty_spline, F_spline_prim=empty_spline,
+            F_spline_gal=empty_spline, K_spline=empty_spline,
+            G_spline=empty_spline, J_spline=empty_spline)
+        MatrixSplines(; ideal=empty_ideal, kinetic=nothing, _hint=Ref(1))
     end
 
     kinetic = (kmsing=intr.kmsing, kinsing=intr.kinsing, scan_psi=intr.kinsing_scan_psi,
@@ -267,7 +285,7 @@ function build_result(
         nothing, nothing, integrator, ctrl, equil,
         intr.mlow, intr.mhigh, intr.mpert, intr.nlow, intr.nhigh, intr.npert, intr.numpert_total,
         intr.psilow, intr.psilim, intr.qlim, intr.q1lim, intr.wall_settings,
-        metric, mats, intr.sing, kinetic,
+        metric, published_mats, intr.sing, kinetic,
         closure, bpen, nothing,
         solution, odet, wp, free_energies, delta_prime, basis, gal_data, nothing
     )

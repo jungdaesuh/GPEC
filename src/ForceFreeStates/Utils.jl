@@ -7,16 +7,20 @@ stores are not grown here; `materialize_derivative_stores!` fills them at exact 
 function resize_storage!(odet::OdeState)
     oldlen = size(odet.u_store, 4)
     newlen = 2 * oldlen
+    nkeep = min(odet.step, oldlen)
 
     u_new = Array{ComplexF64,4}(undef, odet.numpert_total, odet.numpert_total, 2, newlen)
     psi_new = Vector{Float64}(undef, newlen)
     q_new = Vector{Float64}(undef, newlen)
     crit_new = Vector{Float64}(undef, newlen)
 
-    @views u_new[:, :, :, 1:odet.step] .= odet.u_store[:, :, :, 1:odet.step]
-    @views psi_new[1:odet.step] .= odet.psi_store[1:odet.step]
-    @views q_new[1:odet.step] .= odet.q_store[1:odet.step]
-    @views crit_new[1:odet.step] .= odet.crit_store[1:odet.step]
+    if nkeep > 0
+        stride_step = odet.numpert_total * odet.numpert_total * 2
+        copyto!(u_new, 1, odet.u_store, 1, stride_step * nkeep)
+        copyto!(psi_new, 1, odet.psi_store, 1, nkeep)
+        copyto!(q_new, 1, odet.q_store, 1, nkeep)
+        copyto!(crit_new, 1, odet.crit_store, 1, nkeep)
+    end
 
     odet.u_store = u_new
     odet.psi_store = psi_new
@@ -31,10 +35,16 @@ Trim `u_store`, `psi_store` and `q_store` to the current step count. The derivat
 alone: they are either empty (filled later by `materialize_derivative_stores!`) or already exact-size.
 """
 function trim_storage!(odet::OdeState)
-    resize!(odet.psi_store, odet.step)
-    resize!(odet.q_store, odet.step)
-    resize!(odet.crit_store, odet.step)
-    odet.u_store = odet.u_store[:, :, :, 1:odet.step]
+    nstep = odet.step
+    resize!(odet.psi_store, nstep)
+    resize!(odet.q_store, nstep)
+    resize!(odet.crit_store, nstep)
+    if size(odet.u_store, 4) != nstep
+        N = odet.numpert_total
+        u_trimmed = Array{ComplexF64,4}(undef, N, N, 2, nstep)
+        nstep > 0 && copyto!(u_trimmed, 1, odet.u_store, 1, N * N * 2 * nstep)
+        odet.u_store = u_trimmed
+    end
 end
 
 """
@@ -77,6 +87,55 @@ function store_ode_data!(odet::OdeState, psi::Float64, u)
     odet.step += 1
 end
 
+# Compute du_store (du1 only) and xi_s_store across a contiguous step range using per-task scratch
+# and spline hints. Caller owns `Utilities.with_blas_threads(1)`.
+@with_pool pool function _materialize_deriv_range!(
+    du_store::Array{ComplexF64,3},
+    xi_s_store::Array{ComplexF64,3},
+    u_store::Array{ComplexF64,4},
+    psi_store::Vector{Float64},
+    equil::Equilibrium.PlasmaEquilibrium,
+    mats::MatrixSplines,
+    intr::ModeSpace,
+    kinetic::Bool,
+    step_range::UnitRange{Int}
+)
+    N = intr.numpert_total
+    npert = intr.npert
+    amat = acquire!(pool, ComplexF64, N, N)
+    bmat = similar!(pool, amat)
+    cmat = similar!(pool, amat)
+    spline_hint = Ref(1)
+    mats_hint = Ref(1)
+
+    if !kinetic
+        singfac_vec = acquire!(pool, Float64, N)
+        fmat_lower = similar!(pool, amat)
+        kmat = similar!(pool, amat)
+        @views for istep in step_range
+            psi = psi_store[istep]
+            u1 = u_store[:, :, 1, istep]
+            u2 = u_store[:, :, 2, istep]
+            du1 = du_store[:, :, istep]
+            _el_du1_ideal_scratch!(du1, u1, u2, equil, mats, intr, psi, spline_hint, mats_hint,
+                singfac_vec, fmat_lower, kmat)
+            _compute_node_xi_s_singlethread!(xi_s_store[:, :, istep], du1, u1, mats, psi,
+                amat, bmat, cmat; kinetic=false, hint=mats_hint, npert=npert)
+        end
+    else
+        @views for istep in step_range
+            psi = psi_store[istep]
+            u1 = u_store[:, :, 1, istep]
+            u2 = u_store[:, :, 2, istep]
+            du1 = du_store[:, :, istep]
+            _el_du1!(du1, u1, u2, true, equil, mats, intr, psi, spline_hint, mats_hint)
+            _compute_node_xi_s_singlethread!(xi_s_store[:, :, istep], du1, u1, mats, psi,
+                amat, bmat, cmat; kinetic=true, hint=mats_hint, npert=npert)
+        end
+    end
+    return nothing
+end
+
 """
     materialize_derivative_stores!(odet, equil, mats, intr) -> Bool
 
@@ -104,20 +163,28 @@ function materialize_derivative_stores!(
 
         kinetic = mats.kinetic !== nothing
         nstep = min(odet.step, size(odet.u_store, 4))
-        npert = odet.numpert_total
-        odet.du_store = Array{ComplexF64}(undef, npert, npert, nstep)
-        odet.xi_s_store = Array{ComplexF64}(undef, npert, npert, nstep)
+        N = odet.numpert_total
+        odet.du_store = Array{ComplexF64}(undef, N, N, nstep)
+        odet.xi_s_store = Array{ComplexF64}(undef, N, N, nstep)
 
-        du = zeros(ComplexF64, npert, npert, 2)
-        u = zeros(ComplexF64, npert, npert, 2)
-        @views for istep in 1:nstep
-            u .= odet.u_store[:, :, :, istep]
-            odet.q = el_derivatives!(du, u, kinetic, equil, mats, intr, odet.psi_store[istep], odet.spline_hint, odet.mats_hint)
-            odet.du_store[:, :, istep] .= du[:, :, 1]
-            compute_node_xi_s!(odet.xi_s_store[:, :, istep], du[:, :, 1], u[:, :, 1], mats, odet.psi_store[istep];
-                kinetic=kinetic, hint=odet.mats_hint)
+        nthreads = Threads.nthreads()
+        if nthreads > 1 && nstep >= 2
+            # Warm step 1 serially so lazy spline transposes initialize once before spawning tasks.
+            _materialize_deriv_range!(odet.du_store, odet.xi_s_store, odet.u_store, odet.psi_store,
+                equil, mats, intr, kinetic, 1:1)
+            rem = nstep - 1
+            nchunk = min(nthreads, rem)
+            Threads.@threads :greedy for t in 1:nchunk
+                i1 = 2 + div((t - 1) * rem, nchunk)
+                i2 = 1 + div(t * rem, nchunk)
+                _materialize_deriv_range!(odet.du_store, odet.xi_s_store, odet.u_store, odet.psi_store,
+                    equil, mats, intr, kinetic, i1:i2)
+            end
+        else
+            _materialize_deriv_range!(odet.du_store, odet.xi_s_store, odet.u_store, odet.psi_store,
+                equil, mats, intr, kinetic, 1:nstep)
         end
-
+        odet.q = equil.profiles.q_spline(odet.psi_store[nstep]; hint=odet.spline_hint)
         odet.du_store_populated = true
         return true
     end

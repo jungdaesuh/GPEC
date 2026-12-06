@@ -12,7 +12,7 @@ Options:
   --blas-pkg NAME      Load a BLAS package before GPEC (e.g. AOCL, MKL)
   --blas-lib PATH      Forward a BLAS shared library instead of a package
   --load-pkg NAME      Load an optional package in each worker (e.g. IMASdd; repeatable)
-  --heap-size-hint H   Julia --heap-size-hint per worker (default: 2.0G; pass "" or "none" to disable)
+  --heap-size-hint H   Julia --heap-size-hint per worker (default: 1.5G; pass "" or "none" to disable)
   --nn 1,2,3           Solve each listed toroidal mode separately per deck
   --write-output       Write gpec.h5 / gpec_n<n>.h5 under --output-root
   --output-root DIR    Root for isolated per-task output directories

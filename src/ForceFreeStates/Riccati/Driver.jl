@@ -25,7 +25,9 @@ function riccati_eulerlagrange_integration(
         rtol = ctrl.algorithm.eulerlagrange_tolerance
         propagators = chunk_propagators(chunks, bases, rtol, equil, mats, ModeIndices(intr))
         odet.total_steps += sum(p -> length(p.psi) - 1, propagators)
-        columns = _assemble_propagators_serially!(odet, propagators, chunks, ctrl, equil, intr)
+        edge_scan_active = ctrl.dW_edge_scan_start < intr.psilim
+        columns = _assemble_propagators_serially!(odet, propagators, chunks, ctrl, equil, intr;
+            populate_u_store=edge_scan_active ? :edge : :none)
 
         if scan_edge_dW!(odet, ctrl, equil, mats, intr)
             # The edge moved in: shorten the chunk list and multiply the propagators again over the new domain.
@@ -37,14 +39,15 @@ function riccati_eulerlagrange_integration(
             end
             fill!(odet.u, 0)
             initialize_el_at_axis!(odet, ctrl, mats, equil.profiles, intr)
-            columns = _assemble_propagators_serially!(odet, propagators, chunks, ctrl, equil, intr)
+            columns = _assemble_propagators_serially!(odet, propagators, chunks, ctrl, equil, intr;
+                populate_u_store=:none)
         end
         compute_delta_prime_from_ca!(odet, intr, equil)
 
         if intr.verbose
             @info "Evaluating fixed-boundary stability criterion"
         end
-        odet.nzero = evaluate_stability_criterion!(odet, equil.profiles)
+        odet.nzero = _evaluate_riccati_stability_criterion!(odet, propagators, columns, equil.profiles; npert=intr.npert)
         restore_solution_columns!(odet, propagators, chunks, columns)
         fill_crossings!(odet, bases, crossing_fill_fractions(ctrl), equil, intr)
 
@@ -89,14 +92,15 @@ function stored_step_indices(prop::ChunkPropagator, chunk::IntegrationChunk, aft
             i == length(order) || i % ctrl.algorithm.save_interval == 0 || prop.psi[k] >= ctrl.dW_edge_scan_start]
 end
 
-# Multiply the chunk propagators from the axis outward, crossing each singular surface, and fill `odet`'s stores
-# with the (S, I) state at every stored step. Returns what later stages need to rebuild solutions from the
-# propagators: `axis_state` (2N × N, the state entering the first crossing chunk), `starts` (per chunk, the
-# 2N × N coefficients its propagator multiplies), `stored` and `slots` (per chunk, the stored solver steps and the
-# store slot before its first), and `continuations` (per crossing chunk, from `cross_singular_surface!`).
+# Multiply the chunk propagators from the axis outward, crossing each singular surface, and fill `odet`'s stores.
+# `populate_u_store` controls how much of `odet.u_store` is populated with reduced `(S, I)` states:
+#   - `:all`  - every stored step (default for direct callers)
+#   - `:edge` - only steps with `psi >= ctrl.dW_edge_scan_start` (consumed by `scan_edge_dW!`)
+#   - `:none` - skip writing `u_store` (stability is evaluated on the fly, then `restore_solution_columns!` writes once)
 function _assemble_propagators_serially!(odet::OdeState, propagators::Vector{ChunkPropagator},
     chunks::Vector{IntegrationChunk}, ctrl::ForceFreeStatesControl,
-    equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal)
+    equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal;
+    populate_u_store::Symbol=:all)
     N = intr.numpert_total
     stored = [stored_step_indices(propagators[i], chunks[i], i > 1 && chunks[i-1].needs_crossing, ctrl) for i in eachindex(chunks)]
     slots = cumsum([0; length.(stored)])
@@ -126,30 +130,156 @@ function _assemble_propagators_serially!(odet::OdeState, propagators::Vector{Chu
         end
     end
     odet.q = equil.profiles.q_spline(odet.psifac)
+    qhint = Ref(1)
     for (i, prop) in enumerate(propagators), (j, k) in enumerate(stored[i])
         odet.psi_store[slots[i]+j] = prop.psi[k]
-        odet.q_store[slots[i]+j] = equil.profiles.q_spline(prop.psi[k])
+        odet.q_store[slots[i]+j] = equil.profiles.q_spline(prop.psi[k]; hint=qhint)
     end
-    store_propagated!(odet.u_store, propagators, starts, stored, slots; reduce=true)
+    if populate_u_store === :all
+        store_propagated!(odet.u_store, propagators, starts, stored, slots; reduce=true)
+    elseif populate_u_store === :edge
+        store_propagated!(odet.u_store, propagators, starts, stored, slots;
+            reduce=true, min_psi=ctrl.dW_edge_scan_start)
+    elseif populate_u_store !== :none
+        throw(ArgumentError("populate_u_store must be :all, :edge, or :none, got :$populate_u_store"))
+    end
     return (; axis_state, starts, stored, slots, continuations)
 end
 
 # Fill `u_store` with each chunk's propagator at its stored steps times that chunk's `coefficients` (2N × N),
-# reduced to (S, I) when `reduce`.
+# reduced to (S, I) when `reduce`. When `min_psi` is finite, only steps with `psi >= min_psi` are computed.
 function store_propagated!(u_store::Array{ComplexF64,4}, propagators::Vector{ChunkPropagator},
-    coefficients::Vector{Matrix{ComplexF64}}, stored::Vector{Vector{Int}}, slots::Vector{Int}; reduce::Bool)
+    coefficients::Vector{Matrix{ComplexF64}}, stored::Vector{Vector{Int}}, slots::Vector{Int};
+    reduce::Bool, min_psi::Float64=-Inf)
     N = size(u_store, 1)
     Utilities.with_blas_threads(1) do
         Threads.@threads :greedy for i in eachindex(propagators)
-            u = zeros(ComplexF64, N, N, 2)
-            U2_work = Matrix{ComplexF64}(undef, N, N)
-            for (j, k) in enumerate(stored[i])
-                state_from_basis!(u, propagators[i].steps[k], coefficients[i])
+            prop = propagators[i]
+            idxs = stored[i]
+            # Skip chunks whose stored steps all lie below min_psi.
+            if isfinite(min_psi) && !any(k -> prop.psi[k] >= min_psi, idxs)
+                continue
+            end
+            u = Array{ComplexF64,3}(undef, N, N, 2)
+            U2_work = reduce ? Matrix{ComplexF64}(undef, N, N) : Matrix{ComplexF64}(undef, 0, 0)
+            for (j, k) in enumerate(idxs)
+                isfinite(min_psi) && prop.psi[k] < min_psi && continue
+                state_from_basis!(u, prop.steps[k], coefficients[i])
                 reduce && renormalize_riccati_inplace!(u, N, U2_work)
                 @views u_store[:, :, :, slots[i]+j] .= u
             end
         end
     end
+end
+
+# Reconstruct a single reduced `(S, I)` state at global step index `istep` on demand (used only
+# when a sign change in `crit_store` needs midpoint zero-crossing confirmation).
+function _riccati_reduced_state_at!(
+    u::Array{ComplexF64,3},
+    U2_work::Matrix{ComplexF64},
+    propagators::Vector{ChunkPropagator},
+    starts::Vector{Matrix{ComplexF64}},
+    stored::Vector{Vector{Int}},
+    slots::Vector{Int},
+    istep::Int
+)
+    # Find chunk `ic` whose stored range `(slots[ic]+1):slots[ic+1]` contains `istep`.
+    ic = searchsortedlast(slots, istep - 1)
+    j = istep - slots[ic]
+    k = stored[ic][j]
+    state_from_basis!(u, propagators[ic].steps[k], starts[ic])
+    renormalize_riccati_inplace!(u, size(u, 1), U2_work)
+    return u
+end
+
+# Evaluate fixed-boundary stability across one chunk's stored steps using task-local scratch.
+function _evaluate_riccati_chunk_stability!(
+    crit_store::Vector{Float64},
+    nonherm::Vector{Bool},
+    psi_store::Vector{Float64},
+    prop::ChunkPropagator,
+    coeff::Matrix{ComplexF64},
+    idxs::Vector{Int},
+    base::Int,
+    profiles::Equilibrium.ProfileSplines,
+    N::Int,
+    npert::Int
+)
+    u = Array{ComplexF64,3}(undef, N, N, 2)
+    U2_work = Matrix{ComplexF64}(undef, N, N)
+    scr = _StabilityScratch(N, npert)
+    hint = Ref(1)
+    for (j, k) in enumerate(idxs)
+        istep = base + j
+        state_from_basis!(u, prop.steps[k], coeff)
+        renormalize_riccati_inplace!(u, N, U2_work)
+        # `u[:, :, 1]` holds reduced S = U₁U₂⁻¹ directly (skipping redundant lu!(I)).
+        crit, nonherm[istep] = _compute_smallest_eigenvalue_from_wp_inv!(@view(u[:, :, 1]), scr)
+        crit_store[istep] = crit * profiles.dVdpsi_spline(psi_store[istep]; hint=hint)^2
+    end
+    return nothing
+end
+
+# Compute `odet.crit_store` and zero-crossing count on the fly from per-chunk reduced `(S, I)`
+# states during a single parallel pass without writing `(S, I)` into `odet.u_store`.
+function _evaluate_riccati_stability_criterion!(
+    odet::OdeState,
+    propagators::Vector{ChunkPropagator},
+    columns,
+    profiles::Equilibrium.ProfileSplines;
+    npert::Int=1
+)
+    (; starts, stored, slots) = columns
+    nstep = odet.step
+    N = size(odet.u, 1)
+    resize!(odet.crit_store, nstep)
+    nonherm = fill(false, nstep)
+
+    if nstep > 0
+        Utilities.with_blas_threads(1) do
+            Threads.@threads :greedy for i in eachindex(propagators)
+                idxs = stored[i]
+                isempty(idxs) && continue
+                _evaluate_riccati_chunk_stability!(odet.crit_store, nonherm, odet.psi_store,
+                    propagators[i], starts[i], idxs, slots[i], profiles, N, npert)
+            end
+        end
+    end
+
+    # Confirm sign changes using the exact reduced (S, I) endpoints at only the crossing steps.
+    nzero = 0
+    if nstep >= 2
+        u_curr = Array{ComplexF64,3}(undef, N, N, 2)
+        u_prev = Array{ComplexF64,3}(undef, N, N, 2)
+        u_mid = Array{ComplexF64,3}(undef, N, N, 2)
+        U2_work = Matrix{ComplexF64}(undef, N, N)
+        scr = _StabilityScratch(N, npert)
+        for istep in 2:nstep
+            crit, crit_prev = odet.crit_store[istep], odet.crit_store[istep-1]
+            crit * crit_prev < 0 || continue
+            psi = odet.psi_store[istep]
+            fac = crit / (crit - crit_prev)
+            psi_mid = psi - fac * (psi - odet.psi_store[istep-1])
+            _riccati_reduced_state_at!(u_curr, U2_work, propagators, starts, stored, slots, istep)
+            _riccati_reduced_state_at!(u_prev, U2_work, propagators, starts, stored, slots, istep - 1)
+            @. u_mid = u_curr - fac * (u_curr - u_prev)
+            # Linear combination of two (S, I) states keeps U₂ == I, so reduced=true is exact.
+            crit_mid = first(_compute_smallest_eigenvalue_with_scratch!(u_mid, scr; reduced=true)) *
+                       profiles.dVdpsi_spline(psi_mid; hint=odet.spline_hint)^2
+            confirmed = (crit_mid - crit) * (crit_mid - crit_prev) < 0 && abs(crit_mid) < 0.5 * min(abs(crit), abs(crit_prev))
+            if confirmed
+                @info "Zero crossing detected at ψ = $(@sprintf("%.3f", psi_mid))"
+                nzero += 1
+            end
+        end
+    end
+
+    nonherm_count = count(nonherm)
+    if nonherm_count > 0
+        @warn "W inverse matrix was non-Hermitian beyond tolerance at $nonherm_count integration step(s)"
+    end
+
+    return nzero
 end
 
 # Rewrite `odet.u_store` from (S, I) into solution columns that are continuous in ψ and equal (S, I) at the edge:

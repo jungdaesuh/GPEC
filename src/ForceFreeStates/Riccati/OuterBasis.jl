@@ -43,33 +43,57 @@ function outer_solution_basis(coefficients::Matrix{ComplexF64}, propagators::Vec
     q = Vector{Float64}(undef, ngrid)
     xi = Array{ComplexF64}(undef, N, ngrid, nsol)
     xi_deriv = Array{ComplexF64}(undef, N, ngrid, nsol)
-    # ξ and ξ′ of the state `u` at ψ, into `node`.
-    function store!(node, psi_node, u, du, hints)
+    # ξ and ξ′ of the state `u` at ψ, into `node`, computing du1 only (skipping G_spline and du2).
+    function store!(node, psi_node, u, du1, hints, singfac_vec, fmat_lower, kmat)
         psi[node] = psi_node
-        q[node] = el_derivatives!(du, u, false, equil, mats, modes, psi_node, hints...)
+        q[node] = _el_du1_ideal_scratch!(du1, @view(u[:, :, 1]), @view(u[:, :, 2]),
+            equil, mats, modes, psi_node, hints[1], hints[2], singfac_vec, fmat_lower, kmat)
         @views xi[:, node, :] .= u[:, :, 1]
-        @views xi_deriv[:, node, :] .= du[:, :, 1]
+        @views xi_deriv[:, node, :] .= du1
     end
     Utilities.with_blas_threads(1) do
+        # Warm spline transposes serially on the first stored chunk when threading.
+        first_chunk = findfirst(i -> !isempty(stored[i]), eachindex(chunks))
+        if Threads.nthreads() > 1 && first_chunk !== nothing
+            u0 = Array{ComplexF64,3}(undef, N, nsol, 2)
+            du1_0 = Matrix{ComplexF64}(undef, N, nsol)
+            sf0 = Vector{Float64}(undef, N)
+            fm0 = Matrix{ComplexF64}(undef, N, N)
+            km0 = Matrix{ComplexF64}(undef, N, N)
+            hints0 = (Ref(1), Ref(1))
+            k0 = stored[first_chunk][1]
+            store!(place[slots[first_chunk]+1], propagators[first_chunk].psi[k0],
+                state_from_basis!(u0, propagators[first_chunk].steps[k0], chunk_coefficients[first_chunk]),
+                du1_0, hints0, sf0, fm0, km0)
+        end
         Threads.@threads :greedy for i in eachindex(chunks)
-            # `local`: each task owns its work arrays.
-            local u = zeros(ComplexF64, N, nsol, 2)
-            local du = zeros(ComplexF64, N, nsol, 2)
+            isempty(stored[i]) && continue
+            local u = Array{ComplexF64,3}(undef, N, nsol, 2)
+            local du1 = Matrix{ComplexF64}(undef, N, nsol)
+            local sf_vec = Vector{Float64}(undef, N)
+            local fmat_l = Matrix{ComplexF64}(undef, N, N)
+            local kmat_l = Matrix{ComplexF64}(undef, N, N)
             local hints = (Ref(1), Ref(1))
             for (j, k) in enumerate(stored[i])
-                store!(place[slots[i]+j], propagators[i].psi[k], state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]), du, hints)
+                store!(place[slots[i]+j], propagators[i].psi[k],
+                    state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]),
+                    du1, hints, sf_vec, fmat_l, kmat_l)
             end
         end
     end
 
-    series_du = zeros(ComplexF64, N, nsol, 2)
+    series_du1 = Matrix{ComplexF64}(undef, N, nsol)
+    series_sf = Vector{Float64}(undef, N)
+    series_fm = Matrix{ComplexF64}(undef, N, N)
+    series_km = Matrix{ComplexF64}(undef, N, N)
     series_hints = (Ref(1), Ref(1))
     for (k, (psi_node, u)) in enumerate(fills)
-        store!(place[slots[end]+k], psi_node, u, series_du, series_hints)
+        store!(place[slots[end]+k], psi_node, u, series_du1, series_hints, series_sf, series_fm, series_km)
     end
 
     xi_cut = copy(xi)
     cut_range = Matrix{Float64}(undef, length(i_crossings), 2)
+    leading = Array{ComplexF64,3}(undef, N, 2, 2)
     for (j, ic) in enumerate(i_crossings)
         surface = surfaces[chunks[ic].ising]
         ipert = 1 + surface.m[1] - modes.mlow + (surface.n[1] - modes.nlow) * modes.mpert
@@ -79,11 +103,16 @@ function outer_solution_basis(coefficients::Matrix{ComplexF64}, propagators::Vec
         sides = ((basis.left_series, ic, findall(p -> cut_range[j, 1] <= p < surface.psifac, psi)),
             (basis.right_series, ic + 1, findall(p -> surface.psifac < p <= cut_range[j, 2], psi)))
         for (series, i, nodes) in sides
-            big = transpose(@view chunk_coefficients[i][ipert, :])
-            small = transpose(@view chunk_coefficients[i][ipert+N, :])
+            cc = chunk_coefficients[i]
             for node in nodes
-                leading = sing_get_ua_res_cut(series, abs(psi[node] - surface.psifac))
-                @views xi_cut[:, node, :] .-= leading[:, 1, 1] .* big .+ leading[:, 2, 1] .* small
+                sing_get_ua_res_cut!(leading, series, abs(psi[node] - surface.psifac))
+                @inbounds for col in 1:nsol
+                    b_c = cc[ipert, col]
+                    s_c = cc[ipert + N, col]
+                    for row in 1:N
+                        xi_cut[row, node, col] -= leading[row, 1, 1] * b_c + leading[row, 2, 1] * s_c
+                    end
+                end
             end
         end
     end

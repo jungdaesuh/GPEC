@@ -250,4 +250,47 @@
         @test_throws ArgumentError multi_box_amr_scan(f, boxes;
             pole_magnitude_threshold=-1.0)
     end
+
+    @testset "amr_scan initial_cache reuse and multi_box_amr_scan zero duplicate prescreen evals" begin
+        # initial_cache skips pre-populated points without mutating caller's dictionary.
+        seed_cache = Dict{ComplexF64,ComplexF64}()
+        f_poly(Q) = ComplexF64(Q)^2 - (0.25 + 0.1im)
+        for re in range(-1.0, 1.0; length=3), imv in range(-1.0, 1.0; length=3)
+            q = ComplexF64(re, imv)
+            seed_cache[q] = f_poly(q)
+        end
+        seed_snap = copy(seed_cache)
+        evals = Threads.Atomic{Int}(0)
+        function counting_poly(Q)
+            Threads.atomic_add!(evals, 1)
+            return f_poly(Q)
+        end
+        amr_cached = amr_scan(counting_poly, (-1.0, 1.0), (-1.0, 1.0);
+            nre0=2, nim0=2, passes=0, initial_cache=seed_cache)
+        @test evals[] == 0
+        @test seed_cache == seed_snap
+        @test length(amr_cached.Q) == 9
+
+        # multi_box_amr_scan passes each active box's prescreen cache to amr_scan so the
+        # initial grid is not evaluated twice when prescreen grid matches nre0 × nim0.
+        box_evals = Threads.Atomic{Int}(0)
+        function counting_stripe(Q)
+            Threads.atomic_add!(box_evals, 1)
+            return (ComplexF64(Q) - 0.0) / (ComplexF64(Q) - (-50.0)) + (1.0 + 1.0im)
+        end
+        boxes = [((-75.0, -25.0), (-25.0, 25.0)),
+            ((-25.0, 25.0), (-25.0, 25.0)),
+            ((25.0, 75.0), (-25.0, 25.0))]
+        res0 = multi_box_amr_scan(counting_stripe, boxes;
+            pole_magnitude_threshold=10.0,
+            prescreen_nre=8, prescreen_nim=8,
+            nre0=8, nim0=8, passes=0,
+            max_cells=10_000,
+            max_cells_action=:warn_truncate,
+            parallel=false)
+        @test res0.box_activity[1] != NoActivity && res0.box_activity[2] != NoActivity
+        @test res0.box_activity[3] == NoActivity
+        # With passes=0 and identical prescreen/initial grids, AMR adds zero extra evaluations.
+        @test box_evals[] == res0.prescreen_evals
+    end
 end
