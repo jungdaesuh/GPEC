@@ -315,9 +315,16 @@ end
     AutoGridRefinement
 
 The inputs of the solve that last refined a [`PlasmaEquilibrium`](@ref) on the two-pass auto grid,
-recorded so a later solve can reuse that grid when it covers the requested modes. Fields:
-`nlow`/`nhigh` (toroidal mode range), `singfac_min`, `psi_accuracy`, `kinetic_data` (identity of the
-attached profiles the grid was built from), and `kinetic_source` (the kinetic model, if any).
+recorded so a later solve can reuse that grid when it covers the requested modes.
+
+## Fields
+
+  - `nlow::Int`: lowest toroidal mode number covered by the refined grid
+  - `nhigh::Int`: highest toroidal mode number covered by the refined grid
+  - `singfac_min::Float64`: minimum rational-surface standoff used when placing grid points
+  - `psi_accuracy::Float64`: target radial accuracy used by the auto-grid builder
+  - `kinetic_data::Union{Nothing,KineticProfileData}`: identity of the attached kinetic profiles the grid was built from
+  - `kinetic_source::Any`: kinetic source model used for the refinement, or `nothing`
 """
 struct AutoGridRefinement
     nlow::Int

@@ -160,7 +160,7 @@ rotation-scan points (e.g. `NTVLimits.efc_couplings`) and multi-species solves:
     nl, method_char, wdfac, divxfac)` and bounded by `max_entries`.
   - `orbit_geoms`: ephemeral per-Δω cache of `(_EquilOrbitGeometry)` shared across distinct
     perturbations (`kf_full` and `kf_res`) at identical `(ψ, n, method_char, wdfac)` and cleared
-    between Δω points via [`_clear_orbit_cache!`](@ref).
+    between Δω points via `_clear_orbit_cache!`.
 
 ## Fields
 

@@ -411,12 +411,16 @@ end
 
         # Differential parity vs DelaunayTriangulation on real AMR quadtree snapshots when test extra is available.
         if _HAS_DELAUNAY_TRI_AMR
-            for f_test in (
-                Q -> ComplexF64(Q) - (0.42 + 0.27im),
-                Q -> (ComplexF64(Q) - (0.3 + 0.5im)) * (ComplexF64(Q) - (-0.4 + 0.1im)),
-                Q -> (ComplexF64(Q) - (0.4 + 0.2im)) / (ComplexF64(Q) - (-0.5 + 0.6im)),
+            re_lo, re_hi = -1.2, 1.2
+            im_lo, im_hi = -0.5, 1.2
+            nre0, nim0, passes = 8, 6, 3
+            finest_cell_diag = hypot((re_hi - re_lo) / (nre0 * 2^passes), (im_hi - im_lo) / (nim0 * 2^passes))
+            for (f_test, expected_roots) in (
+                (Q -> ComplexF64(Q) - (0.42 + 0.27im), ComplexF64[0.42 + 0.27im]),
+                (Q -> (ComplexF64(Q) - (0.3 + 0.5im)) * (ComplexF64(Q) - (-0.4 + 0.1im)), ComplexF64[0.3 + 0.5im, -0.4 + 0.1im]),
+                (Q -> (ComplexF64(Q) - (0.4 + 0.2im)) / (ComplexF64(Q) - (-0.5 + 0.6im)), ComplexF64[0.4 + 0.2im]),
             )
-                amr_snap = amr_scan(f_test, (-1.2, 1.2), (-0.5, 1.2); nre0=8, nim0=6, passes=3)
+                amr_snap = amr_scan(f_test, (re_lo, re_hi), (im_lo, im_hi); nre0=nre0, nim0=nim0, passes=passes)
                 pts_snap = [(real(q), imag(q)) for q in amr_snap.Q]
                 tris_own = D._delaunay_triangulate_2d(pts_snap)
                 tri_ref = DelaunayTriangulation.triangulate(pts_snap; rng=Xoshiro(0))
@@ -430,6 +434,56 @@ end
                 if length(pts_snap) <= 300
                     _verify_delaunay_mesh(pts_snap, tris_own)
                 end
+
+                # Root-level differential parity: run the exact same marching-triangles +
+                # chaining + analysis pipeline on both triangulations (own Bowyer-Watson vs
+                # DelaunayTriangulation oracle), verifying both unpolished (within finest cell
+                # diagonal) and polished (<= 1e-10) root agreement.
+                function _extract_from_tris(tris, Q, Δ; residual=nothing, polish=false)
+                    re_segs = NamedTuple{(:p1, :p2, :a1, :a2),Tuple{ComplexF64,ComplexF64,Float64,Float64}}[]
+                    im_segs = NamedTuple{(:p1, :p2, :a1, :a2),Tuple{ComplexF64,ComplexF64,Float64,Float64}}[]
+                    for (i1, i2, i3) in tris
+                        re_seg, im_seg = D._march_triangle(Q[i1], Q[i2], Q[i3], Δ[i1], Δ[i2], Δ[i3], 0.0, 0.0)
+                        re_seg !== nothing && push!(re_segs, re_seg)
+                        im_seg !== nothing && push!(im_segs, im_seg)
+                    end
+                    re_paths, _ = D._chain_segments(re_segs)
+                    im_paths, im_re_vals = D._chain_segments(im_segs)
+                    return D._run_analysis(
+                        re_paths,
+                        im_paths,
+                        im_re_vals,
+                        1.0;
+                        pole_threshold=10.0,
+                        filter_above_poles=true,
+                        filter_outside_re=true,
+                        residual=residual,
+                        validity_scale=D._residual_scale(Δ),
+                        polish=polish
+                    )
+                end
+                res_own_unpol = _extract_from_tris(tris_own, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=false)
+                res_ref_unpol = _extract_from_tris(tris_ref, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=false)
+                res_own_pol = _extract_from_tris(tris_own, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=true)
+                res_ref_pol = _extract_from_tris(tris_ref, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=true)
+                @test length(res_own_unpol.valid_roots) == length(expected_roots)
+                @test length(res_ref_unpol.valid_roots) == length(expected_roots)
+                for z0 in expected_roots
+                    own_u = res_own_unpol.valid_roots[argmin(abs.(res_own_unpol.valid_roots .- z0))]
+                    ref_u = res_ref_unpol.valid_roots[argmin(abs.(res_ref_unpol.valid_roots .- z0))]
+                    own_p = res_own_pol.valid_roots[argmin(abs.(res_own_pol.valid_roots .- z0))]
+                    ref_p = res_ref_pol.valid_roots[argmin(abs.(res_ref_pol.valid_roots .- z0))]
+                    @test abs(own_u - ref_u) <= finest_cell_diag
+                    @test abs(own_u - z0) <= finest_cell_diag
+                    @test abs(own_p - ref_p) <= 1e-10
+                    @test abs(own_p - z0) <= 1e-10
+                end
+                gr_unpol = find_growth_rates(amr_snap, 1.0; residual=f_test, polish=false)
+                gr_pol = find_growth_rates(amr_snap, 1.0; residual=f_test, polish=true)
+                top_expected = expected_roots[argmax(imag.(expected_roots))]
+                @test abs(gr_unpol.Q_root - res_ref_unpol.Q_root) <= finest_cell_diag
+                @test abs(gr_pol.Q_root - res_ref_pol.Q_root) <= 1e-10
+                @test abs(gr_pol.Q_root - top_expected) <= 1e-10
             end
         else
             loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))

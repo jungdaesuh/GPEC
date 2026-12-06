@@ -385,7 +385,7 @@ function verify_blas_abi(; rtol::Real=1e-12, throw_on_fail::Bool=false)::Bool
     failures = String[]
     check(ok, what) = ok || push!(failures, what)
     try
-        # 1. Complex dot product: exercises the Fortran complex-return ABI of zdotc.
+        # Complex dot product: exercises the Fortran complex-return ABI of zdotc.
         x = ComplexF64[1 + 2im, -3 + 0.5im, 0.25 - 1.5im, 2 - 0.75im]
         y = ComplexF64[-0.5 + im, 2.5 - im, 1.25 + 0.5im, -1 + 2im]
         dot_ref = zero(ComplexF64)
@@ -397,7 +397,7 @@ function verify_blas_abi(; rtol::Real=1e-12, throw_on_fail::Bool=false)::Bool
         check(_blas_verify_close(dot(x, y), dot_ref, tolerance),
               "complex dot(x, y) mismatch")
 
-        # 2. Complex GEMM on a deterministic 4x4 pair.
+        # Complex GEMM on a deterministic 4x4 pair.
         A = ComplexF64[1+im 2-im 0.5im 1; -1+0.5im 3-2im 1+im -0.5;
                        2im 1-3im 2+0im 1.5-0.5im; 0.5 -1+im 2im 3+im]
         B = ComplexF64[-1+2im 0.5im 1-im 2; 1-0.5im 2+im -1+0im 0.25;
@@ -407,7 +407,7 @@ function verify_blas_abi(; rtol::Real=1e-12, throw_on_fail::Bool=false)::Bool
         check(_blas_verify_close(BLAS.gemm('N', 'N', A, B), gemm_ref, tolerance),
               "complex BLAS.gemm mismatch")
 
-        # 3. Dense Hermitian positive-definite Cholesky (potrf/potrs), as used by
+        # Dense Hermitian positive-definite Cholesky (potrf/potrs), as used by
         # EulerLagrange and Riccati.
         n = 4
         H = zeros(ComplexF64, n, n)
@@ -433,7 +433,7 @@ function verify_blas_abi(; rtol::Real=1e-12, throw_on_fail::Bool=false)::Bool
         check(residual_c <= tolerance,
               "complex cholesky(Hermitian(H)) residual $residual_c exceeds rtol")
 
-        # 4. Hermitian positive-definite banded Cholesky (zpbtrf/zpbtrs), used by Galerkin.
+        # Hermitian positive-definite banded Cholesky (zpbtrf/zpbtrs), used by Galerkin.
         nb, kd = 6, 2
         Hb = zeros(ComplexF64, nb, nb)
         for j in 1:nb
@@ -463,7 +463,7 @@ function verify_blas_abi(; rtol::Real=1e-12, throw_on_fail::Bool=false)::Bool
             end
         end
 
-        # 5. Real symmetric eigensolver (syevr), as used by FixedBoundaryStability.
+        # Real symmetric eigensolver (syevr), as used by FixedBoundaryStability.
         S = fill(1.0, 4, 4)
         for i in 1:4
             S[i, i] += 1.0
@@ -474,7 +474,7 @@ function verify_blas_abi(; rtol::Real=1e-12, throw_on_fail::Bool=false)::Bool
         check(_blas_verify_close(sort(eigvals(Symmetric(S))), known, tolerance),
               "eigvals(Symmetric(S)) mismatch")
 
-        # 6. Blocked complex Hermitian and generalized eigensolvers (zheevr / zggev3) at N = 16.
+        # Blocked complex Hermitian and generalized eigensolvers (zheevr / zggev3) at N = 16.
         # Matrices below LAPACK's blocking threshold (e.g. N = 4) stay on unblocked paths and can
         # miss Fortran complex-return ABI mismatches between split BLAS/LAPACK JLLs (such as
         # BLISBLAS.jl + LAPACK_jll, which fails here with O(0.1) residuals).

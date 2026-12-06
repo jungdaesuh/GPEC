@@ -1,8 +1,8 @@
 # Precompile workload: run small cases through each stage at build time so a fresh process skips most
-# first-call compilation. A Solovev case covers Riccati (with LocalStability and DeltaPrimeBVP),
-# Forward, and Galerkin (with MatchProblem/GGJModel); a tiny 17x17 EFIT case covers GFile/Direct
-# auto-grid and multi-n; a TJ-analytic case with kinetic profiles and coil forcing covers
-# PerturbedEquilibrium, ErrorFields, and KineticForces.
+# first-call compilation. A Solovev case covers Riccati, Forward, and Galerkin; a tiny 17x17 EFIT case
+# covers GFile/Direct auto-grid; a TJ-analytic case with kinetic profiles and coil forcing covers
+# PerturbedEquilibrium and KineticForces. Kept bounded so Julia 1.11 strict precompilation stays well
+# within 16 GB CI runner memory.
 # Disable with the PrecompileTools preference `precompile_workload = false` (see docs/src/set_up.md).
 using PrecompileTools: @setup_workload, @compile_workload
 import Logging
@@ -89,7 +89,7 @@ import Logging
             "psi_accuracy" => 0.02, "mtheta" => 32, "newq0" => 0, "flux_surface_rtol" => 1e-6
         ),
         "ForceFreeStates" => Dict{String,Any}(
-            "vac_flag" => true, "qlow" => 1.02, "qhigh" => 3.5, "nn" => [1, 2],
+            "vac_flag" => true, "qlow" => 1.02, "qhigh" => 3.5, "nn" => 1,
             "delta_mlow" => 2, "delta_mhigh" => 2, "mtheta_vacuum" => 32,
             "singfac_min" => 1e-3, "integrator" => "Forward", "truncate_at_rational_offset" => false
         ),
@@ -119,7 +119,6 @@ import Logging
             "coil_set" => [Dict{String,Any}("name" => "c", "currents" => [1000.0, 500.0, -500.0, -1000.0, -500.0, 500.0])]
         ),
         "PerturbedEquilibrium" => Dict{String,Any}("compute_singular_coupling" => true, "regularization_width" => 0.05),
-        "ErrorFields" => Dict{String,Any}("fd_step_shift_m" => 1e-3, "fd_step_tilt_deg" => 0.1, "rotation_center" => "conductor"),
         "KineticForces" => Dict{String,Any}(
             "bounce_harmonic_max" => 1, "electron" => false, "nutype" => "harmonic", "f0type" => "maxwellian",
             "atol_pitch" => 1e-4, "axis_validity_suppression" => true
@@ -129,16 +128,10 @@ import Logging
     @compile_workload begin
         for formalism in ("Riccati", "Forward", "Galerkin")
             stability["ForceFreeStates"]["integrator"] = formalism
-            foreach(name -> delete!(stability, name), ("Riccati", "Forward", "Galerkin", "LocalStability", "Ballooning", "Match"))
+            foreach(name -> delete!(stability, name), ("Riccati", "Forward", "Galerkin"))
             stability[formalism] =
                 formalism == "Galerkin" ? Dict{String,Any}("nx" => 32, "rpec_flag" => true) :
                 Dict{String,Any}("eulerlagrange_tolerance" => 1e-7)
-            if formalism == "Riccati"
-                stability["LocalStability"] = Dict{String,Any}("theta_k" => 0.0, "alpha_boundary_scan" => true)
-                stability["Ballooning"] = Dict{String,Any}("n_scan" => 4, "psi_window" => [0.45, 0.55])
-            elseif formalism == "Galerkin"
-                stability["Match"] = Dict{String,Any}("eta" => 8e-8, "rho" => 3.3e-7, "rotation" => 1.0, "gamma" => 5 / 3)
-            end
             run_workload(stability)
         end
         run_workload(efit_auto; files=("tiny.geqdsk" => efit_gfile_text,))

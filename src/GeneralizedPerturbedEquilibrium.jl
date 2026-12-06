@@ -207,6 +207,16 @@ function _deck_requires_ffs_state(deck, write_output::Bool)::Bool
         deck.tearing !== nothing
 end
 
+"""
+    main_from_inputs(inputs, eq_config, additional_input, path, git_version; kwargs...)
+
+Execute the parsed GPEC pipeline stages and return a named tuple of stage results.
+When `write_output=true` and a force-balance solve runs, all HDF5 outputs are staged into a
+sibling temporary file (`<output_file>.tmp.<pid>.<ns>`) and atomically renamed into
+`output_file` only after every enabled stage succeeds; if an exception is thrown partway
+through, the temporary file is removed and any pre-existing `output_file` is left untouched
+(callers should check the exception/exit status rather than file existence alone).
+"""
 function main_from_inputs(
     inputs::Dict{String,Any},
     eq_config::Equilibrium.EquilibriumConfig,

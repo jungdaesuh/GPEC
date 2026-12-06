@@ -25,19 +25,30 @@ using LinearAlgebra
 
 export BatchTask, BatchTaskResult, run_batch
 
+# Derive a default task id from a deck path, stripping trailing path separators so
+# shell globs such as `decks/case_*/` keep the directory name instead of `""`.
+function _default_task_id(deck_dir::AbstractString)::String
+    cleaned = rstrip(normpath(String(deck_dir)), ('/', '\\'))
+    return isempty(cleaned) ? "" : basename(cleaned)
+end
+
 """
-    BatchTask(deck_dir; id=basename(normpath(deck_dir)), nn_modes=Int[],
+    BatchTask(deck_dir; id=_default_task_id(deck_dir), nn_modes=Int[],
               write_output=false, output_dir=nothing, shared_auto_grid=true)
 
 One deck run for [`run_batch`](@ref).
 
-  - `deck_dir`: directory containing `gpec.toml`.
-  - `nn_modes`: empty to run the deck's `[ForceFreeStates] nn` as-is; otherwise run one
+## Fields
+
+  - `id::String`: non-empty unique identifier for this task in the batch.
+  - `deck_dir::String`: directory containing `gpec.toml`.
+  - `nn_modes::Vector{Int}`: empty to run the deck's `[ForceFreeStates] nn` as-is; otherwise run one
     solve per listed toroidal mode number (e.g. `[1, 2, 3]`).
-  - `write_output`: when `false` (the default), the run is in memory and never touches
+  - `write_output::Bool`: when `false` (the default), the run is in memory and never touches
     `gpec.h5`. When `true`, `output_dir` is required and the worker writes
     `gpec.h5` (or `gpec_n<n>.h5` for a multi-`n` task) there.
-  - `shared_auto_grid`: with more than one mode and an `"auto"` grid, refine the two-pass
+  - `output_dir::Union{Nothing,String}`: isolated output directory when `write_output=true`.
+  - `shared_auto_grid::Bool`: with more than one mode and an `"auto"` grid, refine the two-pass
     equilibrium once for the whole mode list and reuse it (and its local-stability result).
 """
 struct BatchTask
@@ -51,30 +62,42 @@ end
 
 function BatchTask(
     deck_dir::AbstractString;
-    id::AbstractString=basename(normpath(String(deck_dir))),
+    id::AbstractString=_default_task_id(deck_dir),
     nn_modes::AbstractVector{<:Integer}=Int[],
     write_output::Bool=false,
     output_dir::Union{Nothing,AbstractString}=nothing,
     shared_auto_grid::Bool=true
 )
     deck = String(deck_dir)
+    task_id = String(id)
+    isempty(strip(task_id)) &&
+        throw(ArgumentError("BatchTask id must not be empty (deck_dir=$(repr(deck)))"))
     modes = Int.(collect(nn_modes))
     all(>(0), modes) ||
         throw(ArgumentError("BatchTask nn_modes must all be positive, got $modes"))
     out = output_dir === nothing ? nothing : String(output_dir)
     write_output && out === nothing &&
         throw(ArgumentError("BatchTask write_output=true requires an isolated output_dir"))
-    return BatchTask(String(id), deck, modes, write_output, out, Bool(shared_auto_grid))
+    return BatchTask(task_id, deck, modes, write_output, out, Bool(shared_auto_grid))
 end
 
 """
     BatchTaskResult
 
-Outcome of one [`BatchTask`]. `metrics` holds the deck's scalar diagnostics (`q0`, `q95`,
-`et1`, `dp_norm`, `torque`, `ballooning_alpha_crit_mean`, ...). A multi-`n` task nests one
-such dictionary per mode under `"n_<n>"`. `worker_id` is the pool slot (`1..nworkers`),
-`worker_pid` is the OS PID of the persistent worker that handled the task (`0` when no
-worker ran it), and `rss_mib` is the worker's `VmRSS` after the task.
+Outcome of one [`BatchTask`](@ref) returned by [`run_batch`](@ref).
+
+## Fields
+
+  - `id::String`: task identifier from [`BatchTask`](@ref).
+  - `deck_dir::String`: deck directory executed for this task.
+  - `ok::Bool`: `true` if all requested solves succeeded, `false` otherwise.
+  - `wall_s::Float64`: task wall-clock runtime in seconds.
+  - `worker_id::Int`: pool slot index (`1..nworkers`, or `0` if no worker ran it).
+  - `worker_pid::Int`: OS PID of the persistent worker that handled the task (`0` if none).
+  - `rss_mib::Float64`: worker `VmRSS` in MiB after the task (`NaN` if unavailable).
+  - `metrics::Dict{String,Any}`: scalar diagnostics (`q0`, `q95`, `et1`, `dp_norm`, `torque`,
+    `ballooning_alpha_crit_mean`, ...); multi-`n` tasks nest one dictionary per mode under `"n_<n>"`.
+  - `error::Union{Nothing,String}`: error message when `ok == false`, or `nothing` on success.
 """
 struct BatchTaskResult
     id::String
@@ -115,6 +138,53 @@ end
 const _DEFAULT_HEAP_SIZE_HINT_GB_PER_SLOT = 1.5
 const _DEFAULT_HEAP_SIZE_HINT = "1.5G"
 const _FULL_GC_RSS_THRESHOLD_MIB = 1536.0
+
+# Track active worker process groups and IPC temp dirs so an abnormal coordinator exit
+# (e.g. SIGTERM firing `atexit` without unwinding `finally`) still reaps every worker group.
+const _LIVE_STATE_LOCK = ReentrantLock()
+const _LIVE_PGIDS = Set{Int}()
+const _LIVE_IPC_DIRS = Set{String}()
+const _ATEXIT_REGISTERED = Threads.Atomic{Bool}(false)
+
+function _reap_live_workers_atexit()
+    pgids = Int[]
+    dirs = String[]
+    lock(_LIVE_STATE_LOCK) do
+        append!(pgids, _LIVE_PGIDS)
+        empty!(_LIVE_PGIDS)
+        append!(dirs, _LIVE_IPC_DIRS)
+        empty!(_LIVE_IPC_DIRS)
+    end
+    if Sys.isunix()
+        for pgid in pgids
+            pgid > 0 || continue
+            try
+                ccall(:kill, Cint, (Cint, Cint), Cint(-pgid), Cint(Base.SIGKILL))
+            catch
+            end
+        end
+    end
+    for dir in dirs
+        try
+            rm(dir; recursive=true, force=true)
+        catch
+        end
+    end
+    return nothing
+end
+
+function _ensure_atexit_reaper!()
+    if Threads.atomic_cas!(_ATEXIT_REGISTERED, false, true) == false
+        atexit(_reap_live_workers_atexit)
+    end
+    return nothing
+end
+
+function __init__()
+    _ATEXIT_REGISTERED[] = false
+    _ensure_atexit_reaper!()
+    return nothing
+end
 
 function _probe_c_symbol(sym::Symbol)::Ptr{Cvoid}
     try
@@ -470,6 +540,20 @@ const _BLAS_LIB = ARGS[3]
 const _BLAS_THREADS = parse(Int, ARGS[4])
 const _EXTRA_PKGS = (length(ARGS) >= 6 && !isempty(ARGS[6])) ? String.(split(ARGS[6], ',')) : String[]
 const _SLOTS_PER_WORKER = length(ARGS) >= 7 ? parse(Int, ARGS[7]) : 1
+const _PARENT_PID = length(ARGS) >= 8 ? parse(Int, ARGS[8]) : 0
+
+function _parent_alive()::Bool
+    (_PARENT_PID > 0 && Sys.isunix()) || return true
+    return Int(ccall(:getppid, Cint, ())) == _PARENT_PID
+end
+
+# On Linux, bind worker lifetime to coordinator process death via PR_SET_PDEATHSIG(SIGKILL)
+# and immediately recheck getppid() to close the startup race if the coordinator already died.
+if Sys.islinux() && _PARENT_PID > 0
+    ccall(:prctl, Cint, (Cint, Culong, Culong, Culong, Culong),
+        Cint(1), Culong(9), Culong(0), Culong(0), Culong(0))
+    _parent_alive() || ccall(:_exit, Cvoid, (Cint,), Cint(1))
+end
 
 using TOML, Printf, Dates, LinearAlgebra, Logging
 
@@ -709,6 +793,7 @@ catch err
 end
 
 function _execute_request(run_id::String, task_id::Int, attempt::Int, req_path::String, resp_path::String)
+    _parent_alive() || ccall(:_exit, Cvoid, (Cint,), Cint(1))
     t0 = time()
     ok = true
     errmsg = ""
@@ -729,6 +814,7 @@ function _execute_request(run_id::String, task_id::Int, attempt::Int, req_path::
         ok = false
         errmsg = string(typeof(err), ": ", sprint(showerror, err))
     end
+    _parent_alive() || ccall(:_exit, Cvoid, (Cint,), Cint(1))
     wall = time() - t0
     rss = _reclaim_between_tasks!()
     out = Dict{String,Any}(
@@ -928,6 +1014,11 @@ function _stop_worker!(worker::Union{Nothing,_Worker})
         catch
         end
         worker.reaped = true
+        if worker.pgid > 0
+            lock(_LIVE_STATE_LOCK) do
+                delete!(_LIVE_PGIDS, worker.pgid)
+            end
+        end
         try
             close(worker.proc)
         catch
@@ -996,7 +1087,8 @@ function _worker_cmd(
     token::String,
     slots_per_worker::Int=1,
     gcthreads::Union{Nothing,AbstractString}=nothing,
-    sysimage::Union{Nothing,AbstractString}=nothing
+    sysimage::Union{Nothing,AbstractString}=nothing,
+    parent_pid::Int=0
 )::Vector{String}
     cmd = String[julia_exe, "--startup-file=no"]
     sysimage === nothing || push!(cmd, "--sysimage=$(sysimage)")
@@ -1008,6 +1100,7 @@ function _worker_cmd(
         blas_lib === nothing ? "" : String(blas_lib),
         string(blas_threads), token, join(String.(extra_pkgs), ","),
         string(slots_per_worker)])
+    parent_pid > 0 && push!(cmd, string(parent_pid))
     return cmd
 end
 
@@ -1065,7 +1158,7 @@ function _start_worker(
 
     cmd = _worker_cmd(wid, julia_exe, project, threads_per_worker, blas_threads,
         blas_pkg, blas_lib, extra_pkgs, heap_size_hint, script_path, token,
-        slots_per_worker, gcthreads, sysimage)
+        slots_per_worker, gcthreads, sysimage, Int(getpid()))
     env = _worker_env(ENV, threads_per_worker, blas_threads, load_paths)
 
     local proc
@@ -1083,6 +1176,11 @@ function _start_worker(
         0
     end
     pgid = Sys.isunix() ? pid : 0
+    if pgid > 0
+        lock(_LIVE_STATE_LOCK) do
+            push!(_LIVE_PGIDS, pgid)
+        end
+    end
     channel = Channel{Dict{String,Any}}(max(256, 8 * slots_per_worker))
     reader = @async _read_worker_lines(proc, token, channel)
     worker = _Worker(wid, gen, pid, pgid, false, ReentrantLock(), proc, channel, reader, String(log_path), log_io)
@@ -1238,6 +1336,7 @@ function run_batch(
     julia_exe::AbstractString=joinpath(Sys.BINDIR, "julia")
 )::Vector{BatchTaskResult}
     isempty(tasks) && return BatchTaskResult[]
+    _ensure_atexit_reaper!()
 
     slots_per_worker >= 1 ||
         throw(ArgumentError("slots_per_worker must be >= 1, got $slots_per_worker"))
@@ -1266,9 +1365,15 @@ function run_batch(
     resolved_gcthreads = _resolve_gcthreads(gcthreads, slots_per_worker)
     resolved_sysimage = _resolve_sysimage(sysimage)
 
+    seen_ids = Set{String}()
     seen_outputs = Set{String}()
     resolved_output_dirs = Vector{Union{Nothing,String}}(nothing, length(tasks))
     for (i, task) in enumerate(tasks)
+        isempty(strip(task.id)) &&
+            throw(ArgumentError("task $i: id must not be empty"))
+        task.id in seen_ids &&
+            throw(ArgumentError("duplicate task id $(repr(task.id)) across batch tasks"))
+        push!(seen_ids, task.id)
         all(>(0), task.nn_modes) ||
             throw(ArgumentError("task $(task.id): nn_modes must all be positive"))
         if task.write_output
@@ -1289,6 +1394,9 @@ function run_batch(
     total_slots = min(n_active * slots_per_worker, length(tasks))
     task_order = _schedule_order(tasks, total_slots)
     ipc_dir = mktempdir()
+    lock(_LIVE_STATE_LOCK) do
+        push!(_LIVE_IPC_DIRS, ipc_dir)
+    end
     script_path = joinpath(ipc_dir, "worker.jl")
     open(script_path, "w") do io
         write(io, _WORKER_SCRIPT)
@@ -1696,6 +1804,9 @@ function run_batch(
             end
         end
         rm(ipc_dir; recursive=true, force=true)
+        lock(_LIVE_STATE_LOCK) do
+            delete!(_LIVE_IPC_DIRS, ipc_dir)
+        end
     end
 end
 

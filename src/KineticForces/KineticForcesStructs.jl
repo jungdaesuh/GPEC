@@ -71,6 +71,8 @@ Immutable: vary a field by building a new control.
     `psi_tolerance_margin × rtol_psi` = 1e-3) ⊃ `rtol_x` (default `nested_tolerance_margin × rtol_pitch` = 1e-5).
     Each inner level is resolved one margin tighter than the outer and no further. Set `rtol_pitch`/`rtol_x`
     explicitly to override (see `torque_pitch_rtol`, `matrix_pitch_rtol`).
+  - `fuse_passing_energy::Bool` - Opt-in Tier 2 lever fusing co- and counter-passing GK15 energy quadrature
+    into a single adaptive heap (`false` by default for bit-exact baseline behavior).
 """
 @kwdef struct KineticForcesControl
     # Method flags (which methods to calculate)
@@ -132,7 +134,7 @@ Immutable: vary a field by building a new control.
     psilims::Vector{Float64} = [0.0, 1.0]  # Integration limits in psi
 
     # Opt-in Tier 2 numerical levers (false preserves bit-exact default behavior)
-    fuse_passing_energy::Bool = false  # Fuse co+counter passing GK15 energy integral into one heap
+    fuse_passing_energy::Bool = false  # see the `## Fields` docstring
 end
 
 """

@@ -149,21 +149,6 @@ function project_normal_flux!(
     end
 end
 
-"""
-    fourier_decompose_bn(bn, grid, n, m_low, m_high) -> Vector{ForcingMode}
-
-2D Fourier decompose `bn[mtheta, nzeta]` to extract mode amplitudes for toroidal
-mode number `n` and poloidal range `m_low:m_high`.
-
-Coefficients are computed as:
-bmn = (2 / (mtheta × nzeta)) × Σ_{i,j} bn[i,j] × exp(-i(m×θᵢ - n×ζⱼ))
-
-The factor 2 matches the GPEC/DCON convention for real signals where positive
-and negative m modes are related by conjugation.
-
-When called after `project_normal_flux!`, the returned amplitudes are in unit-norm
-convention equal to Fortran `Phi_x` (T·m² per unit-norm cell).
-"""
 # Separable 2D Fourier contraction using caller-owned length-`mtheta` scratch vectors:
 #   Σ_{i,j} bn[i,j] exp(-i(m·θᵢ - n·ζⱼ)) = Σᵢ exp(-i·m·θᵢ) · (Σⱼ bn[i,j] exp(+i·n·ζⱼ))
 # Pure Julia loops with no BLAS calls, so concurrent outer threads are race-free.
@@ -238,6 +223,21 @@ function _fourier_decompose_bn!(
     return modes
 end
 
+"""
+    fourier_decompose_bn(bn, grid, n, m_low, m_high) -> Vector{ForcingMode}
+
+2D Fourier decompose `bn[mtheta, nzeta]` to extract mode amplitudes for toroidal
+mode number `n` and poloidal range `m_low:m_high`.
+
+Coefficients are computed as:
+bmn = (2 / (mtheta × nzeta)) × Σ_{i,j} bn[i,j] × exp(-i(m×θᵢ - n×ζⱼ))
+
+The factor 2 matches the GPEC/DCON convention for real signals where positive
+and negative m modes are related by conjugation.
+
+When called after `project_normal_flux!`, the returned amplitudes are in unit-norm
+convention equal to Fortran `Phi_x` (T·m² per unit-norm cell).
+"""
 function fourier_decompose_bn(
     bn::Matrix{Float64},
     grid::BoundaryGrid,

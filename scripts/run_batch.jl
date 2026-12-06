@@ -128,8 +128,25 @@ function parse_args(args)
 end
 
 function json_escape(s::AbstractString)
-    return replace(String(s), '\\' => "\\\\", '"' => "\\\"", '\n' => "\\n",
-        '\r' => "\\r", '\t' => "\\t")
+    io = IOBuffer()
+    for c in String(s)
+        if c == '\\'
+            write(io, "\\\\")
+        elseif c == '"'
+            write(io, "\\\"")
+        elseif c == '\n'
+            write(io, "\\n")
+        elseif c == '\r'
+            write(io, "\\r")
+        elseif c == '\t'
+            write(io, "\\t")
+        elseif UInt32(c) < 0x20
+            @printf(io, "\\u%04x", UInt32(c))
+        else
+            write(io, c)
+        end
+    end
+    return String(take!(io))
 end
 
 function json_number(x)
@@ -151,7 +168,9 @@ function write_json_summary(path, results, total_wall, throughput, peak_rss)
         for (i, r) in enumerate(results)
             comma = i == length(results) ? "" : ","
             err = r.error === nothing ? "null" : "\"" * json_escape(r.error) * "\""
-            println(io, "    {\"id\": \"", json_escape(r.id), "\", \"ok\": ", r.ok,
+            println(io, "    {\"id\": \"", json_escape(r.id),
+                "\", \"deck_dir\": \"", json_escape(r.deck_dir),
+                "\", \"ok\": ", r.ok,
                 ", \"wall_s\": ", json_number(r.wall_s),
                 ", \"worker_id\": ", r.worker_id,
                 ", \"worker_pid\": ", r.worker_pid,
@@ -199,7 +218,8 @@ function main(args)
     output_root = options["output_root"]
     tasks = BatchTask[]
     for (i, deck) in enumerate(decks)
-        id = string(i, "_", basename(normpath(deck)))
+        base = BatchRunner._default_task_id(deck)
+        id = isempty(base) ? string(i) : string(i, "_", base)
         out_dir = write_output ? joinpath(String(output_root), id) : nothing
         push!(tasks, BatchTask(deck; id=id, nn_modes=options["nn"],
             write_output=write_output, output_dir=out_dir, shared_auto_grid=true))
@@ -267,4 +287,6 @@ function main(args)
     return failed == 0 ? 0 : 1
 end
 
-exit(main(ARGS))
+if abspath(PROGRAM_FILE) == @__FILE__
+    exit(main(ARGS))
+end

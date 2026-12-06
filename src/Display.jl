@@ -12,6 +12,7 @@ using .KineticForces: MethodResult, KineticForcesState
 using .ErrorFields: MonteCarloResult, RiskResult, EFCCoupling
 using .Tearing: GrowthRateResult
 using .ForcingTerms: RMPSource, RMPSpectrum, RMPFieldSum
+using .BatchRunner: BatchTaskResult
 
 _fmt(x::Real) = @sprintf("%.4g", x)
 _fmt(::Nothing) = "—"
@@ -484,5 +485,29 @@ function Base.show(io::IO, ::MIME"text/plain", r::TearingResult)
     crf = r.critical_resonant_field
     crf.enabled && _row(io, "B_r,crit [T]", _list(_fmt.(crf.br_crit_tesla)))
     isempty(r.scan_data) || _row(io, "Scan data", "$(length(r.scan_data)) stored")
+    return nothing
+end
+
+# BatchRunner
+
+function Base.show(io::IO, r::BatchTaskResult)
+    status = r.ok ? "ok" : "failed"
+    return print(io, "BatchTaskResult(", repr(r.id), ", ", status, ", ", _fmt(r.wall_s), " s, worker ", r.worker_id, ")")
+end
+
+function Base.show(io::IO, ::MIME"text/plain", r::BatchTaskResult)
+    print(io, "BatchTaskResult  ", r.id, "  (", r.ok ? "ok" : "failed", ")")
+    _row(io, "Deck", r.deck_dir)
+    rss = isfinite(r.rss_mib) ? ", RSS $(_fmt(r.rss_mib)) MiB" : ""
+    _row(io, "Worker", "slot $(r.worker_id), PID $(r.worker_pid), wall $(_fmt(r.wall_s)) s$rss")
+    if !isempty(r.metrics)
+        keys_sorted = sort!(collect(keys(r.metrics)))
+        _row(io, "Metrics", _list(keys_sorted; max=8))
+    end
+    if r.error !== nothing
+        err_line = replace(first(split(r.error, '\n')), '\r' => ' ')
+        err_short = length(err_line) > 120 ? first(err_line, 117) * "..." : err_line
+        _row(io, "Error", err_short)
+    end
     return nothing
 end

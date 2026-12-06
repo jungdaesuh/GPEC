@@ -1,10 +1,6 @@
 using HDF5
 using TOML
-
-const _HAS_LOW_ORDER_RK = Base.find_package("OrdinaryDiffEqLowOrderRK") !== nothing
-if _HAS_LOW_ORDER_RK
-    import OrdinaryDiffEqLowOrderRK
-end
+import OrdinaryDiffEqLowOrderRK
 
 # The LocalStability stage on the coarse Solovev fixture deck (mpsi=16): the named profiles of
 # solve(LocalStabilityProblem, Ballooning()) against their kernels.
@@ -265,32 +261,25 @@ end
         @test isapprox(LS._ballooning_fastpower(0.5, 0.17), 0.5^0.17; rtol=1e-3)
         @test isinf(LS._ballooning_fastpower(Inf, 0.17))
 
-        # Direct parity against OrdinaryDiffEqLowOrderRK.DP5() via compute_ballooning_ode
-        # (executed under Pkg.test() where OrdinaryDiffEqLowOrderRK is in [targets].test;
-        # cleanly skipped when running direct `--project=. test/runtests.jl` without test extras).
+        # Direct parity against OrdinaryDiffEqLowOrderRK.DP5() via compute_ballooning_ode.
         cd = LS.prepare_ballooning_coefficients(8, equil; theta_k=0.0)
         ode_spec = cd.ode_coefficient_spline
-        if _HAS_LOW_ORDER_RK
-            got_dp = LS.integrate_ballooning_ode(ode_spec; theta_k=0.0, tol=1e-8).value
-            params_ref = (
-                itp=ode_spec.itp, coeffs=zeros(Float64, 7),
-                theta_min=first(ode_spec.xs), theta_period=last(ode_spec.xs) - first(ode_spec.xs),
-                hint=Ref(1)
-            )
-            prob_l = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
-            prob_r = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
-            sol_l = OrdinaryDiffEqLowOrderRK.solve(
-                prob_l, OrdinaryDiffEqLowOrderRK.DP5();
-                reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
-            sol_r = OrdinaryDiffEqLowOrderRK.solve(
-                prob_r, OrdinaryDiffEqLowOrderRK.DP5();
-                reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
-            ref_dp = (sol_r.u[end][2] / sol_r.u[end][1]) - (sol_l.u[end][2] / sol_l.u[end][1])
-            @test isapprox(got_dp, ref_dp; atol=1e-12, rtol=1e-12)
-        else
-            loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
-            @test !("OrdinaryDiffEqLowOrderRK" in loaded)
-        end
+        got_dp = LS.integrate_ballooning_ode(ode_spec; theta_k=0.0, tol=1e-8).value
+        params_ref = (
+            itp=ode_spec.itp, coeffs=zeros(Float64, 7),
+            theta_min=first(ode_spec.xs), theta_period=last(ode_spec.xs) - first(ode_spec.xs),
+            hint=Ref(1)
+        )
+        prob_l = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
+        prob_r = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
+        sol_l = OrdinaryDiffEqLowOrderRK.solve(
+            prob_l, OrdinaryDiffEqLowOrderRK.DP5();
+            reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+        sol_r = OrdinaryDiffEqLowOrderRK.solve(
+            prob_r, OrdinaryDiffEqLowOrderRK.DP5();
+            reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+        ref_dp = (sol_r.u[end][2] / sol_r.u[end][1]) - (sol_l.u[end][2] / sol_l.u[end][1])
+        @test isapprox(got_dp, ref_dp; atol=1e-12, rtol=1e-12)
 
         # Direct failure-path tests: initial NaN, late mid-trajectory NaN, minimum-step abort, and maxiters cap.
         bad_init_itp = (out, th; hint=nothing) -> (fill!(out, NaN); out)

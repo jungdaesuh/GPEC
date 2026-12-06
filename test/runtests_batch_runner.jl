@@ -10,6 +10,15 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         @test run_batch(BatchTask[]) == BatchTaskResult[]
         @test_throws ArgumentError BatchTask(_BATCH_SOLOVEV; nn_modes=[1, 0])
         @test_throws ArgumentError BatchTask(_BATCH_SOLOVEV; write_output=true)
+        @test BatchTask(_BATCH_SOLOVEV * "/").id == basename(_BATCH_SOLOVEV)
+        @test BatchTask(_BATCH_SOLOVEV * "///").id == basename(_BATCH_SOLOVEV)
+        @test_throws ArgumentError BatchTask(_BATCH_SOLOVEV; id="")
+        @test_throws ArgumentError BatchTask(_BATCH_SOLOVEV; id="   ")
+        @test_throws ArgumentError BatchTask("/")
+        @test_throws ArgumentError run_batch([
+            BatchTask(_BATCH_SOLOVEV; id="dup_id"),
+            BatchTask(_BATCH_SOLOVEV; id="dup_id"),
+        ])
 
         mktempdir() do dir
             task = BatchTask(dir; id="validation")
@@ -889,6 +898,137 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
             @test occursin("PackageCompiler is not available", err_text)
             @test occursin("Project.toml", err_text)
             @test !isfile(out_so)
+        end
+    end
+
+    @testset "BatchTaskResult display and CLI trailing-slash JSON metadata" begin
+        r_ok = BatchTaskResult("case_001", "/tmp/decks/case_001", true, 1.234, 2, 43210, 412.5,
+            Dict{String,Any}("q0" => 1.5, "et1" => -0.12), nothing)
+        r_err = BatchTaskResult("case_002", "/tmp/decks/case_002", false, 0.5, 1, 43211, NaN,
+            Dict{String,Any}(), "ErrorException: " * repeat("x", 200) * "\nsecond line")
+        for r in (r_ok, r_err)
+            compact = repr(r)
+            plain = repr(MIME"text/plain"(), r)
+            @test !occursin('\n', compact) && length(compact) <= 160
+            @test count('\n', plain) <= 15 && length(plain) <= 2000
+        end
+        @test occursin("case_001", repr(r_ok))
+        @test occursin("Metrics", repr(MIME"text/plain"(), r_ok))
+        @test occursin("Error", repr(MIME"text/plain"(), r_err))
+
+        script = abspath(joinpath(@__DIR__, "..", "scripts", "run_batch.jl"))
+        project = abspath(joinpath(@__DIR__, ".."))
+        julia_exe = joinpath(Sys.BINDIR, "julia")
+        mktempdir() do dir
+            json_path = joinpath(dir, "summary.json")
+            cli_cmd = Cmd([julia_exe, "--startup-file=no", "--project=$project", script,
+                "--workers", "1", "--timeout", "300", "--json-out", json_path,
+                _BATCH_SOLOVEV * "/"])
+            @test success(pipeline(cli_cmd; stdout=devnull, stderr=devnull))
+            raw_json = read(json_path, String)
+            expected_id = "1_" * basename(_BATCH_SOLOVEV)
+            @test occursin("\"id\": \"$expected_id\"", raw_json)
+            @test occursin("\"deck_dir\":", raw_json)
+            @test occursin(basename(_BATCH_SOLOVEV), raw_json)
+        end
+
+        sandbox = @eval module $(gensym(:RunBatchSandbox)) end
+        Base.include(sandbox, script)
+        escaped = Base.invokelatest(sandbox.json_escape, "a\x00b\x07c\nd\"e\\f")
+        @test escaped == "a\\u0000b\\u0007c\\nd\\\"e\\\\f"
+    end
+
+    if Sys.islinux()
+        @testset "coordinator death (SIGKILL and SIGTERM) leaves zero orphan workers" begin
+            project = abspath(joinpath(@__DIR__, ".."))
+            julia_exe = joinpath(Sys.BINDIR, "julia")
+            slow_deck = abspath(joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example"))
+            for (label, sig) in (("SIGKILL", Base.SIGKILL), ("SIGTERM", Base.SIGTERM))
+                mktempdir() do dir
+                    out1 = joinpath(dir, "out1")
+                    out2 = joinpath(dir, "out2")
+                    driver = joinpath(dir, "coord.jl")
+                    # Run a fast Solovev task first (writing out1/gpec.h5 as a deterministic barrier
+                    # proving the worker booted, installed PR_SET_PDEATHSIG, and loaded GPEC), then
+                    # enter a long multi-n DIII-D solve so the worker is actively mid-solve on kill.
+                    write(driver, """
+                    include($(repr(abspath(joinpath(@__DIR__, "..", "src", "BatchRunner.jl")))))
+                    using .BatchRunner
+                    run_batch([
+                        BatchTask($(repr(_BATCH_SOLOVEV)); id="warmup_barrier", write_output=true, output_dir=$(repr(out1))),
+                        BatchTask($(repr(slow_deck)); id="slow_orphan_check", nn_modes=[1, 2, 3, 4], write_output=true, output_dir=$(repr(out2))),
+                    ];
+                        nworkers=1, threads_per_worker=1, blas_threads=1,
+                        project=$(repr(project)), log_dir=$(repr(dir)),
+                        task_timeout_s=300.0, worker_startup_timeout_s=180.0)
+                    """)
+                    coord = open(pipeline(Cmd([julia_exe, "--startup-file=no", "--project=$project", driver]);
+                        stdout=devnull, stderr=devnull), "r")
+                    coord_pid = Int(getpid(coord))
+                    worker_pid = 0
+                    try
+                        barrier = joinpath(out1, "gpec.h5")
+                        deadline = time() + 90.0
+                        while time() < deadline
+                            if isfile(barrier)
+                                for entry in readdir("/proc")
+                                    all(isdigit, entry) || continue
+                                    p = parse(Int, entry)
+                                    st_path = "/proc/$p/status"
+                                    isfile(st_path) || continue
+                                    st = try
+                                        read(st_path, String)
+                                    catch
+                                        continue
+                                    end
+                                    m = match(r"(?m)^PPid:\s+(\d+)", st)
+                                    if m !== nothing && parse(Int, m.captures[1]) == coord_pid
+                                        worker_pid = p
+                                        break
+                                    end
+                                end
+                                worker_pid > 0 && break
+                            end
+                            sleep(0.1)
+                        end
+                        @test worker_pid > 0
+                        # Give the worker a brief moment to begin the slow DIII-D solve.
+                        sleep(0.3)
+                        # Kill coordinator abruptly while worker is mid-solve.
+                        ccall(:kill, Cint, (Cint, Cint), Cint(coord_pid), Cint(sig))
+                        try
+                            wait(coord)
+                        catch
+                        end
+                        # Worker must terminate promptly via PR_SET_PDEATHSIG / atexit reaper.
+                        alive = true
+                        if worker_pid > 0
+                            wait_end = time() + 10.0
+                            while time() < wait_end
+                                if ccall(:kill, Cint, (Cint, Cint), Cint(worker_pid), Cint(0)) != 0
+                                    alive = false
+                                    break
+                                end
+                                sleep(0.1)
+                            end
+                        end
+                        @test !alive
+                        @test !isfile(joinpath(out2, "gpec_n4.h5"))
+                    finally
+                        if worker_pid > 0
+                            ccall(:kill, Cint, (Cint, Cint), Cint(-worker_pid), Cint(Base.SIGKILL))
+                        end
+                        try
+                            Base.process_running(coord) && kill(coord, Base.SIGKILL)
+                        catch
+                        end
+                        try
+                            wait(coord)
+                        catch
+                        end
+                    end
+                end
+            end
         end
     end
 end
