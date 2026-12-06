@@ -465,53 +465,986 @@ function _direct_start_point!(bfield::DirectBField, sq_in_deriv, psifac::Float64
     return r, z
 end
 
-# A failed solve returns a truncated solution instead of throwing; check both the retcode and
-# that the field line reached η = 2π, since a callback can end it early and still report Success.
-function _direct_check_solution(sol, psifac::Float64)
-    if sol.retcode != ReturnCode.Success
+# Verner 9(8) Runge-Kutta tableau and order-9 lazy dense interpolant (Verner 2010),
+# matching OrdinaryDiffEqVerner.Vern9() Float64 coefficients bit-for-bit.
+const _VERN9_C = (
+    0.03462, 0.09702435063878045, 0.14553652595817068, 0.561, 0.22900791159048503, 0.544992088409515, 0.645,
+    0.48375, 0.06757, 0.25, 0.6590650618730999, 0.8206, 0.9012
+)
+const _VERN9_B = (
+    0.014611976858423152, -0.3915211862331339, 0.23109325002895065, 0.12747667699928525, 0.2246434176204158,
+    0.5684352689748513, 0.058258715572158275, 0.13643174034822156, 0.030570139830827976
+)
+const _VERN9_BTILDE = (
+    -0.005357988290444578, -2.583020491182464, 0.14252253154686625, 0.013420653512688676, -0.02867296291409493,
+    2.624999655215792, -0.2825509643291537, 0.13643174034822156, 0.030570139830827976, -0.04834231373823958
+)
+const _VERN9_A0201 = 0.03462
+const _VERN9_A03 = (-0.03893354388572875, 0.13595789452450918)
+const _VERN9_A04 = (0.03638413148954267, 0.10915239446862801)
+const _VERN9_A05 = (2.0257639143939694, -7.638023836496291, 6.173259922102322)
+const _VERN9_A06 = (0.05112275589406061, 0.17708237945550218, 0.0008027762409222536)
+const _VERN9_A07 = (0.13160063579752163, -0.2957276252669636, 0.08781378035642955, 0.6213052975225274)
+const _VERN9_A08 = (0.07166666666666667, 0.33055335789153195, 0.2427799754418014)
+const _VERN9_A09 = (0.071806640625, 0.3294380283228177, 0.1165190029271823, -0.034013671875)
+const _VERN9_A10 = (0.04836757646340646, 0.03928989925676164, 0.10547409458903446, -0.021438652846483126, -0.10412291746271944)
+const _VERN9_A11 = (-0.026645614872014785, 0.03333333333333333, -0.1631072244872467, 0.03396081684127761, 0.1572319413814626, 0.21522674780318796)
+const _VERN9_A12 = (
+    0.03689009248708622, -0.1465181576725543, 0.2242577768172024, 0.02294405717066073, -0.0035850052905728597,
+    0.08669223316444385, 0.43838406519683376
+)
+const _VERN9_A13 = (
+    -0.4866012215113341, -6.304602650282853, -0.2812456182894729, -2.679019236219849, 0.5188156639241577,
+    1.3653531876033418, 5.8850910885039465, 2.8028087862720628
+)
+const _VERN9_A14 = (
+    0.4185367457753472, 6.724547581906459, -0.42544428016461133, 3.3432791530012653, 0.6170816631175374,
+    -0.9299661239399329, -6.099948804751011, -3.002206187889399, 0.2553202529443446
+)
+const _VERN9_A15 = (
+    -0.7793740861228848, -13.937342538107776, 1.2520488533793563, -14.691500408016868, -0.494705058533141,
+    2.2429749091462368, 13.367893803828643, 14.396650486650687, -0.79758133317768, 0.4409353709534278
+)
+const _VERN9_A16 = (
+    2.0580513374668867, 22.357937727968032, 0.9094981099755646, 35.89110098240264, -3.442515027624454,
+    -4.865481358036369, -18.909803813543427, -34.26354448030452, 1.2647565216956427
+)
+const _VERN9_C_EXTRA = (
+    1.0, 0.7404185470631561, 0.888, 0.696, 0.487,
+    0.025, 0.15, 0.32, 0.78, 0.96
+)
+const _VERN9_A17 = (
+    0.014611976858423152, -0.3915211862331339, 0.23109325002895065, 0.12747667699928525, 0.2246434176204158,
+    0.5684352689748513, 0.058258715572158275, 0.13643174034822156, 0.030570139830827976
+)
+const _VERN9_A18 = (
+    0.015499736681895594, 0.3355153219059635, 0.20036139441918607, 0.12520606592835493, 0.22986763931842066,
+    -0.20202506534761813, 0.05917103230665457, -0.026518347830476387, -0.023840946021309713, 0.027181715702085017
+)
+const _VERN9_A19 = (
+    0.013024539431143383, -0.7452850902413112, 0.2643867896429301, 0.1313961758372754, 0.21672538151229273,
+    0.8734117564076053, 0.011859056439357767, 0.05876002941689551, 0.003266518630202088, -0.00895930864841793,
+    0.06941415157202692
+)
+const _VERN9_A20 = (
+    0.013970899969259426, -0.46657653359576745, 0.24163727872162571, 0.12903633413456747, 0.22167006717351054,
+    0.6257275123364645, 0.04355312415679284, 0.10119624916672908, 0.01808582254679721, -0.020798755876891697,
+    -0.09022232517086219, -0.12127967356222542
+)
+const _VERN9_A21 = (
+    0.016046388883181127, 0.09517712399458336, 0.13591872646553177, 0.1237765280959854, 0.2335656264102966,
+    -0.09051508172625873, -0.02537574270006131, -0.13596316968871622, -0.04679214284145113, 0.05177958859391748,
+    0.09672595677476774, 0.14773126903407427, -0.11507507129585039
+)
+const _VERN9_A22 = (
+    0.018029186238936207, 0.06983601042028874, -0.025412476607916634, 0.008487827035463275, -0.002427525516089802,
+    -0.10478397528938199, -0.014731477952480419, -0.03916338390816177, -0.010056573432939595, 0.011025103922048344,
+    0.005092830749095398, 0.04759715599420645, 0.03386307003288383, 0.02764422831404798
+)
+const _VERN9_A23 = (
+    0.01677431640522778, 0.6220437408820475, -0.2060859809768842, 0.11563949897660589, 0.026641017933783588,
+    -0.937681079341877, -0.13678064667021603, -0.3678480995268297, -0.09547871314402478, 0.10134920184223697,
+    -0.08911323084568594, 0.46641409889747604, 0.450273629235458, 0.18385224633268188
+)
+const _VERN9_A24 = (
+    0.010711497314914442, -0.07094336118221108, 0.10021649003400916, 0.13834539804680251, 0.17963306335781634,
+    0.09048246545576182, -0.005460662294523339, -0.030004579051196197, -0.011451920269627991, 0.010033946861093851,
+    -0.09506485282809046, 0.04853358804093592, 0.08013325919783924, -0.1251643326835242
+)
+const _VERN9_A25 = (
+    0.014101720888692213, -0.3713379753704491, 0.22312655481171803, 0.12870053459181202, 0.22246006596754947,
+    0.5382853042550702, 0.05417202616988763, 0.1256968791308744, 0.027844927890020542, -0.0307740924620506,
+    0.008569805293689777, -0.15351746905870445, -0.021799570305481963, 0.014471288197371868
+)
+const _VERN9_A26 = (
+    0.014246004117356466, -0.3767107393295407, 0.22523997807304214, 0.128360307629253, 0.22302387052616926,
+    0.5463127827750747, 0.0552619079137578, 0.12856135087499826, 0.028572506812964065, -0.02398761886357109,
+    0.055562244589105095, -0.017406756507628386, -0.03815462365996979, 0.011118785048989178
+)
+const _VERN9_R011 = 1.0
+# Columns correspond to dense stages (1, 8..15, 17..26); rows are polynomial powers theta^2..theta^9.
+const _VERN9_R = let cols = (
+    (-28.330488700617398, 257.6535452078578, -1152.1544557434572, 2909.390878345409,
+     -4355.005172868188, 3834.083497036262, -1835.419052683407, 368.7958613829998),
+    (2.649656243770091, -96.30312807816006, 869.3095462492796, -3395.688567551074,
+     6796.933987158715, -7340.848417712072, 4082.8488969923656, -919.2934944890586),
+    (-1.5639451819287329, 56.8423973927286, -513.1052300304285, 2004.2867021103232,
+     -4011.8533059139295, 4332.895839278586, -2409.8793479371448, 542.6079835318221),
+    (-0.8627103334967224, 31.355653751851733, -283.0413682227354, 1105.613463426007,
+     -2213.0362006784526, 2390.1310977541207, -1329.3482661468738, 299.31580712657853),
+    (-1.5202953379012147, 55.25592121120227, -498.7844190970741, 1948.346888525776,
+     -3899.8821364075516, 4211.964345158858, -2342.619408856117, 527.4637482204279),
+    (-3.8469388441255234, 139.81898409868404, -1262.1186876216004, 4930.075848057311,
+     -9868.21948606954, 10657.908924348867, -5927.738759872814, 1334.688551172191),
+    (-0.39427130612001415, 14.329994760676497, -129.35406659945582, 505.28160770025175,
+     -1011.3900801394333, 1092.3250517818917, -607.531701930281, 136.79172444804232),
+    (-0.9233145622082102, 33.55834582309799, -302.9246397549736, 1183.2813069678675,
+     -2368.4989867901113, 2558.034559755808, -1422.7331755778803, 320.3423358787482),
+    (-0.20688628029300538, 7.519388975651663, -67.87605708082904, 265.136799698415,
+     -530.7074807559026, 573.176549564149, -318.7905688834869, 71.77882490212657),
+    (-0.44724419067440996, 16.44684676010504, -154.40861059212955, 641.8986298540249,
+     -1391.9392256879823, 1643.890568302952, -1004.0652972233179, 248.6243327770223),
+    (-0.1507876007899798, 5.527328824824632, -51.33833743084619, 209.60220027032804,
+     -442.7692650421826, 505.0579312588053, -295.63364106156195, 69.70457078142275),
+    (-0.6413652207435296, 23.510132486246846, -218.36426832469724, 891.5292818535365,
+     -1883.290177206008, 2148.2309544883997, -1257.4584015217124, 296.4838434449778),
+    (1.8107293134448457, -66.37479657295337, 616.4952025401107, -2517.0030307773227,
+     5316.984175781034, -6064.976140789574, 3550.1095388883914, -837.0456783831302),
+    (0.05176008760353718, -1.8973378625803488, 17.622648207936294, -71.94907400242467,
+     151.9871383765666, -173.36864987478606, 101.4806461521468, -23.927131084462175),
+    (31.321782556688, -355.6570858339106, 1752.6852824895159, -4708.092293138363,
+     7370.900776193489, -6716.504964764566, 3303.940398161186, -678.5938956640391),
+    (-2.7196073341859246, 86.64045615858264, -454.1926030939031, 1014.7492211005434,
+     -1133.583456714544, 610.4671827718666, -109.02334994495438, -12.337842943405471),
+    (3.1772148014329233, -113.8098697715143, 978.0935981825675, -3575.1293776236703,
+     6764.3615198384505, -6987.161043852012, 3751.9057627895713, -821.4378043648254),
+    (0.877284308346553, -31.51810423988375, 273.1229151353221, -993.2198643101782,
+     1787.888078312664, -1677.394835799641, 781.3579535062688, -141.11342691289855),
+    (1.7194275817987157, -62.89867309250732, 580.333550787398, -2348.110620506761,
+     4921.119298612906, -5597.912448707917, 3288.5977751496216, -782.8483098245397)
+)
+    M = Matrix{Float64}(undef, 8, 19)
+    for j in 1:19, i in 1:8
+        M[i, j] = cols[j][i]
+    end
+    M
+end
+
+# PI controller defaults matching OrdinaryDiffEqCore.PIController for order-9 Vern9.
+const _VERN9_BETA1 = 7.0 / 90.0
+const _VERN9_BETA2 = 2.0 / 45.0
+const _VERN9_GAMMA = 0.9
+const _VERN9_INV_QMIN = 5.0
+const _VERN9_INV_QMAX = 0.1
+const _VERN9_INV_QMAX_FIRST = 1e-4
+const _VERN9_QOLDINIT = 1e-4
+const _VERN9_MAXITERS = 1_000_000
+
+# FastPower.fastpower-equivalent approximate x^y matching OrdinaryDiffEqCore.PIController.
+@inline function _direct_fastlog2(x::Float32)::Float32
+    a = 0.338953f0
+    b = 1.8596461f0
+    c = 0.523692f0
+    ux1i = reinterpret(UInt32, x)
+    expo = Int32((ux1i & 0x7F800000) >> 23)
+    if iszero(ux1i & 0x00400000)
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f800000
+        expo -= 0x7f
+    else
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f000000
+        expo -= 0x7e
+    end
+    signif = reinterpret(Float32, ux2i)
+    quot = fma(signif, a, b) / (signif + c)
+    return fma(signif - 1.0f0, quot, Float32(expo))
+end
+
+@inline function _direct_fastpower(x::Float64, y::Float64)::Float64
+    if iszero(x)
+        return 0.0
+    elseif x < 0.0 || !isfinite(x) || !isfinite(y)
+        return x^y
+    else
+        xf = convert(Float32, x)
+        if !isfinite(xf) || xf < floatmin(Float32)
+            return x^y
+        end
+        return convert(Float64, @fastmath exp2(convert(Float32, y) * _direct_fastlog2(xf)))
+    end
+end
+
+@inline function _sv4_fma(a::Float64, k::SVector{4,Float64}, acc::SVector{4,Float64})::SVector{4,Float64}
+    return SVector{4,Float64}(
+        fma(a, k[1], acc[1]),
+        fma(a, k[2], acc[2]),
+        fma(a, k[3], acc[3]),
+        fma(a, k[4], acc[4])
+    )
+end
+
+@inline _v9_fma_tail(acc::SVector{4,Float64}, ::Tuple{}, ::Tuple{}) = acc
+@inline function _v9_fma_tail(
+    acc::SVector{4,Float64},
+    a::Tuple{Float64,Vararg{Float64}},
+    k::Tuple{SVector{4,Float64},Vararg{SVector{4,Float64}}}
+)
+    return _v9_fma_tail(_sv4_fma(a[1], k[1], acc), Base.tail(a), Base.tail(k))
+end
+
+# Exact left-to-right deterministic FMA fold matching MuladdMacro.@muladd on Vern9 stage sums.
+@inline function _v9_lincomb(a::NTuple{N,Float64}, k::NTuple{N,SVector{4,Float64}})::SVector{4,Float64} where {N}
+    return _v9_fma_tail(a[1] * k[1], Base.tail(a), Base.tail(k))
+end
+
+@inline function _v9_evalpoly8(x::Float64, c1::Float64, c2::Float64, c3::Float64, c4::Float64,
+    c5::Float64, c6::Float64, c7::Float64, c8::Float64)::Float64
+    return fma(x, fma(x, fma(x, fma(x, fma(x, fma(x, fma(x, c8, c7), c6), c5), c4), c3), c2), c1)
+end
+
+@inline function _v9_evalpoly9(x::Float64, c1::Float64, c2::Float64, c3::Float64, c4::Float64,
+    c5::Float64, c6::Float64, c7::Float64, c8::Float64, c9::Float64)::Float64
+    return fma(x, _v9_evalpoly8(x, c2, c3, c4, c5, c6, c7, c8, c9), c1)
+end
+
+# Verner-9's order-9 monomial dense basis has alternating coefficients up to ~15,000, creating a
+# ~1e-12 Float64 Horner cancellation band near Θ = 1 where even 1-ULP shifts in Roots.Brent amplify
+# through rzphi_jac / eqfun_metric1 / auto_psi_grid past 1e-10. Dispatch dense evaluation to
+# OrdinaryDiffEqVerner._ode_interpolant! with per-worker buffers when its signature is present for
+# bit-exact E2E parity, falling back to the self-contained FMA evaluator (_vern9_interp_*) otherwise.
+const _VERN9_ODE_MOD = parentmodule(typeof(Vern9()))
+const _VERN9_ODE_CACHE = let m = _VERN9_ODE_MOD
+    if isdefined(m, :Vern9ConstantCache)
+        T = getfield(m, :Vern9ConstantCache)
+        hasmethod(T, Tuple{Val{true}}) ? T(Val(true)) : nothing
+    else
+        nothing
+    end
+end
+const _VERN9_ODE_INTERP! = isdefined(_VERN9_ODE_MOD, :_ode_interpolant!) ?
+    getfield(_VERN9_ODE_MOD, :_ode_interpolant!) : nothing
+const _VERN9_HAS_ODE_INTERP = _VERN9_ODE_CACHE !== nothing &&
+    _VERN9_ODE_INTERP! !== nothing &&
+    hasmethod(
+        _VERN9_ODE_INTERP!,
+        Tuple{Vector{Float64},Float64,Float64,Vector{Float64},Vector{Float64},
+              Vector{Vector{Float64}},typeof(_VERN9_ODE_CACHE),Nothing,Type{Val{0}},Nothing}
+    )
+
+"""
+    _DirectVern9OdeWorkspace{C}
+
+Per-trace reusable 4-component stage/output buffers for zero-allocation calls to
+`OrdinaryDiffEqVerner._ode_interpolant!`, owned exclusively by one `_DirectVern9Trace` (never
+shared across workers or threads).
+
+## Fields
+
+  - `k_vec`: 20 preallocated 4-element stage vectors matching `Vern9Cache` slot layout (`1..9` main, `11..20` extra)
+  - `y0`: 4-element step-start state buffer
+  - `y1`: 4-element step-end state buffer
+  - `out`: 4-element interpolation output buffer
+  - `loaded_step`: step index currently loaded into `k_vec`/`y0`/`y1` (`0` when unpopulated)
+  - `end_sfl_step`: step index whose `Θ = 1` component-4 endpoint is cached in `end_sfl_val` (`0` when unset)
+  - `end_sfl_val`: cached component-4 dense value at `t = ts[end_sfl_step + 1]`
+  - `ode_cache`: immutable `Vern9ConstantCache{Val{true}}` singleton (or `nothing` when fallback is active)
+"""
+mutable struct _DirectVern9OdeWorkspace{C}
+    k_vec::Vector{Vector{Float64}}
+    y0::Vector{Float64}
+    y1::Vector{Float64}
+    out::Vector{Float64}
+    loaded_step::Int
+    end_sfl_step::Int
+    end_sfl_val::Float64
+    ode_cache::C
+end
+
+function _DirectVern9OdeWorkspace()
+    return _DirectVern9OdeWorkspace(
+        [zeros(Float64, 4) for _ in 1:20],
+        zeros(Float64, 4),
+        zeros(Float64, 4),
+        zeros(Float64, 4),
+        0, 0, 0.0, _VERN9_ODE_CACHE
+    )
+end
+
+"""
+    _DirectVern9Trace
+
+Reusable dense trajectory storage for the self-contained 4-component Verner-9(8) integrator.
+Stores the 9 main dense stages `(k1, k8..k15)` per accepted step in a flat `(4, 9, cap)` array
+that grows geometrically only when a surface exceeds current capacity, and computes the 10
+lazy order-9 dense extra stages `(k17..k26)` on demand into a single `(4, 10)` buffer.
+
+## Fields
+
+  - `ts`: accepted step times `ts[1:(nsteps+1)]`
+  - `sfl`: contiguous copy of component-4 SFL integral `u_saved[4, 1:(nsteps+1)]` for bracket lookup
+  - `u_saved`: saved states `(4, cap+1)` at `ts` (matching `DiscreteCallback(..., save_positions=(true, false))`)
+  - `k_main`: saved main dense stages `(4, 9, cap)` for stages `(1, 8..15)`
+  - `k_extra`: lazy extra dense stages `(4, 10)` for stages `(17..26)` of step `extra_step`
+  - `ode_ws`: per-trace reusable dense-interpolation workspace (never shared between workers)
+  - `extra_step`: step index currently cached in `k_extra` (`0` when unpopulated)
+  - `cap`: allocated step capacity
+  - `nsteps`: number of accepted steps in the completed trace
+  - `retcode`: completion status (`:Success`, `:MaxIters`, `:DtLessThanMin`, `:DtNaN`, `:Unstable`)
+"""
+mutable struct _DirectVern9Trace
+    ts::Vector{Float64}
+    sfl::Vector{Float64}
+    u_saved::Matrix{Float64}
+    k_main::Array{Float64,3}
+    k_extra::Matrix{Float64}
+    ode_ws::_DirectVern9OdeWorkspace{typeof(_VERN9_ODE_CACHE)}
+    extra_step::Int
+    cap::Int
+    nsteps::Int
+    retcode::Symbol
+end
+
+function _DirectVern9Trace(cap::Int=256)
+    cap = max(cap, 1)
+    return _DirectVern9Trace(
+        Vector{Float64}(undef, cap + 1),
+        Vector{Float64}(undef, cap + 1),
+        Matrix{Float64}(undef, 4, cap + 1),
+        Array{Float64,3}(undef, 4, 9, cap),
+        Matrix{Float64}(undef, 4, 10),
+        _DirectVern9OdeWorkspace(),
+        0, cap, 0, :Default
+    )
+end
+
+function _vern9_ensure_capacity!(trace::_DirectVern9Trace, need::Int)
+    need <= trace.cap && return nothing
+    old_cap = trace.cap
+    new_cap = max(need, 2 * old_cap)
+    resize!(trace.ts, new_cap + 1)
+    resize!(trace.sfl, new_cap + 1)
+    new_u_saved = Matrix{Float64}(undef, 4, new_cap + 1)
+    new_k_main = Array{Float64,3}(undef, 4, 9, new_cap)
+    copyto!(new_u_saved, 1, trace.u_saved, 1, 4 * (old_cap + 1))
+    copyto!(new_k_main, 1, trace.k_main, 1, 4 * 9 * old_cap)
+    trace.u_saved = new_u_saved
+    trace.k_main = new_k_main
+    trace.cap = new_cap
+    return nothing
+end
+
+@inline function _vern9_store_sv4!(A::Matrix{Float64}, col::Int, v::SVector{4,Float64})
+    @inbounds begin
+        A[1, col] = v[1]
+        A[2, col] = v[2]
+        A[3, col] = v[3]
+        A[4, col] = v[4]
+    end
+    return nothing
+end
+
+@inline function _vern9_store_stage!(K::Array{Float64,3}, stage::Int, step::Int, v::SVector{4,Float64})
+    @inbounds begin
+        K[1, stage, step] = v[1]
+        K[2, stage, step] = v[2]
+        K[3, stage, step] = v[3]
+        K[4, stage, step] = v[4]
+    end
+    return nothing
+end
+
+@inline function _vern9_load_stage(K::Array{Float64,3}, stage::Int, step::Int)::SVector{4,Float64}
+    @inbounds return SVector{4,Float64}(K[1, stage, step], K[2, stage, step], K[3, stage, step], K[4, stage, step])
+end
+
+@inline _direct_vern9_no_refine(u::SVector{4,Float64}, ::Float64, ::Any) = u
+
+@inline function _direct_vern9_refine_rfac(u::SVector{4,Float64}, t::Float64, params::FieldLineDerivParams)::SVector{4,Float64}
+    r_ref = direct_refine(u[2], t, params.psi0[], params)
+    return SVector{4,Float64}(u[1], r_ref, u[3], u[4])
+end
+
+"""
+    _direct_vern9_solve!(trace, rhs, u0, tspan, p; reltol, abstol, dt, dtmin=0.0, maxiters=_VERN9_MAXITERS, refine=_direct_vern9_no_refine) -> trace
+
+Self-contained zero-allocation adaptive Verner-9(8) integrator for 4-component ODE systems.
+Matches `OrdinaryDiffEqVerner.Vern9()`'s tableau, `@muladd` FMA order, RMS residual norm,
+tstop landing, and PI step-size controller while guarding `maxiters`, `dt <= dtmin`, `dt` NaN/Inf,
+and non-finite state/derivative values cleanly.
+"""
+function _direct_vern9_solve!(
+    trace::_DirectVern9Trace,
+    rhs::F,
+    u0::SVector{4,Float64},
+    tspan::Tuple{Float64,Float64},
+    p;
+    reltol::Float64,
+    abstol::Float64,
+    dt::Float64,
+    dtmin::Float64=0.0,
+    maxiters::Int=_VERN9_MAXITERS,
+    refine::R=_direct_vern9_no_refine
+)::_DirectVern9Trace where {F,R}
+    t0, tf = tspan
+    trace.extra_step = 0
+    trace.ode_ws.loaded_step = 0
+    trace.ode_ws.end_sfl_step = 0
+    trace.nsteps = 0
+    trace.ts[1] = t0
+    trace.sfl[1] = u0[4]
+    _vern9_store_sv4!(trace.u_saved, 1, u0)
+
+    if !all(isfinite, u0)
+        trace.retcode = :Unstable
+        return trace
+    end
+    if !isfinite(dt) || dt <= 0.0
+        trace.retcode = isnan(dt) ? :DtNaN : :DtLessThanMin
+        return trace
+    end
+    if t0 >= tf
+        trace.retcode = :Success
+        return trace
+    end
+
+    _, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13 = _VERN9_C
+    dtmax = tf - t0
+    t = t0
+    u = u0
+    qold = _VERN9_QOLDINIT
+    iter = 0
+    success_iter = 0
+    accept_step = true
+
+    while t < tf
+        iter += 1
+        if !isfinite(dt)
+            trace.retcode = :DtNaN
+            return trace
+        end
+        if iter > maxiters
+            trace.retcode = :MaxIters
+            return trace
+        end
+
+        dt = min(dtmax, dt)
+        dt = max(dt, max(eps(t), dtmin))
+        distance = tf - t
+        tstop_tol = 100.0 * eps(max(abs(t), abs(tf)))
+        dtpropose = dt
+        next_step_tstop = !(dt + tstop_tol < distance)
+        h = min(dt, distance)
+
+        if dtmin > 0.0 && h <= dtmin && (!accept_step || t + h < tf)
+            trace.retcode = :DtLessThanMin
+            return trace
+        elseif !accept_step && h <= eps(t)
+            trace.retcode = :Unstable
+            return trace
+        end
+
+        if next_step_tstop && abs(h) < eps(abs(t))
+            trace.retcode = :Success
+            return trace
+        end
+
+        k1 = rhs(u, p, t)
+        if !all(isfinite, k1)
+            trace.retcode = :Unstable
+            return trace
+        end
+        a = h * _VERN9_A0201
+        k2 = rhs(_sv4_fma(a, k1, u), p, t + a)
+        k3 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A03, (k1, k2)), u), p, fma(c2, h, t))
+        k4 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A04, (k1, k3)), u), p, fma(c3, h, t))
+        k5 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A05, (k1, k3, k4)), u), p, fma(c4, h, t))
+        k6 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A06, (k1, k4, k5)), u), p, fma(c5, h, t))
+        k7 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A07, (k1, k4, k5, k6)), u), p, fma(c6, h, t))
+        k8 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A08, (k1, k6, k7)), u), p, fma(c7, h, t))
+        k9 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A09, (k1, k6, k7, k8)), u), p, fma(c8, h, t))
+        k10 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A10, (k1, k6, k7, k8, k9)), u), p, fma(c9, h, t))
+        k11 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A11, (k1, k6, k7, k8, k9, k10)), u), p, fma(c10, h, t))
+        k12 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A12, (k1, k6, k7, k8, k9, k10, k11)), u), p, fma(c11, h, t))
+        k13 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A13, (k1, k6, k7, k8, k9, k10, k11, k12)), u), p, fma(c12, h, t))
+        k14 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A14, (k1, k6, k7, k8, k9, k10, k11, k12, k13)), u), p, fma(c13, h, t))
+        t_end = t + h
+        k15 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A15, (k1, k6, k7, k8, k9, k10, k11, k12, k13, k14)), u), p, t_end)
+        k16 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A16, (k1, k6, k7, k8, k9, k10, k11, k12, k13)), u), p, t_end)
+
+        u_new = _sv4_fma(h, _v9_lincomb(_VERN9_B, (k1, k8, k9, k10, k11, k12, k13, k14, k15)), u)
+        utilde = h * _v9_lincomb(_VERN9_BTILDE, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k16))
+
+        r1 = utilde[1] / fma(max(abs(u[1]), abs(u_new[1])), reltol, abstol)
+        r2 = utilde[2] / fma(max(abs(u[2]), abs(u_new[2])), reltol, abstol)
+        r3 = utilde[3] / fma(max(abs(u[3]), abs(u_new[3])), reltol, abstol)
+        r4 = utilde[4] / fma(max(abs(u[4]), abs(u_new[4])), reltol, abstol)
+        EEst = sqrt((r1 * r1 + r2 * r2 + r3 * r3 + r4 * r4) * 0.25)
+
+        if !all(isfinite, u_new) || !isfinite(EEst)
+            accept_step = false
+            dt = h * 0.2
+        elseif EEst <= 1.0
+            accept_step = true
+            inv_qmax = success_iter == 0 ? _VERN9_INV_QMAX_FIRST : _VERN9_INV_QMAX
+            q = if iszero(EEst)
+                inv_qmax
+            else
+                q11 = _direct_fastpower(EEst, _VERN9_BETA1)
+                q_div = q11 / (_direct_fastpower(qold, _VERN9_BETA2) * _VERN9_GAMMA)
+                max(inv_qmax, min(_VERN9_INV_QMIN, q_div))
+            end
+
+            t_new = next_step_tstop ? tf : t_end
+            dt_base = next_step_tstop ? dtpropose : h
+            qold = max(EEst, _VERN9_QOLDINIT)
+            dt_next = clamp(dt_base / q, max(eps(t_new), dtmin), dtmax)
+
+            success_iter += 1
+            _vern9_ensure_capacity!(trace, success_iter)
+            @inbounds begin
+                trace.ts[success_iter + 1] = t_new
+                trace.sfl[success_iter + 1] = u_new[4]
+            end
+            _vern9_store_sv4!(trace.u_saved, success_iter + 1, u_new)
+            k_main = trace.k_main
+            _vern9_store_stage!(k_main, 1, success_iter, k1)
+            _vern9_store_stage!(k_main, 2, success_iter, k8)
+            _vern9_store_stage!(k_main, 3, success_iter, k9)
+            _vern9_store_stage!(k_main, 4, success_iter, k10)
+            _vern9_store_stage!(k_main, 5, success_iter, k11)
+            _vern9_store_stage!(k_main, 6, success_iter, k12)
+            _vern9_store_stage!(k_main, 7, success_iter, k13)
+            _vern9_store_stage!(k_main, 8, success_iter, k14)
+            _vern9_store_stage!(k_main, 9, success_iter, k15)
+            trace.nsteps = success_iter
+
+            u_ref = refine(u_new, t_new, p)
+            if !all(isfinite, u_ref)
+                trace.retcode = :Unstable
+                return trace
+            end
+
+            t = t_new
+            u = u_ref
+            dt = dt_next
+            next_step_tstop && break
+        else
+            accept_step = false
+            q11 = _direct_fastpower(EEst, _VERN9_BETA1)
+            dt = h / min(_VERN9_INV_QMIN, q11 / _VERN9_GAMMA)
+        end
+    end
+
+    trace.retcode = :Success
+    return trace
+end
+
+# Lazily compute the 10 extra stages (k17..k26) for step `lo` into `trace.k_extra` (zero heap allocations).
+function _vern9_materialize_extra!(trace::_DirectVern9Trace, lo::Int, rhs::F, p) where {F}
+    trace.extra_step == lo && return nothing
+    @inbounds begin
+        t0 = trace.ts[lo]
+        h = trace.ts[lo + 1] - t0
+        y0 = SVector{4,Float64}(trace.u_saved[1, lo], trace.u_saved[2, lo], trace.u_saved[3, lo], trace.u_saved[4, lo])
+    end
+    k_main = trace.k_main
+    k1 = _vern9_load_stage(k_main, 1, lo)
+    k8 = _vern9_load_stage(k_main, 2, lo)
+    k9 = _vern9_load_stage(k_main, 3, lo)
+    k10 = _vern9_load_stage(k_main, 4, lo)
+    k11 = _vern9_load_stage(k_main, 5, lo)
+    k12 = _vern9_load_stage(k_main, 6, lo)
+    k13 = _vern9_load_stage(k_main, 7, lo)
+    k14 = _vern9_load_stage(k_main, 8, lo)
+    k15 = _vern9_load_stage(k_main, 9, lo)
+    c17, c18, c19, c20, c21, c22, c23, c24, c25, c26 = _VERN9_C_EXTRA
+
+    k17 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A17, (k1, k8, k9, k10, k11, k12, k13, k14, k15)), y0), p, fma(c17, h, t0))
+    k18 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A18, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17)), y0), p, fma(c18, h, t0))
+    k19 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A19, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18)), y0), p, fma(c19, h, t0))
+    k20 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A20, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19)), y0), p, fma(c20, h, t0))
+    k21 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A21, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19, k20)), y0), p, fma(c21, h, t0))
+    ks14 = (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19, k20, k21)
+    k22 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A22, ks14), y0), p, fma(c22, h, t0))
+    k23 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A23, ks14), y0), p, fma(c23, h, t0))
+    k24 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A24, ks14), y0), p, fma(c24, h, t0))
+    k25 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A25, ks14), y0), p, fma(c25, h, t0))
+    k26 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A26, ks14), y0), p, fma(c26, h, t0))
+
+    k_extra = trace.k_extra
+    _vern9_store_sv4!(k_extra, 1, k17)
+    _vern9_store_sv4!(k_extra, 2, k18)
+    _vern9_store_sv4!(k_extra, 3, k19)
+    _vern9_store_sv4!(k_extra, 4, k20)
+    _vern9_store_sv4!(k_extra, 5, k21)
+    _vern9_store_sv4!(k_extra, 6, k22)
+    _vern9_store_sv4!(k_extra, 7, k23)
+    _vern9_store_sv4!(k_extra, 8, k24)
+    _vern9_store_sv4!(k_extra, 9, k25)
+    _vern9_store_sv4!(k_extra, 10, k26)
+    trace.extra_step = lo
+    return nothing
+end
+
+# Evaluate a single component `comp` of the order-9 dense polynomial at `t` within step `lo`.
+# Caller must ensure `_vern9_materialize_extra!(trace, lo, ...)` has been called.
+@inline function _vern9_interp_comp(trace::_DirectVern9Trace, lo::Int, t::Float64, comp::Int)::Float64
+    @inbounds begin
+        t0 = trace.ts[lo]
+        t1 = trace.ts[lo + 1]
+        h = t1 - t0
+        y0 = trace.u_saved[comp, lo]
+        if t == t0 || iszero(h)
+            return y0
+        elseif t == t1
+            return trace.u_saved[comp, lo + 1]
+        end
+        Θ = (t - t0) / h
+        Θ2 = Θ * Θ
+        R = _VERN9_R
+        k_main = trace.k_main
+        k_extra = trace.k_extra
+        b1 = Θ * _v9_evalpoly9(Θ, _VERN9_R011, R[1, 1], R[2, 1], R[3, 1], R[4, 1], R[5, 1], R[6, 1], R[7, 1], R[8, 1])
+        acc = k_main[comp, 1, lo] * b1
+        for j in 2:9
+            bj = Θ2 * _v9_evalpoly8(Θ, R[1, j], R[2, j], R[3, j], R[4, j], R[5, j], R[6, j], R[7, j], R[8, j])
+            acc = fma(k_main[comp, j, lo], bj, acc)
+        end
+        for j in 1:10
+            c = j + 9
+            bj = Θ2 * _v9_evalpoly8(Θ, R[1, c], R[2, c], R[3, c], R[4, c], R[5, c], R[6, c], R[7, c], R[8, c])
+            acc = fma(k_extra[comp, j], bj, acc)
+        end
+        return fma(h, acc, y0)
+    end
+end
+
+# Evaluate all 4 components of the order-9 dense polynomial at `t` within step `lo`.
+# Caller must ensure `_vern9_materialize_extra!(trace, lo, ...)` has been called.
+@inline function _vern9_interp_all(trace::_DirectVern9Trace, lo::Int, t::Float64)::SVector{4,Float64}
+    @inbounds begin
+        t0 = trace.ts[lo]
+        t1 = trace.ts[lo + 1]
+        h = t1 - t0
+        y0 = SVector{4,Float64}(trace.u_saved[1, lo], trace.u_saved[2, lo], trace.u_saved[3, lo], trace.u_saved[4, lo])
+        if t == t0 || iszero(h)
+            return y0
+        elseif t == t1
+            return SVector{4,Float64}(trace.u_saved[1, lo + 1], trace.u_saved[2, lo + 1], trace.u_saved[3, lo + 1], trace.u_saved[4, lo + 1])
+        end
+        Θ = (t - t0) / h
+        Θ2 = Θ * Θ
+        R = _VERN9_R
+        k_main = trace.k_main
+        k_extra = trace.k_extra
+        b1 = Θ * _v9_evalpoly9(Θ, _VERN9_R011, R[1, 1], R[2, 1], R[3, 1], R[4, 1], R[5, 1], R[6, 1], R[7, 1], R[8, 1])
+        a1 = k_main[1, 1, lo] * b1
+        a2 = k_main[2, 1, lo] * b1
+        a3 = k_main[3, 1, lo] * b1
+        a4 = k_main[4, 1, lo] * b1
+        for j in 2:9
+            bj = Θ2 * _v9_evalpoly8(Θ, R[1, j], R[2, j], R[3, j], R[4, j], R[5, j], R[6, j], R[7, j], R[8, j])
+            a1 = fma(k_main[1, j, lo], bj, a1)
+            a2 = fma(k_main[2, j, lo], bj, a2)
+            a3 = fma(k_main[3, j, lo], bj, a3)
+            a4 = fma(k_main[4, j, lo], bj, a4)
+        end
+        for j in 1:10
+            c = j + 9
+            bj = Θ2 * _v9_evalpoly8(Θ, R[1, c], R[2, c], R[3, c], R[4, c], R[5, c], R[6, c], R[7, c], R[8, c])
+            a1 = fma(k_extra[1, j], bj, a1)
+            a2 = fma(k_extra[2, j], bj, a2)
+            a3 = fma(k_extra[3, j], bj, a3)
+            a4 = fma(k_extra[4, j], bj, a4)
+        end
+        return SVector{4,Float64}(fma(h, a1, y0[1]), fma(h, a2, y0[2]), fma(h, a3, y0[3]), fma(h, a4, y0[4]))
+    end
+end
+
+# Zero-allocation callable residual for Roots.Brent on component 4 at known step bracket `lo`
+# (self-contained FMA dense-polynomial fallback).
+struct _Vern9SFLResidual
+    trace::_DirectVern9Trace
+    lo::Int
+    target::Float64
+end
+
+@inline (f::_Vern9SFLResidual)(t::Float64)::Float64 = _vern9_interp_comp(f.trace, f.lo, t, 4) - f.target
+
+# Copy step `lo`'s states and 19 dense stages into `ws` for zero-alloc `_ode_interpolant!` calls.
+@inline function _vern9_load_ode_ws!(ws::_DirectVern9OdeWorkspace, trace::_DirectVern9Trace, lo::Int)
+    @inbounds begin
+        u_saved = trace.u_saved
+        y0 = ws.y0
+        y1 = ws.y1
+        for c in 1:4
+            y0[c] = u_saved[c, lo]
+            y1[c] = u_saved[c, lo + 1]
+        end
+        k_vec = ws.k_vec
+        k_main = trace.k_main
+        for j in 1:9
+            kv = k_vec[j]
+            for c in 1:4
+                kv[c] = k_main[c, j, lo]
+            end
+        end
+        k_extra = trace.k_extra
+        for j in 1:10
+            kv = k_vec[10 + j]
+            for c in 1:4
+                kv[c] = k_extra[c, j]
+            end
+        end
+    end
+    ws.loaded_step = lo
+    return nothing
+end
+
+# Zero-allocation callable residual for Roots.Brent dispatching to OrdinaryDiffEqVerner._ode_interpolant!.
+struct _Vern9OdeSFLResidual{C}
+    ws::_DirectVern9OdeWorkspace{C}
+    t0::Float64
+    t1::Float64
+    h::Float64
+    v_t0::Float64
+    v_t1::Float64
+    target::Float64
+end
+
+@inline function (f::_Vern9OdeSFLResidual)(t::Float64)::Float64
+    if t == f.t0
+        return f.v_t0 - f.target
+    elseif t == f.t1
+        return f.v_t1 - f.target
+    end
+    ws = f.ws
+    Θ = (t - f.t0) / f.h
+    _VERN9_ODE_INTERP!(ws.out, Θ, f.h, ws.y0, ws.y1, ws.k_vec, ws.ode_cache, nothing, Val{0}, nothing)
+    return @inbounds ws.out[4] - f.target
+end
+
+# Bit-exact SFL sampler delegating the 19-term order-9 dense polynomial to `_VERN9_ODE_INTERP!`
+# using per-trace preallocated buffers (zero heap allocations).
+function _direct_sample_sfl_ode!(
+    samples::Matrix{Float64},
+    trace::_DirectVern9Trace,
+    rhs::F,
+    params,
+    theta_nodes
+)::Matrix{Float64} where {F}
+    n = trace.nsteps + 1
+    ts = trace.ts
+    sfl = trace.sfl
+    u_saved = trace.u_saved
+    ws = trace.ode_ws
+    ws.loaded_step = 0
+    ws.end_sfl_step = 0
+    sfl_end = @inbounds sfl[n]
+    sfl_view = @view sfl[1:n]
+    nt = length(theta_nodes)
+
+    @inbounds for i in 1:(nt - 1)
+        x = Float64(theta_nodes[i])
+        if x <= 0.0
+            samples[i, 1] = ts[1]
+            samples[i, 2] = u_saved[1, 1]
+            samples[i, 3] = u_saved[2, 1]
+            samples[i, 4] = u_saved[3, 1]
+            samples[i, 5] = u_saved[4, 1]
+            continue
+        elseif x >= 1.0
+            samples[i, 1] = ts[n]
+            samples[i, 2] = u_saved[1, n]
+            samples[i, 3] = u_saved[2, n]
+            samples[i, 4] = u_saved[3, n]
+            samples[i, 5] = u_saved[4, n]
+            continue
+        end
+        target = x * sfl_end
+        hi = clamp(searchsortedfirst(sfl_view, target), 2, n)
+        lo = hi - 1
+        flo = sfl[lo] - target
+        fhi = sfl[hi] - target
+        if flo == 0.0
+            samples[i, 1] = ts[lo]
+            samples[i, 2] = u_saved[1, lo]
+            samples[i, 3] = u_saved[2, lo]
+            samples[i, 4] = u_saved[3, lo]
+            samples[i, 5] = u_saved[4, lo]
+            continue
+        elseif fhi == 0.0
+            samples[i, 1] = ts[hi]
+            samples[i, 2] = u_saved[1, hi]
+            samples[i, 3] = u_saved[2, hi]
+            samples[i, 4] = u_saved[3, hi]
+            samples[i, 5] = u_saved[4, hi]
+            continue
+        end
+        flo < 0.0 < fhi || error("sfl_sample_time: SFL integral is not monotone across a solver step (x = $x)")
+
+        t0 = ts[lo]
+        t1 = ts[hi]
+        h = t1 - t0
+        # OrdinaryDiffEqCore evaluates sol(t0) on step lo-1 at Θ=1 for lo > 1; cache each step's
+        # Θ=1 endpoint so consecutive brackets avoid redundant extra-stage evaluations.
+        v_t0 = if lo == 1
+            u_saved[4, 1]
+        elseif ws.end_sfl_step == lo - 1
+            ws.end_sfl_val
+        else
+            if ws.loaded_step != lo - 1
+                _vern9_materialize_extra!(trace, lo - 1, rhs, params)
+                _vern9_load_ode_ws!(ws, trace, lo - 1)
+            end
+            hp = t0 - ts[lo - 1]
+            _VERN9_ODE_INTERP!(ws.out, 1.0, hp, ws.y0, ws.y1, ws.k_vec, ws.ode_cache, nothing, Val{0}, nothing)
+            val = ws.out[4]
+            ws.end_sfl_step = lo - 1
+            ws.end_sfl_val = val
+            val
+        end
+
+        if ws.loaded_step != lo
+            _vern9_materialize_extra!(trace, lo, rhs, params)
+            _vern9_load_ode_ws!(ws, trace, lo)
+        end
+        v_t1 = if ws.end_sfl_step == lo
+            ws.end_sfl_val
+        else
+            _VERN9_ODE_INTERP!(ws.out, 1.0, h, ws.y0, ws.y1, ws.k_vec, ws.ode_cache, nothing, Val{0}, nothing)
+            val = ws.out[4]
+            ws.end_sfl_step = lo
+            ws.end_sfl_val = val
+            val
+        end
+
+        r0 = v_t0 - target
+        r1 = v_t1 - target
+        t_root = if r0 == 0.0
+            t0
+        elseif r1 == 0.0
+            t1
+        elseif r0 < 0.0 < r1
+            find_zero(_Vern9OdeSFLResidual(ws, t0, t1, h, v_t0, v_t1, target), (t0, t1), Roots.Brent())
+        else
+            # Guard rare < 1e-12 sign flips at a knot from Θ=1 polynomial cancellation.
+            find_zero(_Vern9OdeSFLResidual(ws, t0, t1, h, u_saved[4, lo], u_saved[4, hi], target), (t0, t1), Roots.Brent())
+        end
+
+        if t_root == t0 && lo > 1
+            _vern9_materialize_extra!(trace, lo - 1, rhs, params)
+            _vern9_load_ode_ws!(ws, trace, lo - 1)
+            _VERN9_ODE_INTERP!(ws.out, 1.0, t0 - ts[lo - 1], ws.y0, ws.y1, ws.k_vec, ws.ode_cache, nothing, Val{0}, nothing)
+        else
+            Θ_root = (t_root - t0) / h
+            _VERN9_ODE_INTERP!(ws.out, Θ_root, h, ws.y0, ws.y1, ws.k_vec, ws.ode_cache, nothing, Val{0}, nothing)
+        end
+        out = ws.out
+        samples[i, 1] = t_root
+        samples[i, 2] = out[1]
+        samples[i, 3] = out[2]
+        samples[i, 4] = out[3]
+        samples[i, 5] = out[4]
+    end
+    @inbounds begin
+        samples[nt, 1] = ts[n]
+        samples[nt, 2] = u_saved[1, n]
+        samples[nt, 3] = u_saved[2, n]
+        samples[nt, 4] = u_saved[3, n]
+        samples[nt, 5] = u_saved[4, n]
+    end
+    return samples
+end
+
+# Self-contained FMA SFL sampler (automatic fallback if OrdinaryDiffEqVerner._ode_interpolant! changes).
+function _direct_sample_sfl_self!(
+    samples::Matrix{Float64},
+    trace::_DirectVern9Trace,
+    rhs::F,
+    params,
+    theta_nodes
+)::Matrix{Float64} where {F}
+    n = trace.nsteps + 1
+    ts = trace.ts
+    sfl = trace.sfl
+    u_saved = trace.u_saved
+    sfl_end = @inbounds sfl[n]
+    sfl_view = @view sfl[1:n]
+    nt = length(theta_nodes)
+
+    @inbounds for i in 1:(nt - 1)
+        x = Float64(theta_nodes[i])
+        if x <= 0.0
+            samples[i, 1] = ts[1]
+            samples[i, 2] = u_saved[1, 1]
+            samples[i, 3] = u_saved[2, 1]
+            samples[i, 4] = u_saved[3, 1]
+            samples[i, 5] = u_saved[4, 1]
+            continue
+        elseif x >= 1.0
+            samples[i, 1] = ts[n]
+            samples[i, 2] = u_saved[1, n]
+            samples[i, 3] = u_saved[2, n]
+            samples[i, 4] = u_saved[3, n]
+            samples[i, 5] = u_saved[4, n]
+            continue
+        end
+        target = x * sfl_end
+        hi = clamp(searchsortedfirst(sfl_view, target), 2, n)
+        lo = hi - 1
+        flo = sfl[lo] - target
+        fhi = sfl[hi] - target
+        if flo == 0.0
+            samples[i, 1] = ts[lo]
+            samples[i, 2] = u_saved[1, lo]
+            samples[i, 3] = u_saved[2, lo]
+            samples[i, 4] = u_saved[3, lo]
+            samples[i, 5] = u_saved[4, lo]
+            continue
+        elseif fhi == 0.0
+            samples[i, 1] = ts[hi]
+            samples[i, 2] = u_saved[1, hi]
+            samples[i, 3] = u_saved[2, hi]
+            samples[i, 4] = u_saved[3, hi]
+            samples[i, 5] = u_saved[4, hi]
+            continue
+        end
+        flo < 0.0 < fhi || error("sfl_sample_time: SFL integral is not monotone across a solver step (x = $x)")
+        _vern9_materialize_extra!(trace, lo, rhs, params)
+        t_root = find_zero(_Vern9SFLResidual(trace, lo, target), (ts[lo], ts[hi]), Roots.Brent())
+        u_root = _vern9_interp_all(trace, lo, t_root)
+        samples[i, 1] = t_root
+        samples[i, 2] = u_root[1]
+        samples[i, 3] = u_root[2]
+        samples[i, 4] = u_root[3]
+        samples[i, 5] = u_root[4]
+    end
+    @inbounds begin
+        samples[nt, 1] = ts[n]
+        samples[nt, 2] = u_saved[1, n]
+        samples[nt, 3] = u_saved[2, n]
+        samples[nt, 4] = u_saved[3, n]
+        samples[nt, 5] = u_saved[4, n]
+    end
+    return samples
+end
+
+# Sample a completed `_DirectVern9Trace` at prescribed SFL angles `theta_nodes` into `samples`.
+function _direct_sample_sfl!(
+    samples::Matrix{Float64},
+    trace::_DirectVern9Trace,
+    rhs::F,
+    params,
+    theta_nodes;
+    use_ode_interp::Bool=_VERN9_HAS_ODE_INTERP
+)::Matrix{Float64} where {F}
+    if use_ode_interp && _VERN9_HAS_ODE_INTERP
+        return _direct_sample_sfl_ode!(samples, trace, rhs, params, theta_nodes)
+    end
+    return _direct_sample_sfl_self!(samples, trace, rhs, params, theta_nodes)
+end
+
+# A failed solve returns a truncated trace instead of throwing; check both retcode and that
+# the field line reached η = 2π.
+function _direct_check_solution(trace::_DirectVern9Trace, psifac::Float64)
+    if trace.retcode !== :Success
         error(
             "direct_fieldline_int: field-line integration failed at psifac = " *
-            "$(@sprintf("%.6f", psifac)) (retcode $(sol.retcode)); the flux surface did not " *
+            "$(@sprintf("%.6f", psifac)) (retcode $(trace.retcode)); the flux surface did not " *
             "close. This usually means psihigh is too close to the separatrix for the " *
             "equilibrium grid to resolve."
         )
     end
-    if !isapprox(sol.t[end], 2π; atol=1e-8)
+    t_end = trace.ts[trace.nsteps + 1]
+    if !isapprox(t_end, 2π; atol=1e-8)
         error(
             "direct_fieldline_int: field-line integration at psifac = " *
-            "$(@sprintf("%.6f", psifac)) stopped at eta = $(@sprintf("%.6f", sol.t[end])) " *
+            "$(@sprintf("%.6f", psifac)) stopped at eta = $(@sprintf("%.6f", t_end)) " *
             "instead of 2*pi; the flux surface did not close."
         )
     end
     return nothing
 end
-
-# Fill the first n rows of the (>=n, 5) trace matrix from the solver steps, growing capacity only when needed.
-function _direct_fill_y_out!(y_out::Matrix{Float64}, sol)
-    n = length(sol.t)
-    if size(y_out, 1) < n
-        y_out = Matrix{Float64}(undef, max(n, 2 * size(y_out, 1)), 5)
-    end
-    @inbounds for k in 1:n
-        y_out[k, 1] = sol.t[k]
-        u = sol.u[k]
-        y_out[k, 2] = u[1]
-        y_out[k, 3] = u[2]
-        y_out[k, 4] = u[3]
-        y_out[k, 5] = u[4]
-    end
-    return y_out, n
-end
-
-@inline _direct_state_row(u, eta, _) = (eta, u[1], u[2], u[3], u[4])
-
-_direct_always_true(u, t, integrator) = true
-function _direct_refine_affect!(integrator)
-    p = integrator.p
-    integrator.u[2] = direct_refine(integrator.u[2], integrator.t, p.psi0[], p)
-    return nothing
-end
-const _DIRECT_REFINE_CALLBACK = DiscreteCallback(_direct_always_true, _direct_refine_affect!; save_positions=(true, false))
 
 const _DIRECT_REINIT_HITS = Threads.Atomic{Int}(0)
 _reset_direct_reinit_hits!() = (_DIRECT_REINIT_HITS[] = 0)
@@ -519,19 +1452,26 @@ _reset_direct_reinit_hits!() = (_DIRECT_REINIT_HITS[] = 0)
 """
     _DirectTraceWorker
 
-Per-worker reusable state of the pooled direct field-line tracer: one in-place `Vern9` integrator,
-its parameters and working field buffer, the start/label buffers, and the θ-fit column-4 buffer
+Per-worker reusable state of the pooled direct field-line tracer: a reusable `_DirectVern9Trace`
+stage/trajectory buffer, its parameters and working field buffer, and the output/θ-fit buffers
 `equilibrium_solver` writes through. Allocated once per worker and reused across surfaces; never
 shared between workers.
+
+## Fields
+
+  - `trace`: reusable `_DirectVern9Trace` dense-stage and trajectory buffer
+  - `initialized`: whether this worker has already traced at least one surface (tracks reuse hits)
+  - `params`: `FieldLineDerivParams` with per-worker field workspace and sticky interpolation hints
+  - `bfield`: `DirectBField` at the start point of the current surface (carries F and P at ψ₀)
+  - `ff_col4`: reusable column-4 θ-fit buffer for `_store_surface!`
+  - `samples`: reusable `(mtheta + 1, 5)` surface sample matrix
 """
-mutable struct _DirectTraceWorker
-    integrator::Any
-    params::FieldLineDerivParams
+mutable struct _DirectTraceWorker{P<:FieldLineDerivParams}
+    trace::_DirectVern9Trace
+    initialized::Bool
+    params::P
     bfield::DirectBField
-    u0::Vector{Float64}
-    u_tmp::Vector{Float64}
     ff_col4::Vector{Float64}
-    y_out::Matrix{Float64}
     samples::Matrix{Float64}
 end
 
@@ -541,34 +1481,30 @@ function _direct_trace_worker(raw_profile::DirectRunInput, ro::Float64, zo::Floa
     params = FieldLineDerivParams(ro, zo, raw_profile.psi_in, raw_profile.sq_in, sq_in_deriv, raw_profile.psio,
         cfg.power_bp, cfg.power_b, cfg.power_r, cfg.power_rc, DirectBField(),
         (Ref(1), Ref(1)), Ref(1))
-    return _DirectTraceWorker(nothing, params, DirectBField(), zeros(Float64, 4), zeros(Float64, 4),
-        Vector{Float64}(undef, mtheta + 1), Matrix{Float64}(undef, 0, 5), Matrix{Float64}(undef, mtheta + 1, 5))
+    return _DirectTraceWorker(_DirectVern9Trace(256), false, params, DirectBField(),
+        Vector{Float64}(undef, mtheta + 1), Matrix{Float64}(undef, mtheta + 1, 5))
 end
 
-# Function barrier: `integ` is concretely typed here even though the worker's field is `Any`.
-function _solve_and_sample_direct!(integ, worker::_DirectTraceWorker, psifac::Float64, theta_nodes,
-    do_reinit::Bool)
-    if do_reinit
-        reinit!(integ, worker.u0; t0=0.0, tf=2π, erase_sol=true, reset_dt=false)
-        integ.dt = 2π / 200
-        solve!(integ)
-        Threads.atomic_add!(_DIRECT_REINIT_HITS, 1)
-    else
-        solve!(integ)
-    end
-    sol = integ.sol
-    _direct_check_solution(sol, psifac)
-    y_out, n = _direct_fill_y_out!(worker.y_out, sol)
-    worker.y_out = y_out
-    samples = _sample_trace_at_sfl_angles!(sol, worker.y_out, n, 4, theta_nodes,
-        _direct_state_row, worker.u_tmp, worker.samples)
-    return samples, worker.bfield
+# Shared trace + SFL sampling path used by both pooled `_direct_trace_surface!` and standalone `direct_fieldline_int`.
+function _direct_vern9_trace_and_sample!(
+    trace::_DirectVern9Trace,
+    samples::Matrix{Float64},
+    u0::SVector{4,Float64},
+    params::FieldLineDerivParams,
+    psifac::Float64,
+    rtol::Float64,
+    theta_nodes
+)::Matrix{Float64}
+    _direct_vern9_solve!(trace, _direct_fieldline_rhs, u0, (0.0, 2π), params;
+        reltol=rtol, abstol=equil_abstol(rtol), dt=2π / 200, refine=_direct_vern9_refine_rfac)
+    _direct_check_solution(trace, psifac)
+    return _direct_sample_sfl!(samples, trace, _direct_fieldline_rhs, params, theta_nodes)
 end
 
 """
     _direct_trace_surface!(worker, psifac, raw_profile, ro, zo, rs2, theta_nodes) -> (samples, bfield)
 
-Trace one surface on `worker`, initializing its integrator on first use and reinitializing it afterwards.
+Trace one surface on `worker`, reusing its `_DirectVern9Trace` dense buffers across surfaces.
 """
 function _direct_trace_surface!(worker::_DirectTraceWorker, psifac::Float64, raw_profile::DirectRunInput,
     ro::Float64, zo::Float64, rs2::Float64, theta_nodes)
@@ -580,21 +1516,19 @@ function _direct_trace_surface!(worker::_DirectTraceWorker, psifac::Float64, raw
     worker.params.psi_hint[1][] = 1
     worker.params.psi_hint[2][] = 1
     worker.params.sq_hint[] = 1
-    worker.u0[1] = 0.0
-    worker.u0[2] = sqrt((r - ro)^2 + (z - zo)^2)
-    worker.u0[3] = 0.0
-    worker.u0[4] = 0.0
+    u0 = SVector{4,Float64}(0.0, sqrt((r - ro)^2 + (z - zo)^2), 0.0, 0.0)
 
-    if worker.integrator === nothing
-        prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
-            direct_fieldline_der!, worker.u0, (0.0, 2π), worker.params)
-        # Dense output so the surface can be sampled at prescribed SFL angles between solver steps.
-        worker.integrator = init(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK, reltol=rtol,
-            abstol=equil_abstol(rtol), dt=2π / 200, adaptive=true, dense=true)
-        return _solve_and_sample_direct!(worker.integrator, worker, psifac, theta_nodes, false)
-    else
-        return _solve_and_sample_direct!(worker.integrator, worker, psifac, theta_nodes, true)
+    nt = length(theta_nodes)
+    if size(worker.samples, 1) != nt
+        worker.samples = Matrix{Float64}(undef, nt, 5)
     end
+    if worker.initialized
+        Threads.atomic_add!(_DIRECT_REINIT_HITS, 1)
+    else
+        worker.initialized = true
+    end
+    samples = _direct_vern9_trace_and_sample!(worker.trace, worker.samples, u0, worker.params, psifac, rtol, theta_nodes)
+    return samples, worker.bfield
 end
 
 function _checkout_direct_worker!(pool::Vector{_DirectTraceWorker}, pool_lock::ReentrantLock,
@@ -640,8 +1574,7 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
     psi0 = bfield.psi
 
     # Initial state [∫dl/Bp, rfac, ∫dl/(R²Bp), ∫jac·dl/Bp]
-    u0 = zeros(Float64, 4)
-    u0[2] = sqrt((r - ro)^2 + (z - zo)^2)
+    u0 = SVector{4,Float64}(0.0, sqrt((r - ro)^2 + (z - zo)^2), 0.0, 0.0)
 
     # The ODE right-hand side overwrites its own field buffer, so keep `bfield` at the start point (F, P at ψ₀).
     bfield_ode = DirectBField()
@@ -650,18 +1583,41 @@ function direct_fieldline_int(psifac::Float64, raw_profile::DirectRunInput, ro::
         equil_config.power_bp, equil_config.power_b, equil_config.power_r, equil_config.power_rc, bfield_ode,
         (Ref(1), Ref(1)), Ref(1), Ref(psi0))
 
-    prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
-        direct_fieldline_der!, u0, (0.0, 2π), params)
-    # Dense output so the surface can be sampled at prescribed SFL angles between solver steps.
-    rtol = equil_config.flux_surface_rtol
-    sol = solve(prob, Vern9(); callback=_DIRECT_REFINE_CALLBACK, reltol=rtol, abstol=equil_abstol(rtol),
-        dt=2π / 200, adaptive=true, dense=true)
+    trace = _DirectVern9Trace(256)
+    samples = Matrix{Float64}(undef, length(theta_nodes), 5)
+    _direct_vern9_trace_and_sample!(trace, samples, u0, params, psifac, equil_config.flux_surface_rtol, theta_nodes)
+    return samples, bfield
+end
 
-    _direct_check_solution(sol, psifac)
-    y_out, n = _direct_fill_y_out!(Matrix{Float64}(undef, 0, 5), sol)
-    # State is [∫dl/Bp, rfac, ∫dl/(R²Bp), ∫jac·dl/Bp] and the integration variable is η itself.
-    return _sample_trace_at_sfl_angles!(sol, y_out, n, 4, theta_nodes,
-        _direct_state_row, zeros(Float64, 4), nothing), bfield
+@inline function _direct_fieldline_rhs(u::SVector{4,Float64}, params::FieldLineDerivParams, eta::Float64)::SVector{4,Float64}
+    rfac = u[2]
+    sin_eta, cos_eta = sincos(eta)
+    r = params.ro + rfac * cos_eta
+    z = params.zo + rfac * sin_eta
+    direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in, params.sq_in_deriv, params.psio;
+        derivs=1, hint=params.psi_hint, sq_hint=params.sq_hint, need_profile_derivs=false)
+
+    bp = sqrt(params.bfield.br^2 + params.bfield.bz^2)
+    bt = params.bfield.f / r
+    b = sqrt(bp^2 + bt^2)
+    jac = (bp^params.power_bp) * (b^params.power_b) / (r^params.power_r * rfac^params.power_rc)
+
+    # Denominator for d(l_pol)/d(eta) = rfac |B_pol|/denominator
+    denominator = params.bfield.bz * cos_eta - params.bfield.br * sin_eta
+    if abs(denominator) < 1e-14
+        @warn "Denominator in direct_fieldline_der! near zero at eta=$eta."
+        return SVector{4,Float64}(1e20, 1e20, 1e20, 1e20)
+    end
+
+    # d/dη [∫(dl/Bp)] = 1/|B_P| dl/d(eta) = rfac/denominator
+    d1 = rfac / denominator
+    # d(rfac)/d(eta) = rfac/denom *( Br cos(eta) + Bz sin(eta) )
+    d2 = d1 * (params.bfield.br * cos_eta + params.bfield.bz * sin_eta)
+    # d/dη [∫(dl/(R²Bp))]
+    d3 = d1 / (r^2)
+    # d/dη [∫(jac*dl/Bp)]
+    d4 = d1 * jac
+    return SVector{4,Float64}(d1, d2, d3, d4)
 end
 
 """
@@ -671,35 +1627,14 @@ Right-hand side of the geometric-angle field-line ODE, with state `y = [∫dl/Bp
 independent variable the geometric angle `eta`. Port of Fortran `direct_fl_der`, guarded against a vanishing denominator.
 """
 function direct_fieldline_der!(dy, y, params::FieldLineDerivParams, eta)
-
-    sin_eta, cos_eta = sincos(eta)
-    r = params.ro + y[2] * cos_eta
-    z = params.zo + y[2] * sin_eta
-    direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in, params.sq_in_deriv, params.psio;
-        derivs=1, hint=params.psi_hint, sq_hint=params.sq_hint, need_profile_derivs=false)
-
-    bp = sqrt(params.bfield.br^2 + params.bfield.bz^2)
-    bt = params.bfield.f / r
-    b = sqrt(bp^2 + bt^2)
-    rfac = y[2]
-    jac = (bp^params.power_bp) * (b^params.power_b) / (r^params.power_r * rfac^params.power_rc)
-
-    # Denominator for d(l_pol)/d(eta) = rfac |B_pol|/denominator
-    denominator = params.bfield.bz * cos_eta - params.bfield.br * sin_eta
-    if abs(denominator) < 1e-14
-        fill!(dy, 1e20) # Return large derivatives for solver to handle stiffness
-        @warn "Denominator in direct_fieldline_der! near zero at eta=$eta."
-        return
+    d = _direct_fieldline_rhs(SVector{4,Float64}(Float64(y[1]), Float64(y[2]), Float64(y[3]), Float64(y[4])), params, Float64(eta))
+    @inbounds begin
+        dy[1] = d[1]
+        dy[2] = d[2]
+        dy[3] = d[3]
+        dy[4] = d[4]
     end
-
-    # d/dη [∫(dl/Bp)] = 1/|B_P| dl/d(eta) = rfac/denominator
-    dy[1] = y[2] / denominator
-    # d(rfac)/d(eta) = rfac/denom *( Br cos(eta) + Bz sin(eta) )
-    dy[2] = dy[1] * (params.bfield.br * cos_eta + params.bfield.bz * sin_eta)
-    # d/dη [∫(dl/(R²Bp))]
-    dy[3] = dy[1] / (r^2)
-    # d/dη [∫(jac*dl/Bp)]
-    dy[4] = dy[1] * jac
+    return nothing
 end
 
 """
