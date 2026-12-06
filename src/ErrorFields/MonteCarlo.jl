@@ -218,7 +218,7 @@ function run_monte_carlo(table::SensitivityTable, ts::ToleranceSet, coil_sets::V
     sums_efc = zeros(ctrl.nbatch)
     clamped = zeros(Int, ctrl.nbatch)
 
-    Threads.@threads for b in 1:ctrl.nbatch
+    function _run_mc_batch!(b::Int)
         rng = Xoshiro(hash((ctrl.seed, b)))
         cnt = view(counts, :, b)
         cnt_efc = view(counts_efc, :, b)
@@ -240,6 +240,17 @@ function run_monte_carlo(table::SensitivityTable, ts::ToleranceSet, coil_sets::V
         sums[b] = s
         sums_efc[b] = s_efc
         clamped[b] = nclamp
+        return nothing
+    end
+
+    if Utilities._use_threads() && ctrl.nbatch >= 2
+        Threads.@threads for b in 1:ctrl.nbatch
+            _run_mc_batch!(b)
+        end
+    else
+        for b in 1:ctrl.nbatch
+            _run_mc_batch!(b)
+        end
     end
 
     norm = ctrl.nsample * width

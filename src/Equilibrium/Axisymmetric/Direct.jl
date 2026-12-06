@@ -1853,7 +1853,7 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
             end
             return nothing
         end
-        if Threads.nthreads() > 1
+        if Utilities._use_threads()
             Threads.@threads :greedy for ipsi in 1:(mpsi+1)
                 _trace_surface_pooled!(ipsi)
             end
@@ -1862,7 +1862,7 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
                 _trace_surface_pooled!(ipsi)
             end
         end
-    elseif fieldline_int === arclength_fieldline_int && Threads.nthreads() > 1
+    elseif fieldline_int === arclength_fieldline_int && Utilities._use_threads()
         Threads.@threads :greedy for ipsi in 1:(mpsi+1)
             _trace_surface!(ipsi)
         end

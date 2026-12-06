@@ -194,12 +194,11 @@ function _matched_profiles(basis::OuterSolutionBasis, m::MatchResult, mats::Matr
     ngrid_f == 0 && return SolutionProfiles(:unit_edge, ngrid_f, psi_f, q_f, u_store, du_store, xi_s_store)
 
     Utilities.with_blas_threads(1) do
-        nthreads = Threads.nthreads()
-        if nthreads > 1 && ngrid_f >= 2
+        if Utilities._use_threads() && ngrid_f >= 2
             # Warm node 1 serially so lazy spline transposes initialize once before spawning tasks.
             _fill_matched_profiles_range!(u_store, du_store, xi_s_store, m.xi, m.xi_deriv, keep_idx, psi_f, mats, 1:1)
             rem = ngrid_f - 1
-            nchunk = min(nthreads, rem)
+            nchunk = min(Threads.nthreads(), rem)
             Threads.@threads :greedy for t in 1:nchunk
                 i1 = 2 + div((t - 1) * rem, nchunk)
                 i2 = 1 + div(t * rem, nchunk)

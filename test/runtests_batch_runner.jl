@@ -334,4 +334,424 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         @test ptr isa Ptr{Cvoid}
         @test BR._malloc_trim(ptr) in (Cint(0), Cint(1))
     end
+
+    @testset "hybrid slots_per_worker, gcthreads, heap scaling, and JSONL codec" begin
+        BR = GeneralizedPerturbedEquilibrium.BatchRunner
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_slots")]; slots_per_worker=0)
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_gc")]; gcthreads="0,1")
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_gc2")]; gcthreads="2;rm")
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_gc_sym")]; gcthreads=:auto)
+
+        @test BR._resolve_heap_size_hint(nothing, 1) == "1.5G"
+        @test BR._resolve_heap_size_hint(nothing, 2) == "3G"
+        @test BR._resolve_heap_size_hint(nothing, 3) == "4.5G"
+        @test BR._resolve_heap_size_hint(nothing, 4) == "6G"
+        @test BR._resolve_heap_size_hint("5G", 4) == "5G"
+        @test BR._resolve_heap_size_hint("", 4) === nothing
+        @test BR._resolve_heap_size_hint("none", 4) === nothing
+        @test BR._resolve_heap_size_hint(:none, 4) === nothing
+
+        @test BR._resolve_gcthreads(nothing, 1) === nothing
+        @test BR._resolve_gcthreads(nothing, 2) == "2,1"
+        @test BR._resolve_gcthreads(nothing, 4) == "2,1"
+        @test BR._resolve_gcthreads("3,1", 1) == "3,1"
+        @test BR._resolve_gcthreads("", 4) === nothing
+        @test BR._resolve_gcthreads("none", 4) === nothing
+        @test BR._resolve_gcthreads(:none, 4) === nothing
+
+        cmd_4 = BR._worker_cmd(1, "julia", ".", 4, 1, nothing, nothing, String[],
+            BR._resolve_heap_size_hint(nothing, 4), "worker.jl", "TOK", 4,
+            BR._resolve_gcthreads(nothing, 4))
+        @test "--heap-size-hint=6G" in cmd_4
+        @test "--gcthreads=2,1" in cmd_4
+        @test cmd_4[end] == "4"
+
+        # JSONL flat-object round-trip including quotes, backslashes, control chars, and \uXXXX escapes.
+        encoded = BR._json_encode_obj(
+            "token" => "T\"\\1",
+            "type" => "done",
+            "worker_id" => 2,
+            "task_id" => 7,
+            "attempt" => 3,
+            "path" => "/tmp/a b/c\td",
+            "ok" => true,
+        )
+        parsed = BR._json_parse_flat_obj(encoded)
+        @test parsed !== nothing
+        @test parsed["token"] == "T\"\\1"
+        @test parsed["type"] == "done"
+        @test parsed["worker_id"] == 2
+        @test parsed["task_id"] == 7
+        @test parsed["attempt"] == 3
+        @test parsed["path"] == "/tmp/a b/c\td"
+        @test parsed["ok"] === true
+        parsed_u = BR._json_parse_flat_obj("{\"type\":\"\\u0064one\",\"worker_id\":1}")
+        @test parsed_u !== nothing && parsed_u["type"] == "done"
+        @test BR._json_parse_flat_obj("not json") === nothing
+        @test BR._json_parse_flat_obj("{\"a\":1} trailing") === nothing
+        @test BR._json_parse_flat_obj("{\"a\":") === nothing
+
+        # Strict (worker_id, task_id, attempt, run_id) ABA reply matching rejects stale attempts.
+        entry = BR._InFlightEntry("w1_g2_t3_a2_s5", 3, 2, "req.toml", "resp.toml", 0.0, 10.0)
+        in_flight = Dict{String,BR._InFlightEntry}(entry.run_id => entry)
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 3, "attempt" => 2, "run_id" => entry.run_id), 1, in_flight) === entry
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 3, "attempt" => 1, "run_id" => entry.run_id), 1, in_flight) === nothing
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 2, "task_id" => 3, "attempt" => 2, "run_id" => entry.run_id), 1, in_flight) === nothing
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 4, "attempt" => 2, "run_id" => entry.run_id), 1, in_flight) === nothing
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 3, "attempt" => 2, "run_id" => "w1_g1_t3_a1_s1"), 1, in_flight) === nothing
+    end
+
+    @testset "hybrid slots_per_worker=2 and 4 match slots_per_worker=1 bit-for-bit" begin
+        ref_tasks = [BatchTask(_BATCH_SOLOVEV; id="ref_1")]
+        ref_res = only(run_batch(ref_tasks; nworkers=1, slots_per_worker=1,
+            task_timeout_s=900.0, worker_startup_timeout_s=300.0))
+        @test ref_res.ok
+
+        for nslots in (2, 4)
+            mktempdir() do out_root
+                tasks = [
+                    BatchTask(_BATCH_SOLOVEV; id="s$(nslots)_mem_$(i)", write_output=false)
+                    for i in 1:nslots
+                ]
+                push!(tasks, BatchTask(_BATCH_SOLOVEV; id="s$(nslots)_h5", write_output=true,
+                    output_dir=joinpath(out_root, "case_h5")))
+                results = run_batch(tasks; nworkers=1, slots_per_worker=nslots,
+                    task_timeout_s=900.0, worker_startup_timeout_s=300.0)
+                @test length(results) == length(tasks)
+                @test [r.id for r in results] == [t.id for t in tasks]
+                @test all(r -> r.ok && r.error === nothing, results)
+                # All tasks ran inside one single persistent worker process with `nslots` concurrent slots.
+                pids = unique(r.worker_pid for r in results)
+                @test length(pids) == 1 && pids[1] > 0
+                @test isfile(joinpath(out_root, "case_h5", "gpec.h5"))
+                for r in results
+                    for key in ("q0", "q95", "qmin", "et1", "et1_im")
+                        @test Float64(r.metrics[key]) === Float64(ref_res.metrics[key])
+                    end
+                end
+                if Sys.islinux()
+                    @test !isdir("/proc/$(pids[1])")
+                end
+            end
+        end
+    end
+
+    @testset "multi-slot SIGKILL timeout re-queues innocent sibling, rejects ABA, and leaves zero orphans" begin
+        if Sys.isunix()
+            BR = GeneralizedPerturbedEquilibrium.BatchRunner
+            mktempdir() do dir
+                # Real OS child-process shim driven by BatchRunner's actual coordinator, pipe, and SIGKILL logic.
+                # Replays the exact TLA+ fault scenario:
+                #   1. Task 1 ("hang") occupies slot 1 and blocks past task_timeout_s (1.2 s).
+                #   2. Task 2 ("warmup") completes in slot 2 at 0.3 s, freeing slot 2.
+                #   3. Task 3 ("innocent") starts in slot 2 at ~0.35 s (deadline ~1.55 s) and sleeps 0.95 s,
+                #      so at t = 1.2 s it is mid-flight and strictly innocent when PID 1 is SIGKILLed.
+                #   4. Coordinator marks ONLY Task 1 timed out, re-queues Task 3, respawns PID 2,
+                #      PID 2 emits a hostile stale ABA reply for (task 3, attempt 1) before attempt 2 finishes,
+                #      coordinator drops the stale reply and accepts attempt 2 cleanly.
+                marker = "GPEC_BATCH_FAKE_WORKER_$(getpid())_$(time_ns())"
+                shim_jl = joinpath(dir, "fake_worker.jl")
+                shim_exe = joinpath(dir, "fake_julia.sh")
+                attempts_log = joinpath(dir, "attempts.log")
+                write(shim_jl, """
+                const _PROTO = let
+                    proto_fd = ccall(:dup, Cint, (Cint,), Cint(1))
+                    ccall(:fcntl, Cint, (Cint, Cint, Cint...), proto_fd, Cint(2), Cint(1))
+                    flush(stdout)
+                    ccall(:dup2, Cint, (Cint, Cint), Cint(2), Cint(1))
+                    redirect_stdout(stderr)
+                    fdio(proto_fd, true)
+                end
+                const _PROTO_LOCK = ReentrantLock()
+                using TOML
+                include($(repr(joinpath(@__DIR__, "..", "src", "BatchRunner.jl"))))
+                const BR = Main.BatchRunner
+                const _WID = parse(Int, ARGS[1])
+                const _TOKEN = ARGS[5]
+                const _SLOTS = length(ARGS) >= 7 ? parse(Int, ARGS[7]) : 1
+                const _ATTEMPTS_LOG = $(repr(attempts_log))
+                function emit(s::String)
+                    lock(_PROTO_LOCK) do
+                        println(_PROTO, s)
+                        flush(_PROTO)
+                    end
+                end
+                # Pre-warm TOML parsing/printing before emitting ready so JIT never steals task_timeout_s.
+                let warm_io = IOBuffer()
+                    TOML.print(warm_io, Dict{String,Any}("id" => "w", "metrics" => Dict{String,Any}("et1" => 1.0)))
+                    TOML.parse(String(take!(warm_io)))
+                end
+                # Exercise stdout noise right after boot redirect (must never reach _PROTO).
+                println("NOISE_ON_STDOUT_FROM_WORKER_", getpid())
+                emit(BR._json_encode_obj("token" => _TOKEN, "type" => "ready", "worker_id" => _WID, "pid" => Int(getpid()), "slots" => _SLOTS))
+                slot_tokens = Channel{Int}(_SLOTS)
+                for s in 1:_SLOTS; put!(slot_tokens, s); end
+                tasks = Task[]
+                while !eof(stdin)
+                    line = readline(stdin)
+                    isempty(strip(line)) && continue
+                    msg = BR._json_parse_flat_obj(line)
+                    msg === nothing && continue
+                    run_id = String(msg["run_id"])
+                    task_id = Int(msg["task_id"])
+                    attempt = Int(msg["attempt"])
+                    req_path = String(msg["req_path"])
+                    resp_path = String(msg["resp_path"])
+                    tok = take!(slot_tokens)
+                    push!(tasks, Threads.@spawn begin
+                        try
+                            req = TOML.parsefile(req_path)
+                            id = String(req["id"])
+                            open(_ATTEMPTS_LOG, "a") do io
+                                println(io, id, "\\t", attempt, "\\t", getpid())
+                            end
+                            println("TASK_STDOUT_NOISE ", id, " att=", attempt)
+                            if id == "hang_slot1"
+                                sleep(30.0)
+                            elseif id == "warmup_slot2"
+                                sleep(0.25)
+                            elseif id == "innocent_sibling"
+                                if attempt == 1
+                                    sleep(3.5)
+                                else
+                                    # Inject a hostile stale ABA reply for attempt 1 while attempt 2 is running.
+                                    emit(BR._json_encode_obj("token" => _TOKEN, "type" => "done",
+                                        "worker_id" => _WID, "task_id" => task_id, "attempt" => 1, "run_id" => run_id))
+                                    emit(BR._json_encode_obj("token" => _TOKEN, "type" => "done",
+                                        "worker_id" => _WID, "task_id" => task_id, "attempt" => 1, "run_id" => "stale_run_id"))
+                                    sleep(0.15)
+                                end
+                            elseif id == "crash_ambiguous"
+                                exit(137)
+                            elseif id == "good_crash_sibling"
+                                sleep(0.25)
+                            end
+                            out = Dict{String,Any}(
+                                "id" => id, "deck_dir" => String(req["deck_dir"]), "ok" => true,
+                                "wall_s" => 0.1,
+                                "worker_id" => (id == "malformed_worker_id" ? "not_an_int" : _WID),
+                                "worker_pid" => Int(getpid()),
+                                "task_id" => task_id, "attempt" => attempt, "run_id" => run_id,
+                                "rss_mib" => 42.0, "metrics" => Dict{String,Any}("et1" => Float64(attempt)),
+                                "error" => "",
+                            )
+                            tmp = resp_path * ".tmp"
+                            open(io -> TOML.print(io, out), tmp, "w")
+                            mv(tmp, resp_path; force=true)
+                            emit(BR._json_encode_obj("token" => _TOKEN, "type" => "done",
+                                "worker_id" => _WID, "task_id" => task_id, "attempt" => attempt, "run_id" => run_id))
+                        finally
+                            put!(slot_tokens, tok)
+                        end
+                    end)
+                end
+                for t in tasks; try wait(t) catch end; end
+                """)
+                real_julia = joinpath(Sys.BINDIR, "julia")
+                # Wrapper forwards worker CLI args to shim_jl while carrying unique `marker` in argv for pgrep.
+                write(shim_exe, """
+                #!/usr/bin/env bash
+                shift_args=()
+                saw_script=0
+                for a in "\$@"; do
+                    if [[ "\$saw_script" -eq 0 && "\$a" == *.jl ]]; then
+                        saw_script=1
+                        shift_args+=($(repr(shim_jl)))
+                    else
+                        shift_args+=("\$a")
+                    fi
+                done
+                exec $(repr(real_julia)) "\${shift_args[@]}" $(repr(marker))
+                """)
+                chmod(shim_exe, 0o755)
+
+                # Weight deck costs so LPT places hang_slot1 (cost 27) and warmup_slot2 (cost 4) first,
+                # then innocent_sibling (cost 1) immediately enters slot 2 once warmup_slot2 finishes at 0.25 s.
+                d_hang = joinpath(dir, "d_hang"); mkpath(d_hang)
+                write(joinpath(d_hang, "gpec.toml"), "[ForceFreeStates]\nnn = [1, 2, 3]\n")
+                d_warm = joinpath(dir, "d_warm"); mkpath(d_warm)
+                write(joinpath(d_warm, "gpec.toml"), "[ForceFreeStates]\nnn = 2\n")
+                d_sib = joinpath(dir, "d_sib"); mkpath(d_sib)
+                write(joinpath(d_sib, "gpec.toml"), "[ForceFreeStates]\nnn = 1\n")
+
+                tasks = [
+                    BatchTask(d_hang; id="hang_slot1"),
+                    BatchTask(d_warm; id="warmup_slot2"),
+                    BatchTask(d_sib; id="innocent_sibling"),
+                ]
+                results = run_batch(tasks; nworkers=1, slots_per_worker=2, task_timeout_s=2.0,
+                    worker_startup_timeout_s=60.0, julia_exe=shim_exe)
+
+                @test length(results) == 3
+                @test !results[1].ok && occursin("timed out", results[1].error)
+                @test results[2].ok && results[2].worker_pid == results[1].worker_pid
+                # Innocent sibling was killed in PID 1's blast radius (attempt 1), re-queued, and succeeded on PID 2 (attempt 2).
+                @test results[3].ok && results[3].error === nothing
+                @test results[3].worker_pid != results[1].worker_pid
+                @test results[3].metrics["et1"] == 2.0
+                log_lines = readlines(attempts_log)
+                @test any(l -> startswith(l, "innocent_sibling\t1\t$(results[1].worker_pid)"), log_lines)
+                @test any(l -> startswith(l, "innocent_sibling\t2\t$(results[3].worker_pid)"), log_lines)
+
+                # Ambiguous multi-slot worker crash isolates both tasks into solo retries: good sibling succeeds, crasher fails.
+                crash_tasks = [
+                    BatchTask(d_warm; id="good_crash_sibling"),
+                    BatchTask(d_sib; id="crash_ambiguous"),
+                ]
+                crash_res = run_batch(crash_tasks; nworkers=1, slots_per_worker=2, task_timeout_s=5.0,
+                    worker_startup_timeout_s=60.0, julia_exe=shim_exe)
+                @test crash_res[1].ok && crash_res[1].error === nothing
+                @test !crash_res[2].ok && occursin("worker exited", crash_res[2].error)
+
+                # Malformed response field types (e.g. non-integer worker_id) must become clean task failures
+                # without crashing worker_loop, deadlocking sibling workers, or leaking processes.
+                malformed_tasks = [
+                    BatchTask(d_warm; id="malformed_worker_id"),
+                    BatchTask(d_sib; id="good_after_malformed"),
+                ]
+                malformed_res = run_batch(malformed_tasks; nworkers=2, slots_per_worker=1, task_timeout_s=5.0,
+                    worker_startup_timeout_s=60.0, julia_exe=shim_exe)
+                @test length(malformed_res) == 2
+                @test !malformed_res[1].ok && occursin("failed to parse worker response", malformed_res[1].error)
+                @test malformed_res[2].ok && malformed_res[2].error === nothing
+
+                # Verify zero orphan worker processes via both /proc and pgrep.
+                if Sys.islinux()
+                    for r in vcat(results, crash_res)
+                        r.worker_pid > 0 && @test !isdir("/proc/$(r.worker_pid)")
+                    end
+                    pgrep_bin = Sys.which("pgrep")
+                    if pgrep_bin !== nothing
+                        @test !success(`$pgrep_bin -f $marker`)
+                    end
+                end
+            end
+        end
+
+        # Real GPEC worker multi-slot timeout test: 1 slow DIII-D multi-n task + fast Solov'ev tasks on 1 worker (2 slots).
+        slow_deck = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        real_tasks = [
+            BatchTask(slow_deck; id="real_timeout_diiid", nn_modes=[1, 2, 3]),
+            BatchTask(_BATCH_SOLOVEV; id="real_sib_1"),
+            BatchTask(_BATCH_SOLOVEV; id="real_sib_2"),
+        ]
+        real_res = run_batch(real_tasks; nworkers=1, slots_per_worker=2, task_timeout_s=2.0,
+            worker_startup_timeout_s=300.0)
+        @test !real_res[1].ok && occursin("timed out", real_res[1].error)
+        @test real_res[2].ok && isfinite(Float64(real_res[2].metrics["et1"]))
+        @test real_res[3].ok && isfinite(Float64(real_res[3].metrics["et1"]))
+        @test Float64(real_res[2].metrics["et1"]) === Float64(real_res[3].metrics["et1"])
+        if Sys.islinux()
+            for r in real_res
+                r.worker_pid > 0 && @test !isdir("/proc/$(r.worker_pid)")
+            end
+        end
+    end
+
+    @testset "_with_inner_threads serial guard and concurrent Vacuum cache safety" begin
+        UT = GeneralizedPerturbedEquilibrium.Utilities
+        @test UT._ALLOW_INNER_THREADS[] === true
+        @test UT._use_threads() === (Threads.nthreads() > 1)
+        @test UT._with_inner_threads(false) do
+            @test UT._ALLOW_INNER_THREADS[] === false
+            @test UT._use_threads() === false
+            # Nested override restores properly on exit and exception.
+            @test UT._with_inner_threads(true) do
+                UT._ALLOW_INNER_THREADS[] === true
+            end
+            @test UT._ALLOW_INNER_THREADS[] === false
+            true
+        end
+        @test UT._ALLOW_INNER_THREADS[] === true
+        @test_throws ErrorException UT._with_inner_threads(false) do
+            @test UT._use_threads() === false
+            error("intentional rollback check")
+        end
+        @test UT._ALLOW_INNER_THREADS[] === true
+
+        # Verify intra-solve @threads stays strictly on the calling task when _with_inner_threads(false) is active.
+        Disp = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
+        caller_task = current_task()
+        seen_serial = Set{Task}()
+        seen_lock = ReentrantLock()
+        UT._with_inner_threads(false) do
+            Disp.brute_force_scan(q -> begin
+                @lock seen_lock push!(seen_serial, current_task())
+                q^2 - 1.0
+            end, (-1.0, 1.0), (-1.0, 1.0); nre=6, nim=8, threaded=true)
+        end
+        @test seen_serial == Set([caller_task])
+
+        if Threads.nthreads() > 1
+            seen_par = Set{Task}()
+            Disp.brute_force_scan(q -> begin
+                @lock seen_lock push!(seen_par, current_task())
+                sleep(0.002)
+                q^2 - 1.0
+            end, (-1.0, 1.0), (-1.0, 1.0); nre=4, nim=16, threaded=true)
+            @test length(seen_par) > 1
+        end
+
+        # Concurrent stress on Vacuum.get_singular_quadrature across > MAX_CACHE_ENTRIES keys (triggers evictions).
+        VAC = GeneralizedPerturbedEquilibrium.Vacuum
+        VAC.reset_caches!()
+        n_keys = 40
+        keys_list = [(3 + (k % 4), 4 + (k ÷ 4), 3 + 2 * (k % 2)) for k in 0:(n_keys-1)]
+        results_ok = fill(false, 4 * n_keys)
+        Threads.@threads :greedy for idx in 1:(4*n_keys)
+            pr, rd, io = keys_list[mod1(idx, n_keys)]
+            qd = VAC.get_singular_quadrature(pr, rd, io)
+            results_ok[idx] = (qd.PATCH_RAD == pr && qd.RAD_DIM == rd && qd.INTERP_ORDER == io)
+        end
+        @test all(results_ok)
+        @test VAC._singular_quad_cache() !== nothing
+    end
+
+    @testset "static check: zero :static scheduling or executable threadid() in src/" begin
+        src_root = abspath(joinpath(@__DIR__, "..", "src"))
+        static_hits = String[]
+        threadid_hits = String[]
+        for (root, _, files) in walkdir(src_root)
+            for fname in files
+                endswith(fname, ".jl") || continue
+                fpath = joinpath(root, fname)
+                for (lineno, line) in enumerate(eachline(fpath))
+                    occursin(":static", line) && push!(static_hits, "$(relpath(fpath, src_root)):$(lineno)")
+                    code = first(split(line, '#'; limit=2))
+                    occursin("threadid(", code) && push!(threadid_hits, "$(relpath(fpath, src_root)):$(lineno)")
+                end
+            end
+        end
+        @test isempty(static_hits)
+        @test isempty(threadid_hits)
+    end
+
+    @testset "scripts/run_batch.jl CLI --slots-per-worker and --gcthreads" begin
+        script = abspath(joinpath(@__DIR__, "..", "scripts", "run_batch.jl"))
+        project = abspath(joinpath(@__DIR__, ".."))
+        julia_exe = joinpath(Sys.BINDIR, "julia")
+        help_out = read(`$julia_exe --startup-file=no --project=$project $script --help`, String)
+        @test occursin("--slots-per-worker", help_out)
+        @test occursin("--gcthreads", help_out)
+
+        mktempdir() do dir
+            json_out = joinpath(dir, "summary.json")
+            toml_out = joinpath(dir, "summary.toml")
+            cmd = Cmd([julia_exe, "--startup-file=no", "--project=$project", script,
+                "--workers", "1", "--slots-per-worker", "2", "--gcthreads", "2,1",
+                "--timeout", "300", "--json-out", json_out, "--toml-out", toml_out,
+                _BATCH_SOLOVEV, _BATCH_SOLOVEV])
+            out = read(cmd, String)
+            @test occursin("Tasks: 2   succeeded: 2   failed: 0", out)
+            @test isfile(json_out) && occursin("\"succeeded\": 2", read(json_out, String))
+            @test isfile(toml_out)
+            summary = TOML.parsefile(toml_out)
+            @test summary["tasks"] == 2
+            @test summary["succeeded"] == 2
+            @test summary["failed"] == 0
+            @test length(summary["results"]) == 2
+            @test summary["results"][1]["worker_pid"] == summary["results"][2]["worker_pid"]
+            @test Float64(summary["results"][1]["metrics"]["et1"]) === Float64(summary["results"][2]["metrics"]["et1"])
+        end
+    end
 end

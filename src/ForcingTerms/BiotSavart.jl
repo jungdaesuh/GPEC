@@ -13,6 +13,8 @@ dl⃗ is the segment vector of length L, and R⃗ᵢ, R⃗_f are the displacemen
 segment start and end to the observation point, with lengths Rᵢ and R_f.
 """
 
+import ..Utilities
+
 const MU0_OVER_4PI = 1e-7  # T⋅m/A
 
 # Minimum squared distance [m²] from a segment (r ~ 1 μm) below which its contribution is
@@ -241,7 +243,7 @@ function _compute_biot_savart_precomputed!(
 
     all_segments = _collect_active_segments(coil_sets)
 
-    if threaded && Threads.nthreads() > 1
+    if threaded && Utilities._use_threads()
         Threads.@threads for i in 1:nobs
             @inbounds _eval_biot_savart_point!(
                 B_R, B_phi, B_Z, i,

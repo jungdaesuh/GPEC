@@ -274,9 +274,8 @@ function evaluate_stability_criterion!(
     nonherm = fill(false, nstep)
     if nstep > 0
         Utilities.with_blas_threads(1) do
-            nthreads = Threads.nthreads()
-            if nthreads > 1 && nstep >= 2
-                nchunk = min(nthreads, nstep)
+            if Utilities._use_threads() && nstep >= 2
+                nchunk = min(Threads.nthreads(), nstep)
                 Threads.@threads :greedy for t in 1:nchunk
                     i1 = 1 + div((t - 1) * nstep, nchunk)
                     i2 = div(t * nstep, nchunk)

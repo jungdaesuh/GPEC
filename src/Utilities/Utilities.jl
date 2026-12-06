@@ -28,6 +28,27 @@ const _BLAS_THREAD_LOCK = ReentrantLock()
 const _BLAS_ACTIVE_CAPS = Int[]
 const _BLAS_SAVED_ORIG = Ref{Int}(0)
 
+# Task-scoped switch controlling whether intra-solve `Threads.@threads` loops fan out.
+# Multi-slot batch workers bind this to `false` per slot so concurrent solves avoid nested
+# oversubscription while standalone multi-threaded runs keep full intra-solve speed.
+const _ALLOW_INNER_THREADS = Base.ScopedValues.ScopedValue(true)
+
+"""
+    _use_threads() -> Bool
+
+Return `true` when intra-solve `Threads.@threads` loops should fan out in the current dynamic
+scope (`_ALLOW_INNER_THREADS[] && Threads.nthreads() > 1`).
+"""
+@inline _use_threads()::Bool = _ALLOW_INNER_THREADS[] && Threads.nthreads() > 1
+
+"""
+    _with_inner_threads(f, allow::Bool)
+
+Execute `f()` with `_ALLOW_INNER_THREADS` dynamically bound to `allow` for the current task
+and any child tasks it spawns, restoring the previous binding on normal exit or exception.
+"""
+_with_inner_threads(f::F, allow::Bool) where {F} = Base.ScopedValues.with(f, _ALLOW_INNER_THREADS => allow)
+
 """
     with_blas_threads(f, n::Int=1)
 

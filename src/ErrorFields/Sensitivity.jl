@@ -53,7 +53,7 @@ function compute_coil_sensitivities(
     ntasks = 13 * nset
     t_sweep_start = time()
 
-    if Threads.nthreads() > 1
+    if Utilities._use_threads() && ntasks >= 2
         n_slots = min(ntasks, Threads.nthreads())
         pool = Channel{Vector{ForcingTerms._CoilForcingScratch}}(n_slots)
         for _ in 1:n_slots

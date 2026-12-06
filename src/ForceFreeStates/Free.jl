@@ -248,7 +248,7 @@ for fast evaluation in `free_compute_total` during the edge dW scan.
         vac_inputs = Vacuum.VacuumInput(equil, psi_array[i], ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, intr.mlow:intr.mhigh, intr.nlow:intr.nhigh)
         @views wv_array[i, :, :] .= Vacuum.compute_vacuum_response(vac_inputs, intr.wall_settings; threaded=false, wall_cache).wv
     end
-    if ctrl.nzeta_vacuum == 1
+    if ctrl.nzeta_vacuum == 1 && Utilities._use_threads()
         # The matrices are independent, so each is its own task; inner kernels stay single-threaded here.
         Threads.@threads :greedy for i in 1:(npsi+1)
             vacuum_matrix!(i)

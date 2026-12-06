@@ -371,16 +371,17 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
     use_el = mats.kinetic === nothing
     inner_vac_threaded = length(resonant_pairs) == 1
     μ₀ = 4π * 1e-7
+    use_outer_threads = Utilities._use_threads() && length(resonant_pairs) > 1
     Utilities.with_blas_threads(1) do
         # Warm matrix spline lazy transposes serially before spawning row tasks.
-        if use_el && !resp.unit_edge_basis && length(resonant_pairs) > 1 && Threads.nthreads() > 1
+        if use_el && !resp.unit_edge_basis && use_outer_threads
             warm_buf = Vector{ComplexF64}(undef, numpert_total * numpert_total)
             warm_psi = ffs.surfaces[resonant_pairs[1][1]].psifac
             mats.ideal.F_spline_lower(warm_buf, warm_psi; hint=Ref(1))
             mats.ideal.K_spline(warm_buf, warm_psi; hint=Ref(1))
             mats.ideal.G_spline(warm_buf, warm_psi; hint=Ref(1))
         end
-        Threads.@threads :greedy for row in 1:length(resonant_pairs)
+        function _eval_resonant_row!(row::Int)
             (s, nn) = resonant_pairs[row]
             sing_surf = ffs.surfaces[s]
             m_res = round(Int, sing_surf.q * nn)
@@ -388,7 +389,7 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
             resnum = findfirst(j -> resp.m_modes[j] == m_res && resp.n_modes[j] == nn, 1:numpert_total)
             if resnum === nothing
                 @warn "Could not find index for resonant mode (m=$m_res, n=$nn)" maxlog = 1
-                continue
+                return nothing
             end
 
             # Surface inductance at this surface for this n (once per pair), disabling nested Vacuum threads.
@@ -475,6 +476,16 @@ function build_coupling_operators!(resp::PlasmaResponse; verbose::Bool=false)
             if verbose
                 dp_diag = real(resp.C_delta_prime[row, resnum])
                 @info "Row $row: q=$(@sprintf("%.3f", sing_surf.q)), ψ=$(@sprintf("%.3f", sing_surf.psifac)), m=$m_res, n=$nn, Δ'(diag)=$(@sprintf("%.3e", dp_diag))"
+            end
+            return nothing
+        end
+        if use_outer_threads
+            Threads.@threads :greedy for row in 1:length(resonant_pairs)
+                _eval_resonant_row!(row)
+            end
+        else
+            for row in 1:length(resonant_pairs)
+                _eval_resonant_row!(row)
             end
         end
     end

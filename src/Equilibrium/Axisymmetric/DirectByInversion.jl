@@ -547,11 +547,22 @@ function equilibrium_solver_by_inversion(
 
     # Evaluate ψ on the fine grid column by column in parallel; each column owns its hint pair.
     ψ_fine = Matrix{Float64}(undef, nr_fine, nz_fine)
-    Threads.@threads :greedy for j in 1:nz_fine
+    use_threads = Utilities._use_threads()
+    @inline function _eval_psi_fine_col!(j::Int)
         z = z_grid[j]
         h = (Ref(1), Ref(1))
         @inbounds for i in 1:nr_fine
             ψ_fine[i, j] = raw_profile.psi_in((r_fine[i], z); hint=h)
+        end
+        return nothing
+    end
+    if use_threads && nz_fine >= 2
+        Threads.@threads :greedy for j in 1:nz_fine
+            _eval_psi_fine_col!(j)
+        end
+    else
+        for j in 1:nz_fine
+            _eval_psi_fine_col!(j)
         end
     end
 
@@ -568,13 +579,13 @@ function equilibrium_solver_by_inversion(
     resample_pool = _ContourResampleScratch[]
     resample_lock = ReentrantLock()
 
-    Threads.@threads :greedy for ipsi in 1:(mpsi+1)
+    function _trace_global_surface!(ipsi::Int)
         psifac = psi_nodes[ipsi]
 
         # Surface too small for the global grid to resolve with n_min=10: defer to zoomed pass.
         if psifac <= near_axis_threshold
             surface_status[ipsi] = 1
-            continue
+            return nothing
         end
 
         ψ_target = psio * (1.0 - psifac)
@@ -583,7 +594,7 @@ function equilibrium_solver_by_inversion(
 
         if curve === nothing
             surface_status[ipsi] = -1
-            continue
+            return nothing
         end
 
         scratch = _checkout_resample_scratch!(resample_pool, resample_lock)
@@ -598,6 +609,17 @@ function equilibrium_solver_by_inversion(
             ok && _checkin_resample_scratch!(resample_pool, resample_lock, scratch)
         end
         surface_status[ipsi] = 0
+        return nothing
+    end
+
+    if use_threads && mpsi >= 1
+        Threads.@threads :greedy for ipsi in 1:(mpsi+1)
+            _trace_global_surface!(ipsi)
+        end
+    else
+        for ipsi in 1:(mpsi+1)
+            _trace_global_surface!(ipsi)
+        end
     end
 
     # Report failures after the threaded pass
@@ -644,22 +666,32 @@ function equilibrium_solver_by_inversion(
         @info "efit_by_inversion: zoomed core grid $(nr_zoom)×$(nz_zoom) covering [ro±$(@sprintf("%.0f", a_zoom_r*1000)) mm, zo±$(@sprintf("%.0f", a_zoom_z*1000)) mm]; dR=$(@sprintf("%.2f", dR_zoom*1000)) mm, dZ=$(@sprintf("%.2f", dZ_zoom*1000)) mm (target ≤ $(@sprintf("%.2f", a_low/n_min_cells*1000)) mm); tracing $n_zoom_surfaces surfaces (threshold=$n_near_axis_fill + $zoom_extend_factor× overlap)"
 
         ψ_zoom = Matrix{Float64}(undef, nr_zoom, nz_zoom)
-        Threads.@threads :greedy for j in 1:nz_zoom
+        @inline function _eval_psi_zoom_col!(j::Int)
             z = z_zoom_grid[j]
             h = (Ref(1), Ref(1))
             @inbounds for i in 1:nr_zoom
                 ψ_zoom[i, j] = raw_profile.psi_in((r_zoom_grid[i], z); hint=h)
             end
+            return nothing
+        end
+        if use_threads && nz_zoom >= 2
+            Threads.@threads :greedy for j in 1:nz_zoom
+                _eval_psi_zoom_col!(j)
+            end
+        else
+            for j in 1:nz_zoom
+                _eval_psi_zoom_col!(j)
+            end
         end
 
-        Threads.@threads :greedy for ipsi in 1:n_zoom_surfaces
+        function _trace_zoom_surface!(ipsi::Int)
             psifac = psi_nodes[ipsi]
             ψ_target = psio * (1.0 - psifac)
             cl_z = Ctr.contour(r_zoom_grid, z_zoom_grid, ψ_zoom, ψ_target)
             curve_z = select_plasma_contour(Ctr.lines(cl_z), ro, zo)
             if curve_z === nothing
                 surface_status[ipsi] = -1
-                continue
+                return nothing
             end
             scratch = _checkout_resample_scratch!(resample_pool, resample_lock)
             ok = false
@@ -673,6 +705,17 @@ function equilibrium_solver_by_inversion(
                 ok && _checkin_resample_scratch!(resample_pool, resample_lock, scratch)
             end
             surface_status[ipsi] = 0
+            return nothing
+        end
+
+        if use_threads && n_zoom_surfaces >= 2
+            Threads.@threads :greedy for ipsi in 1:n_zoom_surfaces
+                _trace_zoom_surface!(ipsi)
+            end
+        else
+            for ipsi in 1:n_zoom_surfaces
+                _trace_zoom_surface!(ipsi)
+            end
         end
 
         for ipsi in 1:n_zoom_surfaces

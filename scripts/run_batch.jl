@@ -6,20 +6,22 @@ Run a directory of GPEC decks through the persistent multi-process pool.
     julia --project=. scripts/run_batch.jl --manifest decks.txt [options]
 
 Options:
-  --workers N          Worker processes (default: min(task count, CPU_THREADS ÷ 2))
-  --threads N          Julia threads per worker (default 1)
-  --blas-threads N     BLAS threads per worker (default 1)
-  --blas-pkg NAME      Load a BLAS package before GPEC (e.g. AOCL, MKL)
-  --blas-lib PATH      Forward a BLAS shared library instead of a package
-  --load-pkg NAME      Load an optional package in each worker (e.g. IMASdd; repeatable)
-  --heap-size-hint H   Julia --heap-size-hint per worker (default: 1.5G; pass "" or "none" to disable)
-  --nn 1,2,3           Solve each listed toroidal mode separately per deck
-  --write-output       Write gpec.h5 / gpec_n<n>.h5 under --output-root
-  --output-root DIR    Root for isolated per-task output directories
-  --timeout SECONDS    Per-task timeout (default 600)
-  --load-path DIR      Extra Julia load path for optional packages (repeatable)
-  --json-out FILE      Write a JSON summary
-  --toml-out FILE      Write a TOML summary
+  --workers N            Worker processes (default: min(task count, max(1, (CPU_THREADS ÷ 2) ÷ slots)))
+  --threads N            Julia threads per worker (default 1; raised to >= slots when slots > 1)
+  --slots-per-worker N   Concurrent solve slots per worker process (default 1)
+  --blas-threads N       BLAS threads per worker (default 1)
+  --blas-pkg NAME        Load a BLAS package before GPEC (e.g. AOCL, MKL)
+  --blas-lib PATH        Forward a BLAS shared library instead of a package
+  --load-pkg NAME        Load an optional package in each worker (e.g. IMASdd; repeatable)
+  --heap-size-hint H     Julia --heap-size-hint per worker (default: 1.5G * slots; "" or "none" to disable)
+  --gcthreads SPEC       Julia --gcthreads per worker (default: auto for slots > 1; "" or "none" to disable)
+  --nn 1,2,3             Solve each listed toroidal mode separately per deck
+  --write-output         Write gpec.h5 / gpec_n<n>.h5 under --output-root
+  --output-root DIR      Root for isolated per-task output directories
+  --timeout SECONDS      Per-task timeout (default 600)
+  --load-path DIR        Extra Julia load path for optional packages (repeatable)
+  --json-out FILE        Write a JSON summary
+  --toml-out FILE        Write a TOML summary
 """
 # Load BatchRunner standalone so the coordinator avoids loading GPEC (~740 MiB).
 include(joinpath(@__DIR__, "..", "src", "BatchRunner.jl"))
@@ -37,11 +39,13 @@ function parse_args(args)
     options = Dict{String,Any}(
         "workers" => nothing,
         "threads" => 1,
+        "slots_per_worker" => 1,
         "blas_threads" => 1,
         "blas_pkg" => nothing,
         "blas_lib" => nothing,
         "extra_pkgs" => String[],
         "heap_size_hint" => nothing,
+        "gcthreads" => nothing,
         "nn" => Int[],
         "write_output" => false,
         "output_root" => nothing,
@@ -73,6 +77,8 @@ function parse_args(args)
                 options[key] = parse(Int, value)
             elseif key == "threads"
                 options[key] = parse(Int, value)
+            elseif key == "slots_per_worker"
+                options[key] = parse(Int, value)
             elseif key == "blas_threads"
                 options[key] = parse(Int, value)
             elseif key == "timeout"
@@ -85,8 +91,8 @@ function parse_args(args)
                 push!(options["load_paths"], String(value))
             elseif key == "load_pkg"
                 push!(options["extra_pkgs"], String(value))
-            elseif key in ("blas_pkg", "blas_lib", "heap_size_hint", "output_root",
-                           "json_out", "toml_out", "manifest")
+            elseif key in ("blas_pkg", "blas_lib", "heap_size_hint", "gcthreads",
+                           "output_root", "json_out", "toml_out", "manifest")
                 options[key] = String(value)
             else
                 usage_error("unknown option --$(replace(key, "_" => "-"))")
@@ -197,13 +203,15 @@ function main(args)
     wall_start = time()
     results = try
         run_batch(tasks;
-            nworkers=options["workers"] === nothing ? max(1, min(length(tasks), Sys.CPU_THREADS ÷ 2)) : Int(options["workers"]),
+            nworkers=options["workers"],
             threads_per_worker=Int(options["threads"]),
+            slots_per_worker=Int(options["slots_per_worker"]),
             blas_threads=Int(options["blas_threads"]),
             blas_pkg=options["blas_pkg"],
             blas_lib=options["blas_lib"],
             extra_pkgs=options["extra_pkgs"],
             heap_size_hint=options["heap_size_hint"],
+            gcthreads=options["gcthreads"],
             project=project,
             load_paths=options["load_paths"],
             task_timeout_s=Float64(options["timeout"]),

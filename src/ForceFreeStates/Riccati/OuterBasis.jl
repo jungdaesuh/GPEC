@@ -52,9 +52,10 @@ function outer_solution_basis(coefficients::Matrix{ComplexF64}, propagators::Vec
         @views xi_deriv[:, node, :] .= du1
     end
     Utilities.with_blas_threads(1) do
+        use_threads = Utilities._use_threads() && length(chunks) >= 2
         # Warm spline transposes serially on the first stored chunk when threading.
         first_chunk = findfirst(i -> !isempty(stored[i]), eachindex(chunks))
-        if Threads.nthreads() > 1 && first_chunk !== nothing
+        if use_threads && first_chunk !== nothing
             u0 = Array{ComplexF64,3}(undef, N, nsol, 2)
             du1_0 = Matrix{ComplexF64}(undef, N, nsol)
             sf0 = Vector{Float64}(undef, N)
@@ -66,18 +67,36 @@ function outer_solution_basis(coefficients::Matrix{ComplexF64}, propagators::Vec
                 state_from_basis!(u0, propagators[first_chunk].steps[k0], chunk_coefficients[first_chunk]),
                 du1_0, hints0, sf0, fm0, km0)
         end
-        Threads.@threads :greedy for i in eachindex(chunks)
-            isempty(stored[i]) && continue
-            local u = Array{ComplexF64,3}(undef, N, nsol, 2)
-            local du1 = Matrix{ComplexF64}(undef, N, nsol)
-            local sf_vec = Vector{Float64}(undef, N)
-            local fmat_l = Matrix{ComplexF64}(undef, N, N)
-            local kmat_l = Matrix{ComplexF64}(undef, N, N)
-            local hints = (Ref(1), Ref(1))
-            for (j, k) in enumerate(stored[i])
-                store!(place[slots[i]+j], propagators[i].psi[k],
-                    state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]),
-                    du1, hints, sf_vec, fmat_l, kmat_l)
+        if use_threads
+            Threads.@threads :greedy for i in eachindex(chunks)
+                isempty(stored[i]) && continue
+                local u = Array{ComplexF64,3}(undef, N, nsol, 2)
+                local du1 = Matrix{ComplexF64}(undef, N, nsol)
+                local sf_vec = Vector{Float64}(undef, N)
+                local fmat_l = Matrix{ComplexF64}(undef, N, N)
+                local kmat_l = Matrix{ComplexF64}(undef, N, N)
+                local hints = (Ref(1), Ref(1))
+                for (j, k) in enumerate(stored[i])
+                    store!(place[slots[i]+j], propagators[i].psi[k],
+                        state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]),
+                        du1, hints, sf_vec, fmat_l, kmat_l)
+                end
+            end
+        else
+            let u = Array{ComplexF64,3}(undef, N, nsol, 2),
+                du1 = Matrix{ComplexF64}(undef, N, nsol),
+                sf_vec = Vector{Float64}(undef, N),
+                fmat_l = Matrix{ComplexF64}(undef, N, N),
+                kmat_l = Matrix{ComplexF64}(undef, N, N),
+                hints = (Ref(1), Ref(1))
+                for i in eachindex(chunks)
+                    isempty(stored[i]) && continue
+                    for (j, k) in enumerate(stored[i])
+                        store!(place[slots[i]+j], propagators[i].psi[k],
+                            state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]),
+                            du1, hints, sf_vec, fmat_l, kmat_l)
+                    end
+                end
             end
         end
     end

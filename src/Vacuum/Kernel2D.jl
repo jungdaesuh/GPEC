@@ -352,7 +352,7 @@ function compute_2D_kernel_matrices!(
     x_obs_all, z_obs_all = observer.x, observer.z
     x_src_all, z_src_all = source.x, source.z
     self_block = observer === source
-    use_threads = threaded && Threads.nthreads() > 1
+    use_threads = threaded && Utilities._use_threads()
 
     # Singular 8-point Gaussian quadrature on row j; rows are disjoint.
     @inline function singular_row!(j::Int)
@@ -414,7 +414,7 @@ function compute_2D_kernel_matrices!(
 
     if !self_block
         # Each row owns its output, so the nonsingular and singular phases thread together.
-        # Dynamic scheduling (no :static, no threadid()) remains safe when nested inside outer @threads.
+        # Dynamic scheduling without threadid()-indexed scratch remains safe when nested inside outer @threads.
         if use_threads
             Threads.@threads for j in 1:mtheta
                 simpson_nonself_row!(j)
@@ -1462,7 +1462,7 @@ Each `(j_plasma, k_wall)` pair calls `_pn_pair_2007` once and feeds both directi
 
     x_plasma_all, z_plasma_all = plasma.x, plasma.z
     x_wall_all, z_wall_all = wall.x, wall.z
-    use_threads = threaded && Threads.nthreads() > 1
+    use_threads = threaded && Utilities._use_threads()
 
     # W–P is the only greenfunction block produced by these two calls (source = plasma).
     fill!(greenfunction, 0.0)
@@ -1737,7 +1737,7 @@ function _compute_2D_kernel_matrices_parity!(
     d1_spline_z(dz_grid, theta_grid)
 
     x_all, z_all = surface.x, surface.z
-    use_threads = threaded && Threads.nthreads() > 1
+    use_threads = threaded && Utilities._use_threads()
     nt = use_threads ? min(Threads.nthreads(), n_plus) : 1
     diag_bufs = [zeros(Float64, n_plus) for _ in 1:nt]
 
@@ -2159,7 +2159,7 @@ function _compute_2D_cross_blocks_parity!(
     fill!(S_plus, 0.0)
     fill!(S_minus, 0.0)
 
-    use_threads = threaded && Threads.nthreads() > 1
+    use_threads = threaded && Utilities._use_threads()
     nt = use_threads ? min(Threads.nthreads(), n_plus) : 1
     diag_wp_bufs = [zeros(Float64, n_plus) for _ in 1:nt]
 

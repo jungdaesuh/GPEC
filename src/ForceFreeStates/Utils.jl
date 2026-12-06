@@ -167,13 +167,12 @@ function materialize_derivative_stores!(
         odet.du_store = Array{ComplexF64}(undef, N, N, nstep)
         odet.xi_s_store = Array{ComplexF64}(undef, N, N, nstep)
 
-        nthreads = Threads.nthreads()
-        if nthreads > 1 && nstep >= 2
+        if Utilities._use_threads() && nstep >= 2
             # Warm step 1 serially so lazy spline transposes initialize once before spawning tasks.
             _materialize_deriv_range!(odet.du_store, odet.xi_s_store, odet.u_store, odet.psi_store,
                 equil, mats, intr, kinetic, 1:1)
             rem = nstep - 1
-            nchunk = min(nthreads, rem)
+            nchunk = min(Threads.nthreads(), rem)
             Threads.@threads :greedy for t in 1:nchunk
                 i1 = 2 + div((t - 1) * rem, nchunk)
                 i2 = 1 + div(t * rem, nchunk)

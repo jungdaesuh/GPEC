@@ -567,7 +567,7 @@ itself stays single-threaded so the two levels cannot oversubscribe.
 function gal_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
     return Utilities.with_blas_threads(1) do
         ncol = size(B, 2)
-        if B isa StridedMatrix{ComplexF64} && stride(B, 1) == 1 && ncol > 1 && Threads.nthreads() > 1
+        if B isa StridedMatrix{ComplexF64} && stride(B, 1) == 1 && ncol > 1 && Utilities._use_threads()
             nchunk = min(Threads.nthreads(), ncol)
             Threads.@threads :greedy for t in 1:nchunk
                 c1 = div((t - 1) * ncol, nchunk) + 1

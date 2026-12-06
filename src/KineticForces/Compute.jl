@@ -116,7 +116,8 @@ function integrate_psi_quadgk(
     # checked-out scratch pool avoids both threadid() indexing and static-partition barrier stalls.
     nharm = 1 + 2 * nl
     rtol_pitch = torque_pitch_rtol(ctrl)
-    nth = Threads.nthreads()
+    use_threads = Utilities._use_threads()
+    nth = use_threads ? Threads.nthreads() : 1
     chunk = is_matrix_method ? nth : 2 * nth
     tpsi_pool_lock = ReentrantLock()
     tpsi_pool = [Ref{ComplexF64}(0.0im) for _ in 1:nth]
@@ -132,29 +133,54 @@ function integrate_psi_quadgk(
             nc = length(idx)
 
             surfaces = Vector{TorqueSurface}(undef, nc)
-            Threads.@threads :greedy for j in 1:nc
-                surfaces[j] = _torque_surface(Float64(x[idx[j]]), zi, mi, electron, method, equil, intr, kinetic_profiles;
-                    need_matrices=is_matrix_method, n, nl, wdfac, divxfac, _surface_cache)
+            if use_threads && nc >= 2
+                Threads.@threads :greedy for j in 1:nc
+                    surfaces[j] = _torque_surface(Float64(x[idx[j]]), zi, mi, electron, method, equil, intr, kinetic_profiles;
+                        need_matrices=is_matrix_method, n, nl, wdfac, divxfac, _surface_cache)
+                end
+            else
+                for j in 1:nc
+                    surfaces[j] = _torque_surface(Float64(x[idx[j]]), zi, mi, electron, method, equil, intr, kinetic_profiles;
+                        need_matrices=is_matrix_method, n, nl, wdfac, divxfac, _surface_cache)
+                end
             end
 
             harm_vals = Matrix{ComplexF64}(undef, nharm, nc)
             harm_elems = is_matrix_method ? [zeros(ComplexF64, mpert, mpert, 6) for _ in 1:nharm, _ in 1:nc] : nothing
-            Threads.@threads :greedy for item in 1:(nc*nharm)
-                j, ell_idx = divrem(item - 1, nharm) .+ 1
-                l = ell_idx - 1 - nl
-                w = is_matrix_method ? harm_elems[ell_idx, j] : nothing
-                tpsi_ref = @lock tpsi_pool_lock (isempty(tpsi_pool) ? Ref{ComplexF64}(0.0im) : pop!(tpsi_pool))
-                try
-                    tpsi!(tpsi_ref, Float64(x[idx[j]]), n, l, zi, mi, wdfac, divxfac,
-                        electron, method, equil, intr, kinetic_profiles;
-                        op_wmats=w, surface=surfaces[j],
-                        nutype=ctrl.nutype, f0type=ctrl.f0type, nufac=ctrl.collisionality_factor,
-                        atol_xlmda=ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
-                        atol_x=ctrl.atol_x, rtol_x=ctrl.rtol_x,
-                        nested_tolerance_margin=ctrl.nested_tolerance_margin)
-                    harm_vals[ell_idx, j] = tpsi_ref[]
-                finally
-                    @lock tpsi_pool_lock push!(tpsi_pool, tpsi_ref)
+            if use_threads && nc * nharm >= 2
+                Threads.@threads :greedy for item in 1:(nc*nharm)
+                    local j, ell_idx = divrem(item - 1, nharm) .+ 1
+                    local l = ell_idx - 1 - nl
+                    local w = is_matrix_method ? harm_elems[ell_idx, j] : nothing
+                    local tpsi_ref = @lock tpsi_pool_lock (isempty(tpsi_pool) ? Ref{ComplexF64}(0.0im) : pop!(tpsi_pool))
+                    try
+                        tpsi!(tpsi_ref, Float64(x[idx[j]]), n, l, zi, mi, wdfac, divxfac,
+                            electron, method, equil, intr, kinetic_profiles;
+                            op_wmats=w, surface=surfaces[j],
+                            nutype=ctrl.nutype, f0type=ctrl.f0type, nufac=ctrl.collisionality_factor,
+                            atol_xlmda=ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
+                            atol_x=ctrl.atol_x, rtol_x=ctrl.rtol_x,
+                            nested_tolerance_margin=ctrl.nested_tolerance_margin)
+                        harm_vals[ell_idx, j] = tpsi_ref[]
+                    finally
+                        @lock tpsi_pool_lock push!(tpsi_pool, tpsi_ref)
+                    end
+                end
+            else
+                let tpsi_ref = Ref{ComplexF64}(0.0im)
+                    for item in 1:(nc*nharm)
+                        j, ell_idx = divrem(item - 1, nharm) .+ 1
+                        l = ell_idx - 1 - nl
+                        w = is_matrix_method ? harm_elems[ell_idx, j] : nothing
+                        tpsi!(tpsi_ref, Float64(x[idx[j]]), n, l, zi, mi, wdfac, divxfac,
+                            electron, method, equil, intr, kinetic_profiles;
+                            op_wmats=w, surface=surfaces[j],
+                            nutype=ctrl.nutype, f0type=ctrl.f0type, nufac=ctrl.collisionality_factor,
+                            atol_xlmda=ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
+                            atol_x=ctrl.atol_x, rtol_x=ctrl.rtol_x,
+                            nested_tolerance_margin=ctrl.nested_tolerance_margin)
+                        harm_vals[ell_idx, j] = tpsi_ref[]
+                    end
                 end
             end
 

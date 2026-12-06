@@ -371,12 +371,11 @@ function _compute_fkg_matrices(
     end
 
     Utilities.with_blas_threads(1) do
-        nthreads = Threads.nthreads()
-        if nthreads > 1 && mpsi >= 2
+        if Utilities._use_threads() && mpsi >= 2
             # Warm surface 1 serially so lazy spline transposes initialize once before spawning tasks.
             _compute_fkg_range!(1:1)
             rem = mpsi - 1
-            nchunk = min(nthreads, rem)
+            nchunk = min(Threads.nthreads(), rem)
             Threads.@threads :greedy for t in 1:nchunk
                 i1 = 2 + div((t - 1) * rem, nchunk)
                 i2 = 1 + div(t * rem, nchunk)

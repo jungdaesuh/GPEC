@@ -152,7 +152,7 @@ function _compute_match_impl(prob::MatchProblem, model::InnerLayer.ToroidalLayer
         # Each surface's inner-layer solve is independent; keep the "has real profiles" flag per
         # surface (a shared Bool would race across threads).
         has_profile = fill(true, msing)
-        Threads.@threads :greedy for i in 1:msing
+        function _solve_inner_surface!(i::Int)
             params = inner_params[i]
             γ = 2π * im * nn * prob.rotation[i]    # forced eigenvalue, f in Hz
             rpec_eig[i] = γ
@@ -168,7 +168,7 @@ function _compute_match_impl(prob::MatchProblem, model::InnerLayer.ToroidalLayer
             # A backend returning only layer-center values (real-ψ profiles not requested) skips the inner profiles.
             if length(xg) == 1
                 has_profile[i] = false
-                continue
+                return nothing
             end
             xvar = xg .* inner.dψdx                  # X → ψ distance
             inner_psi[i] = vcat(reverse(sings[i].psifac .- xvar), sings[i].psifac .+ xvar)
@@ -176,6 +176,16 @@ function _compute_match_impl(prob::MatchProblem, model::InnerLayer.ToroidalLayer
             inner_even[i] = resc .* vcat(reverse(profΞ[:, 1]), profΞ[:, 1])
             inner_bodd[i] = (scale * resc) .* vcat(reverse(profΨ[:, 2]), profΨ[:, 2])
             inner_beven[i] = (scale * resc) .* vcat(reverse(.-profΨ[:, 1]), profΨ[:, 1])
+            return nothing
+        end
+        if Utilities._use_threads() && msing >= 2
+            Threads.@threads :greedy for i in 1:msing
+                _solve_inner_surface!(i)
+            end
+        else
+            for i in 1:msing
+                _solve_inner_surface!(i)
+            end
         end
         profiles = all(has_profile)
 

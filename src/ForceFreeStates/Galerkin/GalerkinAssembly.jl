@@ -1048,7 +1048,7 @@ function gal_stream_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equi
     strict_hermitian = !full && _mats_knots_strictly_hermitian(mats, wv_edge, profiles)
     ok = true
 
-    if Threads.nthreads() > 1 && msing >= 1 && nx >= 3
+    if Utilities._use_threads() && msing >= 1 && nx >= 3
         # Warm matrix spline lazy transposes once serially before spawning parallel interval tasks.
         warm_buf = Vector{ComplexF64}(undef, mpert * mpert)
         warm_x = ws.intvl[1].cells[1].x[1]

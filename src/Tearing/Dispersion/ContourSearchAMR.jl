@@ -73,7 +73,7 @@ function _bulk_eval_into_cache!(cache::Dict{ComplexF64,ComplexF64}, f,
     end
     isempty(new_qs) && return
     new_vals = Vector{ComplexF64}(undef, length(new_qs))
-    if parallel && Threads.nthreads() > 1
+    if parallel && Utilities._use_threads()
         # Pin BLAS to one thread: concurrent multithreaded `det()` reductions are not reproducible
         # and can flip the extracted root between near-degenerate solutions.
         Utilities.with_blas_threads(1) do
@@ -133,7 +133,7 @@ function amr_scan(f, Q_re_range::NTuple{2,<:Real},
     max_cells::Integer=10_000_000,
     max_cells_action::Symbol=:error,
     snapshot_callback::Union{Nothing,Function}=nothing,
-    parallel::Bool=Threads.nthreads() > 1,
+    parallel::Bool=Utilities._use_threads(),
     initial_cache::Union{Nothing,AbstractDict{ComplexF64,ComplexF64}}=nothing)
     nre0 >= 1 || throw(ArgumentError("amr_scan: nre0 must be ≥ 1"))
     nim0 >= 1 || throw(ArgumentError("amr_scan: nim0 must be ≥ 1"))
@@ -366,7 +366,7 @@ function multi_box_amr_scan(f,
     nre0::Integer=25, nim0::Integer=25, passes::Integer=4,
     max_cells::Integer=10_000_000,
     max_cells_action::Symbol=:error,
-    parallel::Bool=Threads.nthreads() > 1)
+    parallel::Bool=Utilities._use_threads())
     prescreen_nre >= 1 || throw(ArgumentError("multi_box_amr_scan: prescreen_nre must be ≥ 1"))
     prescreen_nim >= 1 || throw(ArgumentError("multi_box_amr_scan: prescreen_nim must be ≥ 1"))
     pole_magnitude_threshold >= 0 ||

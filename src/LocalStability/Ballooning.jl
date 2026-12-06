@@ -1,4 +1,5 @@
 # Ballooning stability driver
+import ..Utilities
 
 const BALLOONING_THETA_MAX_CAP = 16.5
 const BALLOONING_THETA_SCALE_MULTIPLIER = 10.0
@@ -52,52 +53,68 @@ function compute_ballooning_stability!(
     shared_theta_grid = Vector{Float64}(plasma_eq.rzphi_ys)
     n_theta = length(shared_theta_grid)
 
-    # Checked-out per-task scratch pool (safe under `:greedy` task migration).
-    n_slots = max(1, min(num_psi, Threads.nthreads()))
-    ws_pool = Channel{Tuple{Matrix{Float64},Matrix{Float64},_BallooningSplineWorkspace}}(n_slots)
-    for _ in 1:n_slots
-        put!(ws_pool, (Matrix{Float64}(undef, n_theta, 7), Matrix{Float64}(undef, n_theta, 4), _BallooningSplineWorkspace()))
+    function _eval_ballooning_surface!(flux_surface_index::Int, bf_fs_buf::Matrix{Float64},
+                                       n0_fs_buf::Matrix{Float64}, spline_ws)
+        psi = xs[flux_surface_index]
+        in_win = _surface_bases !== nothing && _perturb_psi_window !== nothing &&
+                 _in_ballooning_scan_window(psi, psi_edge, _perturb_psi_window)
+        base = _build_ballooning_surface_base(
+            flux_surface_index, plasma_eq, theta_k;
+            need_perturb_basis=in_win,
+            need_q_basis=false,
+            theta_grid=shared_theta_grid
+        )
+        in_win && (_surface_bases[flux_surface_index] = base)
+        coeff_data = _prepare_ballooning_coefficients(
+            base;
+            corr_qprime=0.0,
+            corr_pprime=0.0,
+            compute_di=true,
+            bf_fs_buf=bf_fs_buf,
+            n0_fs_buf=n0_fs_buf,
+            spline_ws=spline_ws,
+            count_hit=false
+        )
+        h = resistive_interchange_h(flux_surface_index, plasma_eq)
+        locstab_fs[flux_surface_index, 1] = coeff_data.di * psi
+        # D_R uses the reported D_I; only H comes from surface averages.
+        locstab_fs[flux_surface_index, 2] = (coeff_data.di + (h - 0.5)^2) * psi
+
+        if compute_delta_prime && psi <= 1.0
+            result = integrate_ballooning_ode(
+                coeff_data.ode_coefficient_spline;
+                theta_k=theta_k,
+                tol=ode_tol
+            )
+            locstab_fs[flux_surface_index, 4] = result.value
+        end
+        return nothing
     end
 
-    # All data is thread-local; `:greedy` scheduling measured fastest for this workload.
-    Threads.@threads :greedy for flux_surface_index in 1:num_psi
-        bf_fs_buf, n0_fs_buf, spline_ws = take!(ws_pool)
-        try
-            psi = xs[flux_surface_index]
-            in_win = _surface_bases !== nothing && _perturb_psi_window !== nothing &&
-                     _in_ballooning_scan_window(psi, psi_edge, _perturb_psi_window)
-            base = _build_ballooning_surface_base(
-                flux_surface_index, plasma_eq, theta_k;
-                need_perturb_basis=in_win,
-                need_q_basis=false,
-                theta_grid=shared_theta_grid
-            )
-            in_win && (_surface_bases[flux_surface_index] = base)
-            coeff_data = _prepare_ballooning_coefficients(
-                base;
-                corr_qprime=0.0,
-                corr_pprime=0.0,
-                compute_di=true,
-                bf_fs_buf=bf_fs_buf,
-                n0_fs_buf=n0_fs_buf,
-                spline_ws=spline_ws,
-                count_hit=false
-            )
-            h = resistive_interchange_h(flux_surface_index, plasma_eq)
-            locstab_fs[flux_surface_index, 1] = coeff_data.di * psi
-            # D_R uses the reported D_I; only H comes from surface averages.
-            locstab_fs[flux_surface_index, 2] = (coeff_data.di + (h - 0.5)^2) * psi
+    if Utilities._use_threads() && num_psi >= 2
+        # Checked-out per-task scratch pool (safe under `:greedy` task migration).
+        n_slots = max(1, min(num_psi, Threads.nthreads()))
+        ws_pool = Channel{Tuple{Matrix{Float64},Matrix{Float64},_BallooningSplineWorkspace}}(n_slots)
+        for _ in 1:n_slots
+            put!(ws_pool, (Matrix{Float64}(undef, n_theta, 7), Matrix{Float64}(undef, n_theta, 4), _BallooningSplineWorkspace()))
+        end
 
-            if compute_delta_prime && psi <= 1.0
-                result = integrate_ballooning_ode(
-                    coeff_data.ode_coefficient_spline;
-                    theta_k=theta_k,
-                    tol=ode_tol
-                )
-                locstab_fs[flux_surface_index, 4] = result.value
+        # All data is thread-local; `:greedy` scheduling measured fastest for this workload.
+        Threads.@threads :greedy for flux_surface_index in 1:num_psi
+            local bf_fs_buf, n0_fs_buf, spline_ws = take!(ws_pool)
+            try
+                _eval_ballooning_surface!(flux_surface_index, bf_fs_buf, n0_fs_buf, spline_ws)
+            finally
+                put!(ws_pool, (bf_fs_buf, n0_fs_buf, spline_ws))
             end
-        finally
-            put!(ws_pool, (bf_fs_buf, n0_fs_buf, spline_ws))
+        end
+    else
+        let bf_fs_buf = Matrix{Float64}(undef, n_theta, 7),
+            n0_fs_buf = Matrix{Float64}(undef, n_theta, 4),
+            spline_ws = _BallooningSplineWorkspace()
+            for flux_surface_index in 1:num_psi
+                _eval_ballooning_surface!(flux_surface_index, bf_fs_buf, n0_fs_buf, spline_ws)
+            end
         end
     end
 
@@ -1543,15 +1560,8 @@ function ballooning_alpha_boundary(
     # 10-column and 7-column periodic cubic spline buffers with zero per-surface rebuilds.
     dVdpsi_int = FastInterpolations.cumulative_integrate(plasma_eq.profiles.dVdpsi_spline)
     shared_theta_grid = Vector{Float64}(plasma_eq.rzphi_ys)
-    n_slots = max(1, min(npsi, Threads.nthreads()))
-    ws_pool = Channel{_BallooningSplineWorkspace}(n_slots)
-    for _ in 1:n_slots
-        put!(ws_pool, _BallooningSplineWorkspace(true))
-    end
-
-    Threads.@threads :greedy for i in 1:npsi
-        _in_ballooning_scan_window(xs[i], xs[end], psi_window) || continue
-        spline_ws = take!(ws_pool)
+    function _eval_alpha_boundary_surface!(i::Int, spline_ws::_BallooningSplineWorkspace)
+        _in_ballooning_scan_window(xs[i], xs[end], psi_window) || return nothing
         try
             cached_base = _surface_bases === nothing ? nothing : _surface_bases[i]
             cached_dp1 = _delta_prime_at_1 === nothing ? nothing : _delta_prime_at_1[i]
@@ -1565,8 +1575,30 @@ function ballooning_alpha_boundary(
             if verbose
                 @warn "ballooning alpha boundary failed" psi_idx = i exception = err
             end
-        finally
-            put!(ws_pool, spline_ws)
+        end
+        return nothing
+    end
+
+    if Utilities._use_threads() && npsi >= 2
+        n_slots = max(1, min(npsi, Threads.nthreads()))
+        ws_pool = Channel{_BallooningSplineWorkspace}(n_slots)
+        for _ in 1:n_slots
+            put!(ws_pool, _BallooningSplineWorkspace(true))
+        end
+        Threads.@threads :greedy for i in 1:npsi
+            _in_ballooning_scan_window(xs[i], xs[end], psi_window) || continue
+            local spline_ws = take!(ws_pool)
+            try
+                _eval_alpha_boundary_surface!(i, spline_ws)
+            finally
+                put!(ws_pool, spline_ws)
+            end
+        end
+    else
+        let spline_ws = _BallooningSplineWorkspace(true)
+            for i in 1:npsi
+                _eval_alpha_boundary_surface!(i, spline_ws)
+            end
         end
     end
 
@@ -1622,18 +1654,29 @@ function ballooning_alpha_boundaries(
     alpha_critical1 = fill(NaN, npsi)
     alpha_critical2 = fill(NaN, npsi)
 
-    Threads.@threads :greedy for i in 1:npsi
-        _in_ballooning_scan_window(xs[i], xs[end]) || continue
+    function _eval_alpha_boundaries_surface!(i::Int)
+        _in_ballooning_scan_window(xs[i], xs[end]) || return nothing
         try
             cr = ballooning_alpha_crossings(i, plasma_eq; theta_k=theta_k, max_alpha_scale=max_alpha_scale, n_scan=n_scan)
             alpha[i] = cr.reference.alpha_ref
-            isempty(cr.alphas) && continue
+            isempty(cr.alphas) && return nothing
             alpha_critical1[i] = cr.alphas[1]
             length(cr.alphas) >= 2 && (alpha_critical2[i] = cr.alphas[2])
         catch err
             if verbose
                 @warn "ballooning alpha boundaries failed" psi_idx = i exception = err
             end
+        end
+        return nothing
+    end
+
+    if Utilities._use_threads() && npsi >= 2
+        Threads.@threads :greedy for i in 1:npsi
+            _eval_alpha_boundaries_surface!(i)
+        end
+    else
+        for i in 1:npsi
+            _eval_alpha_boundaries_surface!(i)
         end
     end
 
@@ -1724,20 +1767,31 @@ function ballooning_qprime_boundaries(
     qprime_critical1 = fill(NaN, npsi)
     qprime_critical2 = fill(NaN, npsi)
 
-    Threads.@threads :greedy for i in 1:npsi
-        xs[i] > 1.0 && continue
+    function _eval_qprime_boundaries_surface!(i::Int)
+        xs[i] > 1.0 && return nothing
         try
             cr = ballooning_qprime_crossings(
                 i, plasma_eq; theta_k=theta_k, min_qprime_scale=min_qprime_scale, max_qprime_scale=max_qprime_scale, n_scan=n_scan
             )
             qprime[i] = cr.reference.qprime_norm_ref
-            isempty(cr.qprimes) && continue
+            isempty(cr.qprimes) && return nothing
             qprime_critical1[i] = cr.qprimes[1]
             length(cr.qprimes) >= 2 && (qprime_critical2[i] = cr.qprimes[2])
         catch err
             if verbose
                 @warn "ballooning qprime boundaries failed" psi_idx = i exception = err
             end
+        end
+        return nothing
+    end
+
+    if Utilities._use_threads() && npsi >= 2
+        Threads.@threads :greedy for i in 1:npsi
+            _eval_qprime_boundaries_surface!(i)
+        end
+    else
+        for i in 1:npsi
+            _eval_qprime_boundaries_surface!(i)
         end
     end
 

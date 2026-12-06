@@ -55,7 +55,7 @@ function brute_force_scan(f, Q_re_range::NTuple{2,<:Real},
         length=nim))
     Q = ComplexF64[(qr + qi * im) for qr in re_axis, qi in im_axis]
     Δ = Matrix{ComplexF64}(undef, nre, nim)
-    if threaded
+    if threaded && Utilities._use_threads()
         # Pin BLAS to one thread: concurrent multithreaded `det()` reductions are not reproducible
         # and can flip the extracted root run-to-run.
         Utilities.with_blas_threads(1) do

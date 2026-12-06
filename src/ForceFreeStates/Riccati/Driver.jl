@@ -75,9 +75,16 @@ function chunk_propagators(chunks::Vector{IntegrationChunk}, bases::AbstractDict
     pool = _RiccatiIntegratorPool()
     Utilities.with_blas_threads(1) do
         # Chunks differ in cost, so each task takes the next one when it is free.
-        Threads.@threads :greedy for i in eachindex(chunks)
-            propagators[i] = chunk_propagator(chunks[i], propagator_start(chunks, i, bases, modes.numpert_total),
-                rtol, equil, mats, modes, pool)
+        if Utilities._use_threads() && length(chunks) >= 2
+            Threads.@threads :greedy for i in eachindex(chunks)
+                propagators[i] = chunk_propagator(chunks[i], propagator_start(chunks, i, bases, modes.numpert_total),
+                    rtol, equil, mats, modes, pool)
+            end
+        else
+            for i in eachindex(chunks)
+                propagators[i] = chunk_propagator(chunks[i], propagator_start(chunks, i, bases, modes.numpert_total),
+                    rtol, equil, mats, modes, pool)
+            end
         end
     end
     return propagators
@@ -153,20 +160,33 @@ function store_propagated!(u_store::Array{ComplexF64,4}, propagators::Vector{Chu
     reduce::Bool, min_psi::Float64=-Inf)
     N = size(u_store, 1)
     Utilities.with_blas_threads(1) do
-        Threads.@threads :greedy for i in eachindex(propagators)
+        function _store_chunk!(i::Int, u::Array{ComplexF64,3}, U2_work::Matrix{ComplexF64})
             prop = propagators[i]
             idxs = stored[i]
             # Skip chunks whose stored steps all lie below min_psi.
             if isfinite(min_psi) && !any(k -> prop.psi[k] >= min_psi, idxs)
-                continue
+                return nothing
             end
-            u = Array{ComplexF64,3}(undef, N, N, 2)
-            U2_work = reduce ? Matrix{ComplexF64}(undef, N, N) : Matrix{ComplexF64}(undef, 0, 0)
             for (j, k) in enumerate(idxs)
                 isfinite(min_psi) && prop.psi[k] < min_psi && continue
                 state_from_basis!(u, prop.steps[k], coefficients[i])
                 reduce && renormalize_riccati_inplace!(u, N, U2_work)
                 @views u_store[:, :, :, slots[i]+j] .= u
+            end
+            return nothing
+        end
+        if Utilities._use_threads() && length(propagators) >= 2
+            Threads.@threads :greedy for i in eachindex(propagators)
+                local u = Array{ComplexF64,3}(undef, N, N, 2)
+                local U2_work = reduce ? Matrix{ComplexF64}(undef, N, N) : Matrix{ComplexF64}(undef, 0, 0)
+                _store_chunk!(i, u, U2_work)
+            end
+        else
+            let u = Array{ComplexF64,3}(undef, N, N, 2),
+                U2_work = reduce ? Matrix{ComplexF64}(undef, N, N) : Matrix{ComplexF64}(undef, 0, 0)
+                for i in eachindex(propagators)
+                    _store_chunk!(i, u, U2_work)
+                end
             end
         end
     end
@@ -237,11 +257,20 @@ function _evaluate_riccati_stability_criterion!(
 
     if nstep > 0
         Utilities.with_blas_threads(1) do
-            Threads.@threads :greedy for i in eachindex(propagators)
-                idxs = stored[i]
-                isempty(idxs) && continue
-                _evaluate_riccati_chunk_stability!(odet.crit_store, nonherm, odet.psi_store,
-                    propagators[i], starts[i], idxs, slots[i], profiles, N, npert)
+            if Utilities._use_threads() && length(propagators) >= 2
+                Threads.@threads :greedy for i in eachindex(propagators)
+                    idxs = stored[i]
+                    isempty(idxs) && continue
+                    _evaluate_riccati_chunk_stability!(odet.crit_store, nonherm, odet.psi_store,
+                        propagators[i], starts[i], idxs, slots[i], profiles, N, npert)
+                end
+            else
+                for i in eachindex(propagators)
+                    idxs = stored[i]
+                    isempty(idxs) && continue
+                    _evaluate_riccati_chunk_stability!(odet.crit_store, nonherm, odet.psi_store,
+                        propagators[i], starts[i], idxs, slots[i], profiles, N, npert)
+                end
             end
         end
     end
