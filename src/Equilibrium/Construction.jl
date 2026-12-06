@@ -50,8 +50,8 @@ end
     PlasmaEquilibrium(eq_config::EquilibriumConfig, source=nothing; override_psi_nodes=nothing, kinetic=nothing) -> PlasmaEquilibrium
 
 Form the equilibrium `eq_config` describes from `source` (see [`run_input`](@ref)), run the
-solver, and return it with global parameters, q-profile, and GSE diagnostics. Every other
-constructor ends here.
+solver, and return it with global parameters, q-profile, and (when enabled via `params.diagnose_src`
+or `params.diagnose_maxima`) GSE diagnostics. Every other constructor ends here.
 
 `override_psi_nodes` bypasses the config-driven radial grid (`grid_type`/`mpsi`) and forms
 the equilibrium on the given strictly increasing ψ_N node vector, whose endpoints must match
@@ -78,9 +78,17 @@ function PlasmaEquilibrium(eq_config::EquilibriumConfig, source=nothing; overrid
 
     equilibrium_global_parameters!(plasma_equilibrium)
     equilibrium_qfind!(plasma_equilibrium)
-    equilibrium_gse!(plasma_equilibrium)
+    _maybe_run_equilibrium_gse!(plasma_equilibrium)
 
     return plasma_equilibrium
+end
+
+# `equilibrium_gse!` never mutates `equil` and only logs/writes HDF5 when a diagnostic flag is set.
+function _maybe_run_equilibrium_gse!(equil::PlasmaEquilibrium, run_gse::F=equilibrium_gse!) where {F}
+    if equil.params.diagnose_src || equil.params.diagnose_maxima
+        return run_gse(equil)
+    end
+    return nothing
 end
 
 """

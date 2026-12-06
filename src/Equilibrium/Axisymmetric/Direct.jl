@@ -520,7 +520,7 @@ _reset_direct_reinit_hits!() = (_DIRECT_REINIT_HITS[] = 0)
     _DirectTraceWorker
 
 Per-worker reusable state of the pooled direct field-line tracer: one in-place `Vern9` integrator,
-its parameters and working field buffer, the start/label buffers, and the θ-fit buffers
+its parameters and working field buffer, the start/label buffers, and the θ-fit column-4 buffer
 `equilibrium_solver` writes through. Allocated once per worker and reused across surfaces; never
 shared between workers.
 """
@@ -530,10 +530,7 @@ mutable struct _DirectTraceWorker
     bfield::DirectBField
     u0::Vector{Float64}
     u_tmp::Vector{Float64}
-    ff_fs_nodes::Matrix{Float64}
-    ff_val::Vector{Float64}
-    ff_deriv_val::Vector{Float64}
-    theta_hint::Base.RefValue{Int}
+    ff_col4::Vector{Float64}
     y_out::Matrix{Float64}
     samples::Matrix{Float64}
 end
@@ -545,8 +542,7 @@ function _direct_trace_worker(raw_profile::DirectRunInput, ro::Float64, zo::Floa
         cfg.power_bp, cfg.power_b, cfg.power_r, cfg.power_rc, DirectBField(),
         (Ref(1), Ref(1)), Ref(1))
     return _DirectTraceWorker(nothing, params, DirectBField(), zeros(Float64, 4), zeros(Float64, 4),
-        Matrix{Float64}(undef, mtheta + 1, 4), Vector{Float64}(undef, 4), Vector{Float64}(undef, 4),
-        Ref(1), Matrix{Float64}(undef, 0, 5), Matrix{Float64}(undef, mtheta + 1, 5))
+        Vector{Float64}(undef, mtheta + 1), Matrix{Float64}(undef, 0, 5), Matrix{Float64}(undef, mtheta + 1, 5))
 end
 
 # Function barrier: `integ` is concretely typed here even though the worker's field is `Any`.
@@ -709,31 +705,109 @@ end
 """
     direct_refine(rfac, eta, psi0, params) -> Float64
 
-Newton-refines the distance `rfac` from the axis at geometric angle `eta` so the point lies on the surface ψ = `psi0`.
+Newton-refines the distance `rfac` from the axis at geometric angle `eta` so the point lies on the
+surface ψ = `psi0`. Evaluates ψ and ∇ψ in a single bicubic lookup and mirrors `Roots.Newton`
+(`atol = 1e-12 * abs(psi0)`, `rtol = 1e-12`, `maxevals = 50`) without iterator allocations.
 """
 function direct_refine(rfac::Float64, eta::Float64, psi0::Float64, params::FieldLineDerivParams)::Float64
     sin_eta, cos_eta = sincos(eta)
+    ro = params.ro
+    zo = params.zo
+    psi_in = params.psi_in
+    hint = params.psi_hint
 
-    function f(rfac_inner)
-        r = params.ro + rfac_inner * cos_eta
-        z = params.zo + rfac_inner * sin_eta
-        direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in,
-            params.sq_in_deriv, params.psio; derivs=0, hint=params.psi_hint,
-            sq_hint=params.sq_hint, need_profiles=false)
-        return params.bfield.psi - psi0
+    atol = 1e-12 * abs(psi0)
+    rtol = 1e-12
+    xatol = eps(Float64)
+    xrtol = eps(Float64)
+
+    # Initial Newton step matching Roots.init_state(Roots.Newton(), F, rfac).
+    xn0 = rfac
+    r0 = ro + xn0 * cos_eta
+    z0 = zo + xn0 * sin_eta
+    if isfinite(r0) && isfinite(z0)
+        val0, (psir0, psiz0) = FastInterpolations.value_gradient(psi_in, (r0, z0); hint=hint)
+        fxn0 = val0 - psi0
+        dfx0 = psir0 * cos_eta + psiz0 * sin_eta
+        Δ = fxn0 / dfx0
+    else
+        fxn0 = NaN
+        Δ = NaN
+    end
+    xn1 = xn0 - Δ
+
+    # Already an exact zero with a finite non-zero derivative (xn1 == xn0, fxn1 == 0).
+    if iszero(fxn0) && iszero(Δ)
+        return xn1
     end
 
-    function fp(rfac_inner)
-        r = params.ro + rfac_inner * cos_eta
-        z = params.zo + rfac_inner * sin_eta
-        direct_get_bfield!(params.bfield, r, z, params.psi_in, params.sq_in,
-            params.sq_in_deriv, params.psio; derivs=1, hint=params.psi_hint,
-            sq_hint=params.sq_hint, need_profiles=false)
-        return params.bfield.psir * cos_eta + params.bfield.psiz * sin_eta
-    end
+    # Loop mirrors Roots.solve! with Roots.Newton() and maxiters = 50 (passed as maxevals = 50).
+    ctr = 1
+    while true
+        # Check non-finite xn1 in Roots.assess_convergence order (NaN before Inf).
+        if isnan(xn1)
+            u = min(abs(xn0), abs(xn1))
+            if abs(xn1 - xn0) <= max(xatol, 2.0 * u * xrtol)
+                return xn1
+            elseif abs(fxn0) <= max(atol, abs(xn0) * rtol)
+                return xn0
+            else
+                throw(Roots.ConvergenceFailed("Algorithm failed to converge"))
+            end
+        elseif isinf(xn1)
+            throw(Roots.ConvergenceFailed("Algorithm failed to converge"))
+        end
 
-    return find_zero((f, fp), rfac, Roots.Newton();
-        atol=1e-12 * abs(psi0), rtol=1e-12, maxevals=50)
+        r1 = ro + xn1 * cos_eta
+        z1 = zo + xn1 * sin_eta
+        val1 = psi_in((r1, z1); hint=hint)
+        fxn1 = val1 - psi0
+
+        if iszero(fxn1)
+            return xn1
+        elseif isnan(fxn1)
+            u = min(abs(xn0), abs(xn1))
+            if abs(xn1 - xn0) <= max(xatol, 2.0 * u * xrtol)
+                return xn1
+            elseif abs(fxn0) <= max(atol, abs(xn0) * rtol)
+                return xn0
+            else
+                throw(Roots.ConvergenceFailed("Algorithm failed to converge"))
+            end
+        elseif isinf(fxn1)
+            throw(Roots.ConvergenceFailed("Algorithm failed to converge"))
+        elseif abs(fxn1) <= max(atol, abs(xn1) * rtol)
+            return xn1
+        elseif isapprox(xn0, xn1; atol=xatol, rtol=xrtol)
+            # Roots.decide_convergence(:x_converged) with strict = false checks a relaxed residual.
+            if abs(fxn1) <= cbrt(max(atol, abs(xn1) * rtol))
+                return xn1
+            else
+                throw(Roots.ConvergenceFailed("Algorithm failed to converge"))
+            end
+        end
+
+        # Another step is needed: evaluate gradient at the current point (hint is already on cell).
+        _, (psir1, psiz1) = FastInterpolations.value_gradient(psi_in, (r1, z1); hint=hint)
+        dfx1 = psir1 * cos_eta + psiz1 * sin_eta
+        Δ = fxn1 / dfx1
+
+        if ctr > 50 || iszero(Δ) || isnan(Δ) || isinf(Δ)
+            # Roots.decide_convergence(:not_converged) with strict = false.
+            tol_f = cbrt(max(atol, abs(xn1) * rtol))
+            tol_x = sqrt(sqrt(sqrt(max(xatol, abs(xn1) * xrtol))))
+            if abs(fxn1) <= tol_f && abs(xn1 - xn0) <= tol_x
+                return xn1
+            else
+                throw(Roots.ConvergenceFailed("Algorithm failed to converge"))
+            end
+        end
+
+        xn0 = xn1
+        xn1 = xn1 - Δ
+        fxn0 = fxn1
+        ctr += 1
+    end
 end
 
 """
@@ -767,45 +841,60 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
     theta_nodes = range(0.0, 1.0; length=mtheta + 1)
 
     ff_x_nodes = collect(theta_nodes)
+    # Immutable periodic cubic factorization shared read-only across all surfaces and threads.
+    ff_cache = FastInterpolations.CubicSplineCache(ff_x_nodes; bc=PeriodicBC())
     sq_nodes = zeros(Float64, mpsi + 1, 4)
     rzphi_nodes = zeros(Float64, mpsi + 1, mtheta + 1, 4)
 
-    function _store_surface!(ipsi::Int, y_out, bfield, ff_fs_nodes::Matrix{Float64},
-        ff_val::Vector{Float64}, ff_deriv_val::Vector{Float64}, theta_hint::Base.RefValue{Int})
-        @. ff_fs_nodes[:, 1] = @view(y_out[:, 3])^2
-        @. ff_fs_nodes[:, 2] = @view(y_out[:, 1]) / (2π) - ff_x_nodes
-        @. ff_fs_nodes[:, 3] = bfield.f * (@view(y_out[:, 4]) - ff_x_nodes * y_out[end, 4])
-        @. ff_fs_nodes[:, 4] = @view(y_out[:, 2]) / y_out[end, 2] - ff_x_nodes
+    function _store_surface!(ipsi::Int, y_out, bfield, ff_col4::Vector{Float64})
+        y_end2 = y_out[end, 2]
+        y_end4 = y_out[end, 4]
+        f_val = bfield.f
 
-        ff_fs_nodes[end, :] .= ff_fs_nodes[1, :]  # enforce periodic endpoint
-
-        ff_interp = cubic_interp(ff_x_nodes, Series(ff_fs_nodes); bc=PeriodicBC())
-        ff_deriv = deriv1(ff_interp)
-
-        # Evaluate the θ-fit and its derivative at the nodes (the Jacobian needs the derivative)
-        for itheta in 1:(mtheta+1)
-            theta = theta_nodes[itheta]
-            ff_interp(ff_val, theta; hint=theta_hint)
-            ff_deriv(ff_deriv_val, theta; hint=theta_hint)
-
-            rzphi_nodes[ipsi, itheta, 1] = ff_val[1]
-            rzphi_nodes[ipsi, itheta, 2] = ff_val[2]
-            rzphi_nodes[ipsi, itheta, 3] = ff_val[3]
-            rzphi_nodes[ipsi, itheta, 4] = (1.0 + ff_deriv_val[4]) * y_out[end, 2] * 2π * psio
+        # Cols 1-3 are exact at the θ knots; only col 4 requires its periodic cubic derivative for the Jacobian.
+        @inbounds for itheta in 1:mtheta
+            th = ff_x_nodes[itheta]
+            rzphi_nodes[ipsi, itheta, 1] = y_out[itheta, 3]^2
+            rzphi_nodes[ipsi, itheta, 2] = y_out[itheta, 1] / (2π) - th
+            rzphi_nodes[ipsi, itheta, 3] = f_val * (y_out[itheta, 4] - th * y_end4)
+            ff_col4[itheta] = y_out[itheta, 2] / y_end2 - th
+        end
+        @inbounds begin
+            rzphi_nodes[ipsi, mtheta + 1, 1] = rzphi_nodes[ipsi, 1, 1]
+            rzphi_nodes[ipsi, mtheta + 1, 2] = rzphi_nodes[ipsi, 1, 2]
+            rzphi_nodes[ipsi, mtheta + 1, 3] = rzphi_nodes[ipsi, 1, 3]
+            ff_col4[mtheta + 1] = ff_col4[1]  # enforce periodic endpoint
         end
 
-        sq_nodes[ipsi, 1] = bfield.f * 2π
+        ff_interp = cubic_interp(ff_cache, ff_col4)
+        y4 = ff_interp.y
+        z4 = ff_interp.z
+        @inbounds for itheta in 1:mtheta
+            h = ff_x_nodes[itheta + 1] - ff_x_nodes[itheta]
+            inv_h = inv(h)
+            wyL = -inv_h
+            wyR = inv_h
+            inv_2h = inv_h * 0.5
+            h_div6 = h * (1.0 / 6.0)
+            wzL = -(h * h) * inv_2h + h_div6
+            wzR = -h_div6
+            # Anchor-weight muladd order matches CubicSeriesInterpolant deriv1 at knots bit-for-bit.
+            dcol4 = muladd(wyR, y4[itheta + 1], muladd(wyL, y4[itheta], muladd(wzR, z4[itheta + 1], wzL * z4[itheta])))
+            rzphi_nodes[ipsi, itheta, 4] = (1.0 + dcol4) * y_end2 * 2π * psio
+        end
+        @inbounds rzphi_nodes[ipsi, mtheta + 1, 4] = rzphi_nodes[ipsi, 1, 4]
+
+        sq_nodes[ipsi, 1] = f_val * 2π
         sq_nodes[ipsi, 2] = bfield.p
-        sq_nodes[ipsi, 3] = y_out[end, 2] * 2π * psio
-        sq_nodes[ipsi, 4] = y_out[end, 4] * bfield.f / (2π)
+        sq_nodes[ipsi, 3] = y_end2 * 2π * psio
+        sq_nodes[ipsi, 4] = y_end4 * f_val / (2π)
         return nothing
     end
 
     function _trace_surface!(ipsi::Int)
         # Every tracer returns the surface sampled at theta_nodes, so all surfaces share SFL abscissae.
         y_out, bfield = fieldline_int(psi_nodes[ipsi], raw_profile, ro, zo, rs2, theta_nodes)
-        _store_surface!(ipsi, y_out, bfield, Matrix{Float64}(undef, mtheta + 1, 4),
-            Vector{Float64}(undef, 4), Vector{Float64}(undef, 4), Ref(1))
+        _store_surface!(ipsi, y_out, bfield, Vector{Float64}(undef, mtheta + 1))
         return nothing
     end
 
@@ -821,10 +910,8 @@ function equilibrium_solver(raw_profile::DirectRunInput, fieldline_int=direct_fi
             worker = _checkout_direct_worker!(pool, pool_lock, raw_profile, ro, zo, mtheta)
             ok = false
             try
-                worker.theta_hint[] = 1
                 y_out, bfield = _direct_trace_surface!(worker, psi_nodes[ipsi], raw_profile, ro, zo, rs2, theta_nodes)
-                _store_surface!(ipsi, y_out, bfield, worker.ff_fs_nodes, worker.ff_val,
-                    worker.ff_deriv_val, worker.theta_hint)
+                _store_surface!(ipsi, y_out, bfield, worker.ff_col4)
                 ok = true
             finally
                 ok && _checkin_direct_worker!(pool, pool_lock, worker)
@@ -921,55 +1008,53 @@ function _eqfun_from_geometry(profiles, rzphi_rsquared, rzphi_offset, rzphi_nu, 
     mpsi = length(grid2d[1]) - 1
     theta_nodes = grid2d[2]
     mtheta = length(theta_nodes) - 1
-    eqfun_fs_nodes = zeros(Float64, mpsi + 1, mtheta + 1, 3)
-    v = @MMatrix zeros(Float64, 2, 3)
-    for ipsi in 1:(mpsi+1)
-        q = profiles.q_spline.y[ipsi]
-        f_val = profiles.F_spline.y[ipsi]
+    eqfun_fs_nodes = Array{Float64,3}(undef, mpsi + 1, mtheta + 1, 3)
+
+    # partials indexing: [1,:,:] = f, [2,:,:] = ∂f/∂x, [3,:,:] = ∂f/∂y, [4,:,:] = ∂²f/∂x∂y
+    p_r2 = rzphi_rsquared.nodal_derivs.partials
+    p_off = rzphi_offset.nodal_derivs.partials
+    p_nu = rzphi_nu.nodal_derivs.partials
+    p_jac = rzphi_jac.nodal_derivs.partials
+    q_y = profiles.q_spline.y
+    F_y = profiles.F_spline.y
+
+    @inbounds for ipsi in 1:(mpsi+1)
+        q = q_y[ipsi]
+        f_val = F_y[ipsi]
         for itheta in 1:(mtheta+1)
             theta_norm = theta_nodes[itheta]
-            # partials indexing: [1,:,:] = f, [2,:,:] = ∂f/∂x, [3,:,:] = ∂f/∂y, [4,:,:] = ∂²f/∂x∂y
-            f = (
-                rzphi_rsquared.nodal_derivs.partials[1, ipsi, itheta],
-                rzphi_offset.nodal_derivs.partials[1, ipsi, itheta],
-                rzphi_nu.nodal_derivs.partials[1, ipsi, itheta],
-                rzphi_jac.nodal_derivs.partials[1, ipsi, itheta]
-            )
-            fx = (
-                rzphi_rsquared.nodal_derivs.partials[2, ipsi, itheta],
-                rzphi_offset.nodal_derivs.partials[2, ipsi, itheta],
-                rzphi_nu.nodal_derivs.partials[2, ipsi, itheta],
-                rzphi_jac.nodal_derivs.partials[2, ipsi, itheta]
-            )
-            fy = (
-                rzphi_rsquared.nodal_derivs.partials[3, ipsi, itheta],
-                rzphi_offset.nodal_derivs.partials[3, ipsi, itheta],
-                rzphi_nu.nodal_derivs.partials[3, ipsi, itheta],
-                rzphi_jac.nodal_derivs.partials[3, ipsi, itheta]
-            )
-            rfac = sqrt(max(0.0, f[1]))  # guard against spline overshoot near separatrix
-            eta = 2π * (theta_norm + f[2])
-            r = ro + rfac * cos(eta)
-            jacfac = f[4]
+            f1 = p_r2[1, ipsi, itheta]
+            f2 = p_off[1, ipsi, itheta]
+            jacfac = p_jac[1, ipsi, itheta]
+            fx1 = p_r2[2, ipsi, itheta]
+            fx2 = p_off[2, ipsi, itheta]
+            fx3 = p_nu[2, ipsi, itheta]
+            fy1 = p_r2[3, ipsi, itheta]
+            fy2 = p_off[3, ipsi, itheta]
+            fy3 = p_nu[3, ipsi, itheta]
 
-            v[1, 1] = (rfac > 0) ? fx[1] / (2.0 * rfac) : 0.0  # 1/(2rfac) * d(rfac)/d(psi_norm)
-            v[1, 2] = fx[2] * 2π * rfac                          # 2π*rfac * d(eta)/d(psi_norm)
-            v[1, 3] = fx[3] * r                                   # r * d(phi_s)/d(psi_norm)
-            v[2, 1] = (rfac > 0) ? fy[1] / (2.0 * rfac) : 0.0  # 1/(2rfac) d(rfac)/d(theta_new)
-            v[2, 2] = (1.0 + fy[2]) * 2π * rfac                  # 2π*rfac * d(eta)/d(theta_new)
-            v[2, 3] = fy[3] * r                                   # r * d(phi_s)/d(theta_new)
+            rfac = sqrt(max(0.0, f1))  # guard against spline overshoot near separatrix
+            eta = 2π * (theta_norm + f2)
+            r = ro + rfac * cos(eta)
+
+            v11 = (rfac > 0) ? fx1 / (2.0 * rfac) : 0.0  # 1/(2rfac) * d(rfac)/d(psi_norm)
+            v12 = fx2 * 2π * rfac                        # 2π*rfac * d(eta)/d(psi_norm)
+            v13 = fx3 * r                                # r * d(phi_s)/d(psi_norm)
+            v21 = (rfac > 0) ? fy1 / (2.0 * rfac) : 0.0  # 1/(2rfac) d(rfac)/d(theta_new)
+            v22 = (1.0 + fy2) * 2π * rfac                # 2π*rfac * d(eta)/d(theta_new)
+            v23 = fy3 * r                                # r * d(phi_s)/d(theta_new)
             v33 = 2π * r
-            w11 = (jacfac != 0) ? (1.0 + fy[2]) * (2π)^2 * rfac * r / jacfac : 0.0
-            w12 = (jacfac * rfac != 0) ? -fy[1] * π * r / (rfac * jacfac) : 0.0
+            w11 = (jacfac != 0) ? (1.0 + fy2) * (2π)^2 * rfac * r / jacfac : 0.0
+            w12 = (jacfac * rfac != 0) ? -fy1 * π * r / (rfac * jacfac) : 0.0
             delpsi_norm = sqrt(w11^2 + w12^2)
             modB = sqrt(((2π * psio * delpsi_norm)^2 + f_val^2) / (2π * r)^2)
 
             eqfun_fs_nodes[ipsi, itheta, 1] = modB
             denom = jacfac * modB^2
             if abs(denom) > 1e-20
-                numerator_2 = dot(v[1, :], v[2, :]) + q * v33 * v[1, 3]  # gyrokinetic C1
+                numerator_2 = dot(SVector(v11, v12, v13), SVector(v21, v22, v23)) + q * v33 * v13  # gyrokinetic C1
                 eqfun_fs_nodes[ipsi, itheta, 2] = numerator_2 / denom
-                numerator_3 = v[2, 3] * v33 + q * v33^2                  # gyrokinetic C2
+                numerator_3 = v23 * v33 + q * v33^2                                # gyrokinetic C2
                 eqfun_fs_nodes[ipsi, itheta, 3] = numerator_3 / denom
             else
                 eqfun_fs_nodes[ipsi, itheta, 2] = 0.0
