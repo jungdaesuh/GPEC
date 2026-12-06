@@ -199,7 +199,7 @@ end
 
 Fused Laplace kernels: `single = 1/r`, `double = (Δx·n)/r³`. Shares `√(r²)`; returns `(0, 0)` at coincidence (`r² < 1e-30`).
 """
-@fastmath @inline function laplace_kernel(
+@inline function laplace_kernel(
     ox::Float64, oy::Float64, oz::Float64,
     sx::Float64, sy::Float64, sz::Float64,
     nx::Float64, ny::Float64, nz::Float64
@@ -214,6 +214,58 @@ Fused Laplace kernels: `single = 1/r`, `double = (Δx·n)/r³`. Shares `√(r²)
     r3inv = rinv * rinv * rinv
     double = (dx * nx + dy * ny + dz * nz) * r3inv
     return (single, double)
+end
+
+# Branchless SIMD far-field trapezoidal accumulation folded over nfp field periods (no @fastmath; preserves NaN propagation).
+@inline function _accumulate_3d_far_field!(
+    row_double::AbstractVector{T},
+    row_single::AbstractVector{T},
+    populate_greenfunction::Bool,
+    ox::Float64, oy::Float64, oz::Float64,
+    rx::AbstractVector{Float64}, ry::AbstractVector{Float64}, rz::AbstractVector{Float64},
+    nx::AbstractVector{Float64}, ny::AbstractVector{Float64}, nz::AbstractVector{Float64},
+    phases::AbstractVector{<:Number},
+    dθdζ::Float64,
+    nfp::Int,
+    np_fp::Int
+) where {T}
+    for d in 1:nfp
+        ph = T(phases[d]) * dθdζ
+        off = (d - 1) * np_fp
+        if populate_greenfunction
+            @inbounds @simd for idx_col in 1:np_fp
+                i = off + idx_col
+                dx = ox - rx[i]
+                dy = oy - ry[i]
+                dz = oz - rz[i]
+                r2 = dx * dx + dy * dy + dz * dz
+                is_close = r2 < 1e-30
+                safe_r2 = ifelse(is_close, 1.0, r2)
+                rinv = ifelse(is_close, 0.0, inv(sqrt(safe_r2)))
+                r3inv = rinv * rinv * rinv
+                dot_dn = dx * nx[i] + dy * ny[i] + dz * nz[i]
+                fd = ifelse(is_close, 0.0, dot_dn * r3inv)
+                row_single[idx_col] += ph * rinv
+                row_double[idx_col] += ph * fd
+            end
+        else
+            @inbounds @simd for idx_col in 1:np_fp
+                i = off + idx_col
+                dx = ox - rx[i]
+                dy = oy - ry[i]
+                dz = oz - rz[i]
+                r2 = dx * dx + dy * dy + dz * dz
+                is_close = r2 < 1e-30
+                safe_r2 = ifelse(is_close, 1.0, r2)
+                rinv = ifelse(is_close, 0.0, inv(sqrt(safe_r2)))
+                r3inv = rinv * rinv * rinv
+                dot_dn = dx * nx[i] + dy * ny[i] + dz * nz[i]
+                fd = ifelse(is_close, 0.0, dot_dn * r3inv)
+                row_double[idx_col] += ph * fd
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -408,6 +460,14 @@ function compute_3D_kernel_matrices!(
     # `store_kernel_row!` needs two rows of scratch: the reconstructed partner and their combination
     sym_work = [zeros(ComplexF64, sym_basis === nothing ? 0 : 2 * num_points_per_fp) for _ in 1:max_threadid]
 
+    nfp = length(phases)
+    src_rx = @view source.r[:, 1]
+    src_ry = @view source.r[:, 2]
+    src_rz = @view source.r[:, 3]
+    src_nx = @view source.normal[:, 1]
+    src_ny = @view source.normal[:, 2]
+    src_nz = @view source.normal[:, 3]
+
     try
     # :static pins each task to its thread, so the threadid()-indexed scratch below stays private
     Threads.@threads :static for i_pair in eachindex(observers)
@@ -429,17 +489,12 @@ function compute_3D_kernel_matrices!(
         oy = observer.r[idx_obs, 2]
         oz = observer.r[idx_obs, 3]
 
-        # Far field: trapezoidal rule over all sources (the kernels return zero at r_src = r_obs)
-        @inbounds for idx_src in 1:num_points
-            far_single, far_double = laplace_kernel(ox, oy, oz,
-                source.r[idx_src, 1], source.r[idx_src, 2], source.r[idx_src, 3],
-                source.normal[idx_src, 1], source.normal[idx_src, 2], source.normal[idx_src, 3])
-
-            # Periodic trapezoidal rule (constant weights); fold this source's field period onto period 0
-            d, idx_col = fldmod1(idx_src, num_points_per_fp)
-            populate_greenfunction && (row_single[idx_col] += phases[d] * (far_single * dθdζ))
-            row_double[idx_col] += phases[d] * (far_double * dθdζ)
-        end
+        # Far field: branchless SIMD trapezoidal rule folded over field periods
+        _accumulate_3d_far_field!(
+            row_double, row_single, populate_greenfunction,
+            ox, oy, oz, src_rx, src_ry, src_rz, src_nx, src_ny, src_nz,
+            phases, dθdζ, nfp, num_points_per_fp
+        )
 
         # Precompute the patch's periodic indices once per observer, then reuse them for extraction and POU correction
         @inbounds for i in 1:PATCH_DIM

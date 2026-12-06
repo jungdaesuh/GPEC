@@ -15,27 +15,31 @@ const (_PN_TG02, _PN_WANUMR) = let
     (tg02, wanumr)
 end
 
+const _PN_WANUMR_VEC8 = ntuple(b -> ntuple(k -> VecElement(_PN_WANUMR[8*(b-1)+k]), Val(8)), Val(4))
+
 # ── Per-n sinh/cosh cache ────────────────────────────────────────────────────
 
 """
     PnQuadEntry
 
-Cached sinh/cosh values for the 32-point Gaussian quadrature at toroidal mode number `n`, as fixed
-32-tuples indexed by Gauss node `ig` (so the hot kernel loop has no heap indirections), plus the
-n-only scale factors of the final Legendre values:
-`gauss_norm_n = √2 / (n √π Γ(1/2 - n))` for P^n_{-1/2} and `gauss_norm_np1 = √2 / ((n+1) √π Γ(-1/2 - n))` for P^{n+1}_{-1/2}.
-The `sh2`, `shch`, `shp2`, `shchp` fields hold the products used by `_pn_pair_2007`.
+Cached hyperbolic quadrature products for the 32-point Gaussian quadrature at toroidal mode number `n`,
+stored as fixed 32-tuples indexed by Gauss node `ig` (so the hot kernel loop has no heap indirections),
+plus the n-only scale factors of the final Legendre values.
+
+## Fields
+
+  - `sh2::NTuple{32,Float64}`: `sinh²(tg0²/(2n))` at the 32 Gauss nodes
+  - `shch::NTuple{32,Float64}`: `sinh(tg0²/(2n)) * cosh(tg0²/(2n))` at the 32 Gauss nodes
+  - `shp2::NTuple{32,Float64}`: `sinh²(tg0²/(2n+2))` at the 32 Gauss nodes
+  - `shchp::NTuple{32,Float64}`: `sinh(tg0²/(2n+2)) * cosh(tg0²/(2n+2))` at the 32 Gauss nodes
+  - `gauss_norm_n::Float64`: `√2 / (n √π Γ(1/2 - n))` prefactor for `P^n_{-1/2}`
+  - `gauss_norm_np1::Float64`: `√2 / ((n+1) √π Γ(-1/2 - n))` prefactor for `P^{n+1}_{-1/2}`
 """
 struct PnQuadEntry
-    sinh::NTuple{32,Float64}    # sinh(tg0²/(2n))
-    cosh::NTuple{32,Float64}    # cosh(tg0²/(2n))
-    sinhp::NTuple{32,Float64}   # sinh(tg0²/(2n+2))
-    coshp::NTuple{32,Float64}   # cosh(tg0²/(2n+2))
-
-    sh2::NTuple{32,Float64}     # sinh²(tg0²/(2n))
-    shch::NTuple{32,Float64}    # sinh(tg0²/(2n)) · cosh(tg0²/(2n))
-    shp2::NTuple{32,Float64}    # sinh²(tg0²/(2n+2))
-    shchp::NTuple{32,Float64}   # sinh(tg0²/(2n+2)) · cosh(tg0²/(2n+2))
+    sh2::NTuple{32,Float64}
+    shch::NTuple{32,Float64}
+    shp2::NTuple{32,Float64}
+    shchp::NTuple{32,Float64}
 
     gauss_norm_n::Float64
     gauss_norm_np1::Float64
@@ -116,5 +120,5 @@ function _make_pn_quad_entry(n::Int)
     gauss_norm_n = sqtwo / (n * sqpi * gamn)
     gauss_norm_np1 = sqtwo / ((n + 1.0) * sqpi * gamp)
 
-    return PnQuadEntry(sh, ch, shp, chp, sh2, shch, shp2, shchp, gauss_norm_n, gauss_norm_np1)
+    return PnQuadEntry(sh2, shch, shp2, shchp, gauss_norm_n, gauss_norm_np1)
 end

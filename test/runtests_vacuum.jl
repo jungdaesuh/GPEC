@@ -540,6 +540,191 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
             end
             @test ok[]
         end
+
+        @testset "Slim PnQuadEntry and AVX-512 / portable _pn_pair_2007 accuracy" begin
+            # Verify dead sinh/cosh/sinhp/coshp fields are removed (1,024 B saved).
+            @test sizeof(Vacuum.PnQuadEntry) == 1040
+            fnames = fieldnames(Vacuum.PnQuadEntry)
+            @test !(:sinh in fnames) && !(:cosh in fnames) && !(:sinhp in fnames) && !(:coshp in fnames)
+
+            # Target-feature gate covers native, AVX-512 targets, non-AVX-512 targets, and multi-target specs.
+            @test Vacuum._target_supports_avx512f("native")
+            @test Vacuum._target_supports_avx512f("znver5")
+            @test Vacuum._target_supports_avx512f("skylake-avx512")
+            @test Vacuum._target_supports_avx512f("generic,+avx512f,+fma")
+            @test !Vacuum._target_supports_avx512f("generic")
+            @test !Vacuum._target_supports_avx512f("haswell")
+            @test !Vacuum._target_supports_avx512f("generic;znver5")
+            @test !Vacuum._target_supports_avx512f("znver5,-avx512f")
+            @test !Vacuum._target_supports_avx512f("generic,+avx512f")
+
+            # 50-digit mpmath reference values of the Chance 2007 quadrature/recurrence across s in [1+1e-14, 1e6],
+            # explicitly verifying < 1e-15 at cancellation-critical s = 1 + 1e-12 and s = 1 + 1e-8.
+            mp_refs = [
+                (1.0 + 1e-14, 1, 9.99999999999998779e-01, -1.76706034327021049e-08, 1.40512601554119343e-15),
+                (1.0 + 1e-12, 1, 9.99999999999874989e-01, -1.76784552897527302e-07, 1.40637501644314258e-13),
+                (1.0 + 1e-12, 2, 9.99999999999874989e-01, 1.40637501644314258e-13, -2.07187815406798623e-19),
+                (1.0 + 1e-12, 3, 9.99999999999874989e-01, -2.07187815406798623e-19, 4.48688165078190345e-25),
+                (1.0 + 1e-12, 10, 9.99999999999874989e-01, 3.52211366092325347e-57, -2.49628165782783169e-62),
+                (1.0 + 1e-8, 1, 9.99999998750000008e-01, -1.76776694207032099e-05, 1.40624998383635645e-09),
+                (1.0 + 1e-8, 2, 9.99999998750000008e-01, 1.40624998383635645e-09, -2.07160186293779376e-13),
+                (1e2, 1, 3.00917485881992630e-01, -1.05445282031566293e-01, 1.35671737911743112e-01),
+                (1e4, 1, 5.08218743948231216e-02, -2.09093556660859305e-02, 2.91132429425596424e-02),
+                (1e6, 1, 7.15524235992382254e-03, -3.12746302188411218e-03, 4.46611545379039555e-03)
+            ]
+            # Also verify factored ysq = (s - 1)*(s + 1) eliminates s^2 - 1 cancellation at s = 1 + 1e-12 and 1 + 1e-8.
+            let s12 = 1.0 + 1e-12, s8 = 1.0 + 1e-8
+                y12_ref = 1.41427642318101378e-06
+                y8_ref = 1.41421356161120805e-04
+                @test abs(sqrt((s12 - 1.0) * (s12 + 1.0)) - y12_ref) / y12_ref < 1e-15
+                @test abs(sqrt((s8 - 1.0) * (s8 + 1.0)) - y8_ref) / y8_ref < 1e-15
+            end
+            for (s, n, p0_ref, pn_ref, pnp1_ref) in mp_refs
+                pn_cache = Vacuum.get_pn_quad_cache(n)
+                p0_p, _, pn_p, pnp1_p = Vacuum._pn_pair_2007(s, n, pn_cache, Vacuum._PortableBackend())
+                @test abs(p0_p - p0_ref) / abs(p0_ref) < 1e-15
+                @test abs(pn_p - pn_ref) / abs(pn_ref) < 1e-15
+                @test abs(pnp1_p - pnp1_ref) / abs(pnp1_ref) < 1e-15
+
+                if Vacuum._use_avx512f()
+                    p0_a, p1_a, pn_a, pnp1_a = Vacuum._pn_pair_2007(s, n, pn_cache, Vacuum._AVX512Backend())
+                    @test abs(p0_a - p0_ref) / abs(p0_ref) < 1e-15
+                    @test abs(pn_a - pn_ref) / abs(pn_ref) < 1e-15
+                    @test abs(pnp1_a - pnp1_ref) / abs(pnp1_ref) < 1e-15
+                    @test abs(pn_a - pn_p) / abs(pn_p) < 1e-15
+                    @test abs(pnp1_a - pnp1_p) / abs(pnp1_p) < 1e-15
+                    @test isfinite(p1_a)
+                end
+            end
+
+            # Cross-check AVX-512 backend and 8-lane source batching against portable scalar across full s range and n.
+            if Vacuum._use_avx512f()
+                s_samples = [
+                    1.0 + 1e-14, 1.0 + 1e-12, 1.0 + 1e-10, 1.0 + 1e-8, 1.0 + 1e-6, 1.0 + 1e-4, 1.0 + 1e-2, 1.05,
+                    1.06, 1.07, 1.1, 1.5, 2.0, 4.9, 5.1, 5.5,
+                    10.0, 25.0, 1e2, 1e3, 1e4, 1e5, 5e5, 1e6
+                ]
+                for n in (1, 2, 3, 5)
+                    pn_cache = Vacuum.get_pn_quad_cache(n)
+                    for i0 in 1:8:length(s_samples)
+                        sv = ntuple(k -> VecElement(s_samples[i0+k-1]), Val(8))
+                        v0, v1, vn, vp = Vacuum._pn_pair_2007_vec8(sv, n, pn_cache)
+                        for k in 1:8
+                            sk = s_samples[i0+k-1]
+                            r0, r1, rn, rp = Vacuum._pn_pair_2007(sk, n, pn_cache, Vacuum._PortableBackend())
+                            @test abs(v0[k].value - r0) / max(abs(r0), 1e-300) < 1e-15
+                            # Allow 5e-14 across LLVM versions (Julia 1.11 scalar FMA contraction reaches 1.2e-14).
+                            p1_tol = (n == 1 || sk >= 1.05) ? 5e-14 : 1e-15 / (sk - 1.0)
+                            @test abs(v1[k].value - r1) / max(abs(r1), 1e-300) < p1_tol
+                            @test abs(vn[k].value - rn) / max(abs(rn), 1e-300) < 1e-15
+                            @test abs(vp[k].value - rp) / max(abs(rp), 1e-300) < 1e-15
+                        end
+                    end
+                end
+            end
+        end
+
+        @testset "Up-down parity split (V2) and wall_cache isolation" begin
+            _sym_inputs(; mtheta=64, m_modes=-2:4, n_modes=[1], ν_vals=nothing) = begin
+                θ = range(; start=0, length=mtheta, step=2π / mtheta)
+                R = collect(1.7 .+ 0.35 .* cos.(θ .+ 0.15 .* sin.(θ)))
+                Z = collect(0.55 .* sin.(θ))
+                ν = ν_vals === nothing ? zeros(mtheta) : ν_vals
+                return VacuumInput(; x=R, z=Z, ν=ν, mtheta_in=mtheta, nzeta_in=1, m_modes=collect(Int, m_modes), n_modes=collect(Int, n_modes), mtheta=mtheta, nzeta=1)
+            end
+
+            # Symmetric equilibrium: parity path matches general path to < 1e-13 for nowall and walled, compute_Iv false & true,
+            # and even with asymmetric toroidal angle offset ν(θ) (which enters only the mode basis, not the kernel).
+            for (mtheta, ν_mode) in ((64, :zero), (64, :asym_nu), (6, :zero))
+                θ = range(; start=0, length=mtheta, step=2π / mtheta)
+                ν_vals = ν_mode == :zero ? zeros(mtheta) : collect(0.2 .* sin.(θ) .+ 0.07 .* cos.(θ) .+ 0.05)
+                inputs = _sym_inputs(; mtheta=mtheta, m_modes=-2:3, n_modes=[1, 2], ν_vals=ν_vals)
+                p = Vacuum.PlasmaGeometry(inputs)
+                for ws in (nothing, ConformalWall(; standoff_fraction=0.3, equal_arc_wall=true), ModDeeWall(; minor_radius=0.65, center_offset=1.7, elongation=1.5))
+                    w = Vacuum.WallGeometry(inputs, p, ws)
+                    @test Vacuum._is_updown_symmetric_2d(p, w)
+                    for compute_Iv in (false, true)
+                        v_par = Vacuum.VacuumResponse(inputs)
+                        v_gen = Vacuum.VacuumResponse(inputs)
+                        Vacuum._compute_vacuum_response_2d!(v_par, inputs, ws; compute_Iv, threaded=false, _allow_parity=true)
+                        Vacuum._compute_vacuum_response_2d!(v_gen, inputs, ws; compute_Iv, threaded=false, _allow_parity=false)
+                        @test norm(v_par.wv - v_gen.wv) / norm(v_gen.wv) < 1e-13
+                        if compute_Iv
+                            @test norm(v_par.I_v - v_gen.I_v) / norm(v_gen.I_v) < 1e-13
+                        else
+                            @test all(iszero, v_par.I_v)
+                        end
+                    end
+                end
+            end
+
+            # Odd mtheta is rejected by the parity detector.
+            inputs_odd = _sym_inputs(; mtheta=33)
+            p_odd = Vacuum.PlasmaGeometry(inputs_odd)
+            @test !Vacuum._is_updown_symmetric_2d(p_odd, Vacuum.WallGeometry(inputs_odd, p_odd, nothing))
+
+            # Plasma-asymmetric 1e-11 perturbation triggers general-path fallback.
+            inputs_sym = _sym_inputs(; mtheta=48)
+            p_sym = Vacuum.PlasmaGeometry(inputs_sym)
+            w_sym = Vacuum.WallGeometry(inputs_sym, p_sym, ModDeeWall(; minor_radius=0.65, center_offset=1.7, elongation=1.5))
+            @test Vacuum._is_updown_symmetric_2d(p_sym, w_sym)
+            R_scale = max(maximum(abs, p_sym.x), maximum(abs, p_sym.z))
+            p_zpert = Vacuum.PlasmaGeometry(copy(p_sym.x), copy(p_sym.z), copy(p_sym.ν))
+            p_zpert.z[5] += 1e-11 * R_scale
+            @test !Vacuum._is_updown_symmetric_2d(p_zpert, w_sym)
+            p_xpert = Vacuum.PlasmaGeometry(copy(p_sym.x), copy(p_sym.z), copy(p_sym.ν))
+            p_xpert.x[5] += 1e-11 * R_scale
+            @test !Vacuum._is_updown_symmetric_2d(p_xpert, w_sym)
+
+            # Wall-asymmetric 1e-11 perturbation triggers general-path fallback even when plasma is symmetric.
+            Rw_scale = max(maximum(abs, w_sym.x), maximum(abs, w_sym.z))
+            w_zpert = Vacuum.WallGeometry(false, copy(w_sym.x), copy(w_sym.z))
+            w_zpert.z[7] += 1e-11 * Rw_scale
+            @test !Vacuum._is_updown_symmetric_2d(p_sym, w_zpert)
+            w_xpert = Vacuum.WallGeometry(false, copy(w_sym.x), copy(w_sym.z))
+            w_xpert.x[7] += 1e-11 * Rw_scale
+            @test !Vacuum._is_updown_symmetric_2d(p_sym, w_xpert)
+
+            # wall_cache isolation across consecutive symmetric and asymmetric solves sharing one non-conformal wall.
+            ws_mod = ModDeeWall(; minor_radius=0.65, center_offset=1.7, elongation=1.5, equal_arc_wall=false)
+            inputs_asym = VacuumInput(;
+                x=copy(inputs_sym.x),
+                z=inputs_sym.z .+ 0.05 .* cos.(range(; start=0, length=48, step=2π / 48)),
+                ν=zeros(48), mtheta_in=48, nzeta_in=1, m_modes=collect(-2:4), n_modes=[1], mtheta=48, nzeta=1
+            )
+            @test !Vacuum._is_updown_symmetric_2d(Vacuum.PlasmaGeometry(inputs_asym), w_sym)
+
+            ref_sym = compute_vacuum_response(inputs_sym, ws_mod; compute_Iv=true)
+            ref_asym = compute_vacuum_response(inputs_asym, ws_mod; compute_Iv=true)
+            wcache = Vacuum._WallMatrixCache()
+
+            c1 = compute_vacuum_response(inputs_sym, ws_mod; compute_Iv=true, wall_cache=wcache)
+            @test haskey(wcache.parity_blocks, 1)
+            @test isempty(wcache.blocks)
+            @test norm(c1.wv - ref_sym.wv) / norm(ref_sym.wv) < 1e-14
+            @test norm(c1.I_v - ref_sym.I_v) / norm(ref_sym.I_v) < 1e-14
+
+            # Asymmetric solve on the same wall contour populates full `blocks` without clobbering `parity_blocks`.
+            c2 = compute_vacuum_response(inputs_asym, ws_mod; compute_Iv=true, wall_cache=wcache)
+            @test haskey(wcache.parity_blocks, 1)
+            @test haskey(wcache.blocks, 1)
+            @test norm(c2.wv - ref_asym.wv) / norm(ref_asym.wv) < 1e-14
+            @test norm(c2.I_v - ref_asym.I_v) / norm(ref_asym.I_v) < 1e-14
+
+            # Alternating back to symmetric and asymmetric reuses each isolated cache entry cleanly.
+            c3 = compute_vacuum_response(inputs_sym, ws_mod; compute_Iv=true, wall_cache=wcache)
+            c4 = compute_vacuum_response(inputs_asym, ws_mod; compute_Iv=true, wall_cache=wcache)
+            @test norm(c3.wv - ref_sym.wv) / norm(ref_sym.wv) < 1e-14
+            @test norm(c4.wv - ref_asym.wv) / norm(ref_asym.wv) < 1e-14
+
+            # Changing the wall contour clears both full and parity cache dictionaries.
+            ws_mod2 = ModDeeWall(; minor_radius=0.72, center_offset=1.7, elongation=1.5, equal_arc_wall=false)
+            ref_sym2 = compute_vacuum_response(inputs_sym, ws_mod2; compute_Iv=false)
+            c5 = compute_vacuum_response(inputs_sym, ws_mod2; compute_Iv=false, wall_cache=wcache)
+            @test isempty(wcache.blocks)
+            @test haskey(wcache.parity_blocks, 1)
+            @test norm(c5.wv - ref_sym2.wv) / norm(ref_sym2.wv) < 1e-14
+        end
     end
 
     # 3D vacuum: nzeta > 1, full (m,n) coupling, PlasmaGeometry3D, WallGeometry3D
@@ -1202,6 +1387,85 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
             @test isapprox(patch_out[2, 2, 1], 6.0)
             @test all(isfinite, patch_out)
             @test size(patch_out) == (3, 3, 3)
+        end
+
+        @testset "Kernel3D far-field SIMD parity and boundary cases (V3)" begin
+            ox, oy, oz = 1.5, -0.3, 0.25
+            dθdζ = 0.0125
+            np_fp = 16
+            nfp = 3
+            npts = np_fp * nfp
+
+            # Deterministic general source points plus boundary cases in period 0:
+            # col 1: r2 == 0.0 (exact coincidence) with Inf normal
+            # col 2: r2 == prevfloat(1e-30) (just below cutoff -> 0)
+            # col 3: r2 == 1e-30 (exact cutoff boundary -> active: rinv = 1e15)
+            # col 4: r2 == 2e-30 (near-coincident active)
+            # col 5: r2 == 1e-20 (close active)
+            rx = [ox + 0.2 + 0.05 * i for i in 1:npts]
+            ry = [oy - 0.15 + 0.03 * cos(i) for i in 1:npts]
+            rz = [oz + 0.1 + 0.04 * sin(i) for i in 1:npts]
+            nx = [0.6 * cos(0.3 * i) for i in 1:npts]
+            ny = [0.6 * sin(0.3 * i) for i in 1:npts]
+            nz = [0.5 for i in 1:npts]
+
+            rx[1] = ox; ry[1] = oy; rz[1] = oz; nx[1] = Inf
+            rx[2] = ox + 4e-16; ry[2] = oy; rz[2] = oz
+            rx[3] = ox + 1e-15; ry[3] = oy; rz[3] = oz; nx[3] = 1.0; ny[3] = 0.0; nz[3] = 0.0
+            rx[4] = ox + sqrt(2e-30); ry[4] = oy; rz[4] = oz; nx[4] = -1.0; ny[4] = 0.0; nz[4] = 0.0
+            rx[5] = ox + 1e-10; ry[5] = oy; rz[5] = oz; nx[5] = 0.5; ny[5] = 0.0; nz[5] = 0.0
+
+            for (T, phases) in ((Float64, [1.0, -1.0, 1.0]), (ComplexF64, ComplexF64[cis(-2π * d / nfp) for d in 0:(nfp-1)]))
+                for pop_g in (true, false)
+                    rd_simd = zeros(T, np_fp)
+                    rs_simd = zeros(T, np_fp)
+                    Vacuum._accumulate_3d_far_field!(rd_simd, rs_simd, pop_g, ox, oy, oz, rx, ry, rz, nx, ny, nz, phases, dθdζ, nfp, np_fp)
+
+                    rd_ref = zeros(T, np_fp)
+                    rs_ref = zeros(T, np_fp)
+                    for idx_src in 1:npts
+                        fs, fd = Vacuum.laplace_kernel(ox, oy, oz, rx[idx_src], ry[idx_src], rz[idx_src], nx[idx_src], ny[idx_src], nz[idx_src])
+                        d, idx_col = fldmod1(idx_src, np_fp)
+                        pop_g && (rs_ref[idx_col] += phases[d] * (fs * dθdζ))
+                        rd_ref[idx_col] += phases[d] * (fd * dθdζ)
+                    end
+
+                    @test all(isfinite, rd_simd)
+                    @test norm(rd_simd - rd_ref) / norm(rd_ref) < 1e-14
+                    if pop_g
+                        @test all(isfinite, rs_simd)
+                        @test norm(rs_simd - rs_ref) / norm(rs_ref) < 1e-14
+                    else
+                        @test all(iszero, rs_simd)
+                    end
+                end
+            end
+
+            # Verify exact isolated single-period boundary values for r2 = 0.0, just below 1e-30, and exact r2 == 1e-30.
+            rd1 = zeros(Float64, 4); rs1 = zeros(Float64, 4)
+            bx = [0.0, prevfloat(1e-15), 1e-15, 1.0]
+            by = zeros(4)
+            bz = zeros(4)
+            bnx = [NaN, 1.0, 1.0, 1.0]; bny = zeros(4); bnz = zeros(4)
+            Vacuum._accumulate_3d_far_field!(rd1, rs1, true, 0.0, 0.0, 0.0, bx, by, bz, bnx, bny, bnz, [1.0], 1.0, 1, 4)
+            @test rs1[1] == 0.0 && rd1[1] == 0.0       # r2 == 0.0 (even with nx == NaN)
+            @test rs1[2] == 0.0 && rd1[2] == 0.0       # r2 == prevfloat(1e-15)^2 < 1e-30
+            @test isapprox(rs1[3], 1e15; rtol=1e-14)   # r2 == 1e-30 exact active boundary
+            @test isapprox(rd1[3], -1e30; rtol=1e-14)
+            @test isapprox(rs1[4], 1.0; rtol=1e-15) && isapprox(rd1[4], -1.0; rtol=1e-15)
+
+            # Verify NaN propagation through coordinate NaN and active-point normal NaN (no @fastmath swallowing).
+            rd_nan = zeros(Float64, 3); rs_nan = zeros(Float64, 3)
+            nx_nan = [1.0, NaN, 1.0]
+            rx_nan = [NaN, ox + 1.0, ox + 2.0]
+            Vacuum._accumulate_3d_far_field!(rd_nan, rs_nan, true, ox, oy, oz, rx_nan, zeros(3), zeros(3), nx_nan, zeros(3), zeros(3), [1.0], 1.0, 1, 3)
+            @test isnan(rs_nan[1]) && isnan(rd_nan[1])
+            @test isfinite(rs_nan[2]) && isnan(rd_nan[2])
+            @test isfinite(rs_nan[3]) && isfinite(rd_nan[3])
+
+            rd_onan = zeros(ComplexF64, 2); rs_onan = zeros(ComplexF64, 2)
+            Vacuum._accumulate_3d_far_field!(rd_onan, rs_onan, true, NaN, oy, oz, [1.0, 2.0], zeros(2), zeros(2), ones(2), zeros(2), zeros(2), ComplexF64[1.0 + 0.0im], 1.0, 1, 2)
+            @test all(isnan, rs_onan) && all(isnan, rd_onan)
         end
     end
 

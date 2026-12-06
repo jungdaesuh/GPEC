@@ -23,6 +23,8 @@ export compute_vacuum_response, compute_vacuum_response!
 export extract_plasma_surface_at_psi
 export PlasmaGeometry
 
+__init__() = (_RUNTIME_AVX512F[] = _detect_avx512f())
+
 # Relative anti-Hermitian residual above which we warn that the vacuum grid should be refined.
 const _HERMITICITY_WARN_TOL = 1e-4
 
@@ -54,7 +56,19 @@ end
 
 Per-call cache of the wall–wall kernel block keyed by toroidal mode. Reuse is allowed only for a
 non-conformal wall whose coordinates exactly match the cached contour; conformal walls scale with
-the plasma surface and are never cached.
+the plasma surface and are never cached. Full-matrix and parity-reduced blocks live in separate
+dictionaries so alternating symmetric and asymmetric solves never cross-contaminate.
+
+## Fields
+
+  - `lock::Threads.SpinLock`: Guard for concurrent cache lookups and updates
+  - `valid::Bool`: Whether cached coordinates and blocks are populated
+  - `x::Vector{Float64}`: Cached wall R-coordinates
+  - `z::Vector{Float64}`: Cached wall Z-coordinates
+  - `blocks::Dict{Int,Matrix{Float64}}`: Full `mtheta × mtheta` wall–wall blocks keyed by toroidal mode `n`
+  - `order::Vector{Int}`: FIFO eviction queue for `blocks`
+  - `parity_blocks::Dict{Int,Tuple{Matrix{Float64},Matrix{Float64}}}`: Even/odd parity wall–wall block pairs keyed by `n`
+  - `parity_order::Vector{Int}`: FIFO eviction queue for `parity_blocks`
 """
 mutable struct _WallMatrixCache
     lock::Threads.SpinLock
@@ -63,10 +77,14 @@ mutable struct _WallMatrixCache
     z::Vector{Float64}
     blocks::Dict{Int,Matrix{Float64}}
     order::Vector{Int}
+    parity_blocks::Dict{Int,Tuple{Matrix{Float64},Matrix{Float64}}}
+    parity_order::Vector{Int}
 end
 
 _WallMatrixCache() = _WallMatrixCache(
-    Threads.SpinLock(), false, Float64[], Float64[], Dict{Int,Matrix{Float64}}(), Int[]
+    Threads.SpinLock(), false, Float64[], Float64[],
+    Dict{Int,Matrix{Float64}}(), Int[],
+    Dict{Int,Tuple{Matrix{Float64},Matrix{Float64}}}(), Int[]
 )
 
 function _wall_wall_block!(
@@ -104,6 +122,8 @@ function _wall_wall_block!(
             cache.z = copy(wall.z)
             empty!(cache.blocks)
             empty!(cache.order)
+            empty!(cache.parity_blocks)
+            empty!(cache.parity_order)
             cache.valid = true
         end
         if !haskey(cache.blocks, n)
@@ -114,6 +134,269 @@ function _wall_wall_block!(
             push!(cache.order, n)
         end
         cache.blocks[n] = block
+    end
+    return nothing
+end
+
+function _wall_wall_block_parity!(
+    D_plus::AbstractMatrix{Float64},
+    D_minus::AbstractMatrix{Float64},
+    S_plus::AbstractMatrix{Float64},
+    S_minus::AbstractMatrix{Float64},
+    wall::WallGeometry,
+    wall_settings::Union{Nothing,WallSettings},
+    n::Int,
+    n_plus::Int,
+    n_minus::Int,
+    cache::Union{Nothing,_WallMatrixCache},
+    threaded::Bool
+)
+    D_ww_p = view(D_plus, (n_plus+1):(2n_plus), (n_plus+1):(2n_plus))
+    D_ww_m = view(D_minus, (n_minus+1):(2n_minus), (n_minus+1):(2n_minus))
+    if cache === nothing || wall_settings isa ConformalWall
+        _compute_2D_kernel_matrices_parity!(D_ww_p, D_ww_m, S_plus, S_minus, wall, n; populate_greenfunction=false, is_wall=true, residue=0.0, threaded)
+        return nothing
+    end
+
+    cached = nothing
+    @lock cache.lock begin
+        if cache.valid && cache.x == wall.x && cache.z == wall.z
+            cached = get(cache.parity_blocks, n, nothing)
+        end
+    end
+    if cached !== nothing
+        copyto!(D_ww_p, cached[1])
+        copyto!(D_ww_m, cached[2])
+        return nothing
+    end
+
+    _compute_2D_kernel_matrices_parity!(D_ww_p, D_ww_m, S_plus, S_minus, wall, n; populate_greenfunction=false, is_wall=true, residue=0.0, threaded)
+    pair = (copy(D_ww_p), copy(D_ww_m))
+    @lock cache.lock begin
+        if !cache.valid || cache.x != wall.x || cache.z != wall.z
+            cache.x = copy(wall.x)
+            cache.z = copy(wall.z)
+            empty!(cache.blocks)
+            empty!(cache.order)
+            empty!(cache.parity_blocks)
+            empty!(cache.parity_order)
+            cache.valid = true
+        end
+        if !haskey(cache.parity_blocks, n)
+            while length(cache.parity_blocks) >= MAX_CACHE_ENTRIES && !isempty(cache.parity_order)
+                old = popfirst!(cache.parity_order)
+                delete!(cache.parity_blocks, old)
+            end
+            push!(cache.parity_order, n)
+        end
+        cache.parity_blocks[n] = pair
+    end
+    return nothing
+end
+
+const _UPDOWN_SYM_RTOL = 1e-12
+
+# Verify exact up-down symmetry of a closed contour on θ_i = (i-1)*2π/mtheta (θ_0 == 0, even mtheta):
+# R even, Z odd, dR/dθ odd, dZ/dθ even within <= 1e-12 * R_scale.
+function _is_updown_symmetric_contour(x::AbstractVector{Float64}, z::AbstractVector{Float64})::Bool
+    mtheta = length(x)
+    (mtheta >= 4 && iseven(mtheta) && length(z) == mtheta) || return false
+    theta_grid = range(; start=0, length=mtheta, step=2π / mtheta)
+    first(theta_grid) == 0.0 || return false
+
+    R_scale = 0.0
+    @inbounds for i in 1:mtheta
+        xi = x[i]
+        zi = z[i]
+        (isfinite(xi) && isfinite(zi)) || return false
+        R_scale = max(R_scale, abs(xi), abs(zi))
+    end
+    R_scale > 0.0 || return false
+
+    tol = _UPDOWN_SYM_RTOL * R_scale
+    h = mtheta ÷ 2
+    @inbounds (abs(z[1]) <= tol && abs(z[h+1]) <= tol) || return false
+    @inbounds for i in 2:h
+        ir = mtheta + 2 - i
+        (abs(x[ir] - x[i]) <= tol && abs(z[ir] + z[i]) <= tol) || return false
+    end
+
+    spline_x = cubic_interp(theta_grid, x; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+    spline_z = cubic_interp(theta_grid, z; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+    dx = Vector{Float64}(undef, mtheta)
+    dz = Vector{Float64}(undef, mtheta)
+    deriv1(spline_x)(dx, theta_grid)
+    deriv1(spline_z)(dz, theta_grid)
+
+    @inbounds (abs(dx[1]) <= tol && abs(dx[h+1]) <= tol) || return false
+    @inbounds for i in 2:h
+        ir = mtheta + 2 - i
+        (abs(dx[ir] + dx[i]) <= tol && abs(dz[ir] - dz[i]) <= tol) || return false
+    end
+    return true
+end
+
+function _is_updown_symmetric_2d(plasma::PlasmaGeometry, wall::WallGeometry)::Bool
+    _is_updown_symmetric_contour(plasma.x, plasma.z) || return false
+    wall.nowall && return true
+    length(wall.x) == length(plasma.x) || return false
+    return _is_updown_symmetric_contour(wall.x, wall.z)
+end
+
+function _project_basis_parity!(
+    basis_plus::AbstractMatrix{Float64},
+    basis_minus::AbstractMatrix{Float64},
+    ft_basis::AbstractMatrix{ComplexF64},
+    mtheta::Int,
+    h::Int
+)
+    mpert = size(ft_basis, 1)
+    n_plus = h + 1
+    @inbounds for m in 1:mpert
+        c1 = conj(ft_basis[m, 1])
+        basis_plus[1, m] = real(c1)
+        basis_plus[1, mpert+m] = imag(c1)
+        ch = conj(ft_basis[m, n_plus])
+        basis_plus[n_plus, m] = real(ch)
+        basis_plus[n_plus, mpert+m] = imag(ch)
+        for i in 2:h
+            ir = mtheta + 2 - i
+            ci = conj(ft_basis[m, i])
+            cir = conj(ft_basis[m, ir])
+            basis_plus[i, m] = _PARITY_INV_SQRT2 * (real(ci) + real(cir))
+            basis_plus[i, mpert+m] = _PARITY_INV_SQRT2 * (imag(ci) + imag(cir))
+            basis_minus[i-1, m] = _PARITY_INV_SQRT2 * (real(ci) - real(cir))
+            basis_minus[i-1, mpert+m] = _PARITY_INV_SQRT2 * (imag(ci) - imag(cir))
+        end
+    end
+    return nothing
+end
+
+function _unsplit_parity!(
+    dest::AbstractMatrix{ComplexF64},
+    sol_plus::AbstractMatrix{Float64},
+    sol_minus::AbstractMatrix{Float64},
+    mtheta::Int,
+    h::Int
+)
+    mpert = size(dest, 2)
+    n_plus = h + 1
+    @inbounds for m in 1:mpert
+        dest[1, m] = complex(sol_plus[1, m], sol_plus[1, mpert+m])
+        dest[n_plus, m] = complex(sol_plus[n_plus, m], sol_plus[n_plus, mpert+m])
+        for i in 2:h
+            ir = mtheta + 2 - i
+            re_p = sol_plus[i, m]
+            re_m = sol_minus[i-1, m]
+            im_p = sol_plus[i, mpert+m]
+            im_m = sol_minus[i-1, mpert+m]
+            dest[i, m] = complex(_PARITY_INV_SQRT2 * (re_p + re_m), _PARITY_INV_SQRT2 * (im_p + im_m))
+            dest[ir, m] = complex(_PARITY_INV_SQRT2 * (re_p - re_m), _PARITY_INV_SQRT2 * (im_p - im_m))
+        end
+    end
+    return dest
+end
+
+@with_pool pool function _compute_vacuum_response_2d_parity!(
+    vac_data::VacuumResponse,
+    inputs::VacuumInput,
+    plasma_surf::PlasmaGeometry,
+    wall::WallGeometry,
+    wall_settings::Union{Nothing,WallSettings},
+    mpert::Int,
+    mlow::Int;
+    compute_Iv::Bool=false,
+    threaded::Bool=true,
+    wall_cache::Union{Nothing,_WallMatrixCache}=nothing
+)
+    num_points_surf = inputs.mtheta
+    h = num_points_surf ÷ 2
+    n_plus = h + 1
+    n_minus = h - 1
+    nb = wall.nowall ? 1 : 2
+    n_tot_p = nb * n_plus
+    n_tot_m = nb * n_minus
+
+    for (idx_n, n) in enumerate(inputs.n_modes)
+        checkpoint!(pool)
+        ft = FourierTransform(num_points_surf, mpert, mlow; n=n, ζ=(-plasma_surf.ν))
+        block_idx = ((idx_n-1)*mpert+1):(idx_n*mpert)
+        wv_block = @view vac_data.wv[block_idx, block_idx]
+
+        D_plus = zeros!(pool, Float64, n_tot_p, n_tot_p)
+        D_minus = zeros!(pool, Float64, n_tot_m, n_tot_m)
+        S_plus = zeros!(pool, Float64, n_plus, n_plus)
+        S_minus = zeros!(pool, Float64, n_minus, n_minus)
+        basis_plus = zeros!(pool, Float64, n_plus, 2 * mpert)
+        basis_minus = zeros!(pool, Float64, n_minus, 2 * mpert)
+        rhs_plus = zeros!(pool, Float64, n_tot_p, 2 * mpert)
+        rhs_minus = zeros!(pool, Float64, n_tot_m, 2 * mpert)
+        grre_plasma = zeros!(pool, ComplexF64, num_points_surf, mpert)
+
+        _project_basis_parity!(basis_plus, basis_minus, ft.basis, num_points_surf, h)
+
+        # Plasma–Plasma block
+        _compute_2D_kernel_matrices_parity!(
+            view(D_plus, 1:n_plus, 1:n_plus), view(D_minus, 1:n_minus, 1:n_minus),
+            S_plus, S_minus, plasma_surf, n;
+            populate_greenfunction=true, is_wall=false, residue=2.0, threaded
+        )
+        mul!(view(rhs_plus, 1:n_plus, :), S_plus, basis_plus)
+        mul!(view(rhs_minus, 1:n_minus, :), S_minus, basis_minus)
+
+        if !wall.nowall
+            # Plasma–Wall and Wall–Plasma blocks
+            _compute_2D_cross_blocks_parity!(D_plus, D_minus, S_plus, S_minus, plasma_surf, wall, n; threaded)
+            mul!(view(rhs_plus, (n_plus+1):n_tot_p, :), S_plus, basis_plus)
+            mul!(view(rhs_minus, (n_minus+1):n_tot_m, :), S_minus, basis_minus)
+            # Wall–Wall block with parity-isolated cache
+            _wall_wall_block_parity!(D_plus, D_minus, S_plus, S_minus, wall, wall_settings, n, n_plus, n_minus, wall_cache, threaded)
+        end
+
+        if compute_Iv
+            rhs_plus_int = similar!(pool, rhs_plus)
+            copyto!(rhs_plus_int, rhs_plus)
+            rhs_minus_int = similar!(pool, rhs_minus)
+            copyto!(rhs_minus_int, rhs_minus)
+
+            # Solve even and odd interior blocks sequentially so only one half-size copy lives at a time.
+            checkpoint!(pool)
+            D_plus_int = similar!(pool, D_plus)
+            copyto!(D_plus_int, D_plus)
+            @inbounds for i in 1:n_tot_p
+                D_plus_int[i, i] -= 2.0
+            end
+            ldiv!(lu!(D_plus), rhs_plus)
+            ldiv!(lu!(D_plus_int), rhs_plus_int)
+            rewind!(pool)
+
+            checkpoint!(pool)
+            D_minus_int = similar!(pool, D_minus)
+            copyto!(D_minus_int, D_minus)
+            @inbounds for i in 1:n_tot_m
+                D_minus_int[i, i] -= 2.0
+            end
+            ldiv!(lu!(D_minus), rhs_minus)
+            ldiv!(lu!(D_minus_int), rhs_minus_int)
+            rewind!(pool)
+
+            _unsplit_parity!(grre_plasma, view(rhs_plus, 1:n_plus, :), view(rhs_minus, 1:n_minus, :), num_points_surf, h)
+            grri_plasma = similar!(pool, grre_plasma)
+            _unsplit_parity!(grri_plasma, view(rhs_plus_int, 1:n_plus, :), view(rhs_minus_int, 1:n_minus, :), num_points_surf, h)
+            grri_plasma .= grre_plasma .- grri_plasma
+
+            I_v_block = @view vac_data.I_v[block_idx, block_idx]
+            mul!(I_v_block, ft.basis, grri_plasma)
+            I_v_block ./= num_points_surf
+        else
+            ldiv!(lu!(D_plus), rhs_plus)
+            ldiv!(lu!(D_minus), rhs_minus)
+            _unsplit_parity!(grre_plasma, view(rhs_plus, 1:n_plus, :), view(rhs_minus, 1:n_minus, :), num_points_surf, h)
+        end
+
+        mul!(wv_block, ft.basis, grre_plasma)
+        wv_block .*= 4π^2 / num_points_surf
+        rewind!(pool)
     end
     return nothing
 end
@@ -130,7 +413,8 @@ end
     wall_settings::Union{Nothing,WallSettings};
     compute_Iv::Bool=false,
     threaded::Bool=true,
-    wall_cache::Union{Nothing,_WallMatrixCache}=nothing
+    wall_cache::Union{Nothing,_WallMatrixCache}=nothing,
+    _allow_parity::Bool=true
 )
 
     mpert = length(inputs.m_modes)
@@ -146,78 +430,82 @@ end
     plasma_surf = PlasmaGeometry(inputs)
     wall = WallGeometry(inputs, plasma_surf, wall_settings)
 
-    # Loop over all decoupled toroidal modes
-    for (idx_n, n) in enumerate(inputs.n_modes)
-        # On the ϕ = 0 plane, each point sits at ζ = ϕ - ν = -ν
-        ft = FourierTransform(inputs.mtheta, mpert, mlow; n=n, ζ=(-plasma_surf.ν))
+    if _allow_parity && _is_updown_symmetric_2d(plasma_surf, wall)
+        _compute_vacuum_response_2d_parity!(vac_data, inputs, plasma_surf, wall, wall_settings, mpert, mlow; compute_Iv, threaded, wall_cache)
+    else
+        # Loop over all decoupled toroidal modes
+        for (idx_n, n) in enumerate(inputs.n_modes)
+            # On the ϕ = 0 plane, each point sits at ζ = ϕ - ν = -ν
+            ft = FourierTransform(inputs.mtheta, mpert, mlow; n=n, ζ=(-plasma_surf.ν))
 
-        # Diagonal block of wv (and I_v when requested)
-        block_idx = ((idx_n-1)*mpert+1):(idx_n*mpert)
-        wv_block = @view vac_data.wv[block_idx, block_idx]
+            # Diagonal block of wv (and I_v when requested)
+            block_idx = ((idx_n-1)*mpert+1):(idx_n*mpert)
+            wv_block = @view vac_data.wv[block_idx, block_idx]
 
-        # Active rows for computation (plasma only if no wall, plasma+wall if wall present)
-        num_points_total = wall.nowall ? num_points_surf : 2 * num_points_surf
+            # Active rows for computation (plasma only if no wall, plasma+wall if wall present)
+            num_points_total = wall.nowall ? num_points_surf : 2 * num_points_surf
 
-        grad_green = zeros!(pool, num_points_total, num_points_total)
-        green_temp = zeros!(pool, num_points_surf, num_points_surf)
-        grre = zeros!(pool, ComplexF64, num_points_total, mpert)
-        basis_real = zeros!(pool, Float64, num_points_surf, 2 * mpert)
-        rhs_real = zeros!(pool, Float64, num_points_total, 2 * mpert)
-        @views begin
-            basis_real[:, 1:mpert] .= real.(ft.basis')
-            basis_real[:, (mpert+1):(2mpert)] .= imag.(ft.basis')
-        end
-
-        # Plasma–Plasma block
-        compute_2D_kernel_matrices!(grad_green, green_temp, plasma_surf, plasma_surf, n; threaded)
-
-        # Project plasma observer onto source basis exp(i*(mθ - nζ)) with a real BLAS product
-        mul!(view(rhs_real, 1:num_points_surf, :), green_temp, basis_real)
-
-        if !wall.nowall
-            # Plasma–Wall and Wall–Plasma blocks, fused so each geometric pair is evaluated once
-            _compute_2D_cross_blocks!(grad_green, green_temp, plasma_surf, wall, n; threaded)
-            # Wall–Wall block; reuse it when the contour is unchanged and not a conformal wall
-            _wall_wall_block!(grad_green, green_temp, wall, wall_settings, n, num_points_surf, wall_cache, threaded)
-            # Project wall observer onto source basis exp(i*(mθ - nζ))
-            mul!(view(rhs_real, (num_points_surf+1):num_points_total, :), green_temp, basis_real)
-        end
-
-        if compute_Iv
-            # Copy RHS before exterior solve overwrites it; keep a kernel copy for interior
-            rhs_real_int = similar!(pool, rhs_real)
-            rhs_real_int .= rhs_real
-            grad_green_interior = similar!(pool, grad_green)
-            grad_green_interior .= grad_green
-
-            # Exterior operator D_ext = 2I + 𝒦 (Chance 1997 eq. 89), normals out of the vacuum so δB·n = -b. Green's identity has
-            # -𝒢·b on the right and the solve uses +𝒢·b, so grre = -(2π)²χ^(vo); (2π)² from GPEC's Jacobian in turns. Overwrites the block.
-            ldiv!(lu!(grad_green), rhs_real)
-
-            # Interior: same 𝒦 and right-hand side, diagonal lowered by the double-layer jump 2I, so grri = -(2π)²χ^(vi).
-            for i in 1:num_points_total
-                grad_green_interior[i, i] -= 2.0
+            grad_green = zeros!(pool, num_points_total, num_points_total)
+            green_temp = zeros!(pool, num_points_surf, num_points_surf)
+            grre = zeros!(pool, ComplexF64, num_points_total, mpert)
+            basis_real = zeros!(pool, Float64, num_points_surf, 2 * mpert)
+            rhs_real = zeros!(pool, Float64, num_points_total, 2 * mpert)
+            @views begin
+                basis_real[:, 1:mpert] .= real.(ft.basis')
+                basis_real[:, (mpert+1):(2mpert)] .= imag.(ft.basis')
             end
-            ldiv!(lu!(grad_green_interior), rhs_real_int)
 
-            _unsplit!(grre, rhs_real)
-            grri = similar!(pool, grre)
-            _unsplit!(grri, rhs_real_int)
+            # Plasma–Plasma block
+            compute_2D_kernel_matrices!(grad_green, green_temp, plasma_surf, plasma_surf, n; threaded)
 
-            # Surface-current matrix, Park 2007 eq. 21b: μ₀I^v = χ^(vi) - χ^(vo), so grre - grri = (2π)²μ₀I^v
-            g_diff = @view grri[1:num_points_surf, :]
-            g_diff .= @view(grre[1:num_points_surf, :]) .- g_diff
-            I_v_block = @view vac_data.I_v[block_idx, block_idx]
-            mul!(I_v_block, ft.basis, g_diff)
-            I_v_block ./= num_points_surf
-        else
-            ldiv!(lu!(grad_green), rhs_real)
-            _unsplit!(grre, rhs_real)
+            # Project plasma observer onto source basis exp(i*(mθ - nζ)) with a real BLAS product
+            mul!(view(rhs_real, 1:num_points_surf, :), green_temp, basis_real)
+
+            if !wall.nowall
+                # Plasma–Wall and Wall–Plasma blocks, fused so each geometric pair is evaluated once
+                _compute_2D_cross_blocks!(grad_green, green_temp, plasma_surf, wall, n; threaded)
+                # Wall–Wall block; reuse it when the contour is unchanged and not a conformal wall
+                _wall_wall_block!(grad_green, green_temp, wall, wall_settings, n, num_points_surf, wall_cache, threaded)
+                # Project wall observer onto source basis exp(i*(mθ - nζ))
+                mul!(view(rhs_real, (num_points_surf+1):num_points_total, :), green_temp, basis_real)
+            end
+
+            if compute_Iv
+                # Copy RHS before exterior solve overwrites it; keep a kernel copy for interior
+                rhs_real_int = similar!(pool, rhs_real)
+                rhs_real_int .= rhs_real
+                grad_green_interior = similar!(pool, grad_green)
+                grad_green_interior .= grad_green
+
+                # Exterior operator D_ext = 2I + 𝒦 (Chance 1997 eq. 89), normals out of the vacuum so δB·n = -b. Green's identity has
+                # -𝒢·b on the right and the solve uses +𝒢·b, so grre = -(2π)²χ^(vo); (2π)² from GPEC's Jacobian in turns. Overwrites the block.
+                ldiv!(lu!(grad_green), rhs_real)
+
+                # Interior: same 𝒦 and right-hand side, diagonal lowered by the double-layer jump 2I, so grri = -(2π)²χ^(vi).
+                for i in 1:num_points_total
+                    grad_green_interior[i, i] -= 2.0
+                end
+                ldiv!(lu!(grad_green_interior), rhs_real_int)
+
+                _unsplit!(grre, rhs_real)
+                grri = similar!(pool, grre)
+                _unsplit!(grri, rhs_real_int)
+
+                # Surface-current matrix, Park 2007 eq. 21b: μ₀I^v = χ^(vi) - χ^(vo), so grre - grri = (2π)²μ₀I^v
+                g_diff = @view grri[1:num_points_surf, :]
+                g_diff .= @view(grre[1:num_points_surf, :]) .- g_diff
+                I_v_block = @view vac_data.I_v[block_idx, block_idx]
+                mul!(I_v_block, ft.basis, g_diff)
+                I_v_block ./= num_points_surf
+            else
+                ldiv!(lu!(grad_green), rhs_real)
+                _unsplit!(grre, rhs_real)
+            end
+
+            # Project exterior kernel onto observer basis exp(-i*(mθ - nζ)) and scale to get the response matrix
+            mul!(wv_block, ft.basis, @view(grre[1:num_points_surf, :]))
+            wv_block .*= 4π^2 / num_points_surf
         end
-
-        # Project exterior kernel onto observer basis exp(-i*(mθ - nζ)) and scale to get the response matrix
-        mul!(wv_block, ft.basis, @view(grre[1:num_points_surf, :]))
-        wv_block .*= 4π^2 / num_points_surf
     end
 
     # Remove any non-Hermitian residual from Hermitian matrices due to discretization
