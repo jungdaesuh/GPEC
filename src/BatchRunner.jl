@@ -429,6 +429,17 @@ function _resolve_gcthreads(
     return s
 end
 
+# Resolve optional custom sysimage path: nothing -> omitted; otherwise must name an existing file.
+function _resolve_sysimage(sysimage::Union{Nothing,AbstractString})::Union{Nothing,String}
+    sysimage === nothing && return nothing
+    s = strip(String(sysimage))
+    isempty(s) && throw(ArgumentError("sysimage must not be empty"))
+    path = _canonical_path(s)
+    isdir(path) && throw(ArgumentError("sysimage must be a file, not a directory: $(repr(s))"))
+    isfile(path) || throw(ArgumentError("sysimage file not found: $(repr(s))"))
+    return path
+end
+
 # The worker driver is generated once per run. Keeping it in a file avoids all shell quoting
 # and lets the worker read task payloads from per-request TOML files.
 const _WORKER_SCRIPT = raw"""
@@ -984,10 +995,12 @@ function _worker_cmd(
     script_path::AbstractString,
     token::String,
     slots_per_worker::Int=1,
-    gcthreads::Union{Nothing,AbstractString}=nothing
+    gcthreads::Union{Nothing,AbstractString}=nothing,
+    sysimage::Union{Nothing,AbstractString}=nothing
 )::Vector{String}
-    cmd = String[julia_exe, "--startup-file=no", "--project=$(project)",
-        "-t", string(threads_per_worker)]
+    cmd = String[julia_exe, "--startup-file=no"]
+    sysimage === nothing || push!(cmd, "--sysimage=$(sysimage)")
+    append!(cmd, String["--project=$(project)", "-t", string(threads_per_worker)])
     heap_size_hint === nothing || push!(cmd, "--heap-size-hint=$(heap_size_hint)")
     gcthreads === nothing || push!(cmd, "--gcthreads=$(gcthreads)")
     append!(cmd, String[script_path, string(wid),
@@ -1032,6 +1045,7 @@ function _start_worker(
     heap_size_hint::Union{Nothing,AbstractString},
     slots_per_worker::Int,
     gcthreads::Union{Nothing,AbstractString},
+    sysimage::Union{Nothing,AbstractString},
     load_paths::AbstractVector{<:AbstractString},
     script_path::AbstractString,
     ipc_dir::AbstractString,
@@ -1051,7 +1065,7 @@ function _start_worker(
 
     cmd = _worker_cmd(wid, julia_exe, project, threads_per_worker, blas_threads,
         blas_pkg, blas_lib, extra_pkgs, heap_size_hint, script_path, token,
-        slots_per_worker, gcthreads)
+        slots_per_worker, gcthreads, sysimage)
     env = _worker_env(ENV, threads_per_worker, blas_threads, load_paths)
 
     local proc
@@ -1194,11 +1208,15 @@ starting up) are killed and reaped before the function returns.
 
 `blas_pkg` (for example `"AOCL"` or `"MKL"`) is loaded before GPEC in each worker and
 verified with `Utilities.verify_blas_abi`; `blas_lib` is forwarded via
-`Utilities.configure_blas!`. Pass at most one of the two. `extra_pkgs` names optional
-packages (for example `["IMASdd"]`)
-to load inside each worker after GPEC. `load_paths` are inserted into `JULIA_LOAD_PATH`
-before `@stdlib`, preserving `@`, `@v#.#` and any inherited entries, so optional packages
-can live in an external environment.
+`Utilities.configure_blas!`. Pass at most one of the two. On Zen 5, `blas_pkg="AOCL"` speeds
+up ideal/Riccati/Vacuum sweeps, whereas `AOCL` `libFLAME` regresses Galerkin banded Cholesky
+(`zpbtrf`) by ~29%; keep OpenBLAS or use `Utilities.configure_hybrid_blas!` for Galerkin
+workloads. `sysimage` forwards `--sysimage=<path>` to each worker process (validated up front
+as an existing file and canonicalized), cutting worker startup time and per-worker private
+dirty memory when using a custom image built via `scripts/build_sysimage.jl`. `extra_pkgs`
+names optional packages (for example `["IMASdd"]`) to load inside each worker after GPEC.
+`load_paths` are inserted into `JULIA_LOAD_PATH` before `@stdlib`, preserving `@`, `@v#.#`
+and any inherited entries, so optional packages can live in an external environment.
 """
 function run_batch(
     tasks::AbstractVector{BatchTask};
@@ -1211,6 +1229,7 @@ function run_batch(
     extra_pkgs::AbstractVector{<:AbstractString}=String[],
     heap_size_hint::Union{Nothing,Symbol,AbstractString}=nothing,
     gcthreads::Union{Nothing,Symbol,AbstractString}=nothing,
+    sysimage::Union{Nothing,AbstractString}=nothing,
     project::AbstractString=Base.active_project(),
     load_paths::AbstractVector{<:AbstractString}=String[],
     task_timeout_s::Real=600.0,
@@ -1245,6 +1264,7 @@ function run_batch(
     effective_threads = slots_per_worker > 1 ? max(threads_per_worker, slots_per_worker) : threads_per_worker
     resolved_heap_hint = _resolve_heap_size_hint(heap_size_hint, slots_per_worker)
     resolved_gcthreads = _resolve_gcthreads(gcthreads, slots_per_worker)
+    resolved_sysimage = _resolve_sysimage(sysimage)
 
     seen_outputs = Set{String}()
     resolved_output_dirs = Vector{Union{Nothing,String}}(nothing, length(tasks))
@@ -1358,8 +1378,9 @@ function run_batch(
         return try
             _start_worker(wid, gen, julia_exe, project, effective_threads, blas_threads,
                 blas_pkg, blas_lib, extra_pkgs, resolved_heap_hint, slots_per_worker,
-                resolved_gcthreads, load_paths, script_path, ipc_dir, log_dir, token,
-                worker_startup_timeout_s, register_worker!, unregister_worker!)
+                resolved_gcthreads, resolved_sysimage, load_paths, script_path, ipc_dir,
+                log_dir, token, worker_startup_timeout_s, register_worker!,
+                unregister_worker!)
         catch err
             err isa InterruptException && rethrow()
             return err

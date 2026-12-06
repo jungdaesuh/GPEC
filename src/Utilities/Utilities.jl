@@ -74,7 +74,7 @@ function with_blas_threads(f::F, n::Int=1) where {F}
         orig = was_empty ? max(BLAS.get_num_threads(), 1) : max(_BLAS_SAVED_ORIG[], 1)
         target = was_empty ? n : min(minimum(_BLAS_ACTIVE_CAPS), n)
         # Apply the thread count first: a failed set leaves the guard state untouched.
-        BLAS.get_num_threads() != target && BLAS.set_num_threads(target)
+        _set_all_blas_threads!(target)
         was_empty && (_BLAS_SAVED_ORIG[] = orig)
         push!(_BLAS_ACTIVE_CAPS, n)
     finally
@@ -95,7 +95,7 @@ function with_blas_threads(f::F, n::Int=1) where {F}
             end
             idx != 0 && deleteat!(_BLAS_ACTIVE_CAPS, idx)
             target = isempty(_BLAS_ACTIVE_CAPS) ? max(_BLAS_SAVED_ORIG[], 1) : minimum(_BLAS_ACTIVE_CAPS)
-            BLAS.get_num_threads() != target && BLAS.set_num_threads(target)
+            _set_all_blas_threads!(target)
         finally
             unlock(_BLAS_THREAD_LOCK)
         end
@@ -142,8 +142,10 @@ _blas_verify_close(a, b, rtol::Float64) = norm(a - b) <= rtol * max(norm(b), 1.0
 
 # `LinearAlgebra.LAPACK` does not expose pbtrf!/pbtrs! wrappers on every supported Julia
 # version, so call the same LAPACK symbols directly, exactly as the Galerkin solver does.
+# Seed the upper 32 bits of `info` on ILP64 builds so an LP64 library writing only 4 bytes
+# of zero leaves `info[] != 0` and is caught deterministically.
 function _blas_verify_zpbtrf!(AB::Matrix{ComplexF64}, kd::Int)
-    info = Ref{LinearAlgebra.BlasInt}()
+    info = Ref{LinearAlgebra.BlasInt}(Base.USE_BLAS64 ? (Int64(1) << 33) : Int32(-1))
     ccall((LinearAlgebra.BLAS.@blasfunc(zpbtrf_), LinearAlgebra.libblastrampoline), Cvoid,
         (Ref{UInt8}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt},
          Ptr{ComplexF64}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Clong),
@@ -152,7 +154,7 @@ function _blas_verify_zpbtrf!(AB::Matrix{ComplexF64}, kd::Int)
 end
 
 function _blas_verify_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::Matrix{ComplexF64})
-    info = Ref{LinearAlgebra.BlasInt}()
+    info = Ref{LinearAlgebra.BlasInt}(Base.USE_BLAS64 ? (Int64(1) << 33) : Int32(-1))
     ccall((LinearAlgebra.BLAS.@blasfunc(zpbtrs_), LinearAlgebra.libblastrampoline), Cvoid,
         (Ref{UInt8}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt},
          Ref{LinearAlgebra.BlasInt}, Ptr{ComplexF64}, Ref{LinearAlgebra.BlasInt},
@@ -162,6 +164,159 @@ function _blas_verify_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::Matrix{Complex
     return info[] == 0
 end
 
+const _DEFAULT_HYBRID_FALLBACK_SYMBOLS = ("zpbtrf_", "zpbtrs_")
+
+# Retained dlopen handles and currently pinned LBT overrides for `configure_hybrid_blas!`.
+# Both structures are mutated exclusively under `_BLAS_THREAD_LOCK`. Retaining handles ensures
+# function pointers installed via `BLAS.lbt_set_forward` never dangle.
+const _HYBRID_FALLBACK_HANDLES = Dict{String,Ptr{Cvoid}}()
+const _HYBRID_PINNED_SYMBOLS = Dict{Tuple{String,Symbol,Symbol},Ptr{Cvoid}}()
+# Active pinned fallback thread setters `(get_ptr, set_ptr)` synchronized by `with_blas_threads`.
+const _HYBRID_FALLBACK_THREAD_SETTERS = Tuple{Ptr{Cvoid},Ptr{Cvoid}}[]
+
+function _set_all_blas_threads!(target::Int)
+    BLAS.get_num_threads() != target && BLAS.set_num_threads(target)
+    for (get_ptr, set_ptr) in _HYBRID_FALLBACK_THREAD_SETTERS
+        cur = Int(ccall(get_ptr, Cint, ()))
+        cur != target && ccall(set_ptr, Cvoid, (Cint,), Cint(target))
+    end
+    return nothing
+end
+
+_active_blas_interface()::Symbol = Base.USE_BLAS64 ? :ilp64 : :lp64
+
+function _resolve_library_path(libpath::AbstractString)::Union{Nothing,String}
+    path = String(libpath)
+    isempty(path) && return nothing
+    isfile(path) && return path
+    found = Base.Libc.Libdl.find_library([path])
+    return isempty(found) ? nothing : found
+end
+
+function _open_retained_library(libpath::String)::Ptr{Cvoid}
+    key = isfile(libpath) ? realpath(libpath) : libpath
+    existing = get(_HYBRID_FALLBACK_HANDLES, key, C_NULL)
+    existing != C_NULL && return existing
+    flags = Base.Libc.Libdl.RTLD_LAZY | Base.Libc.Libdl.RTLD_LOCAL
+    handle = Base.Libc.Libdl.dlopen_e(libpath, flags)
+    handle != C_NULL && (_HYBRID_FALLBACK_HANDLES[key] = handle)
+    return handle
+end
+
+# Safely probe whether an unsuffixed BLAS library uses LP64 (Int32) or ILP64 (Int64) ints.
+# On little-endian systems `0xffffffff_00000002` is negative in Int64 (ILP64 returns 0 without
+# touching `x`) and +2 in Int32 (LP64 returns 2 from the 2-element array `x`).
+function _probe_unsuffixed_blas_interface(handle::Ptr{Cvoid})::Symbol
+    ENDIAN_BOM == 0x04030201 || return :unknown
+    ptr = Base.Libc.Libdl.dlsym_e(handle, :isamax_)
+    ptr == C_NULL && return :unknown
+    n = Ref{Int64}(reinterpret(Int64, UInt64(0xffffffff_00000002)))
+    incx = Ref{Int64}(1)
+    x = Float32[1.0f0, 2.0f0]
+    res = ccall(ptr, Int32, (Ref{Int64}, Ptr{Float32}, Ref{Int64}), n, x, incx)
+    return res == 0 ? :ilp64 : (res == 2 ? :lp64 : :unknown)
+end
+
+function _normalize_lbt_symbols(symbols, exported_symbols::AbstractVector{<:AbstractString})::Vector{String}
+    exported = Set{String}(String.(exported_symbols))
+    out = String[]
+    seen = Set{String}()
+    for raw in symbols
+        (raw isa AbstractString || raw isa Symbol) ||
+            throw(ArgumentError("configure_hybrid_blas!: fallback symbol must be a String or Symbol, got $(typeof(raw))"))
+        s = strip(String(raw))
+        isempty(s) && throw(ArgumentError("configure_hybrid_blas!: fallback_symbols entries must not be empty"))
+        canon = if s in exported
+            s
+        elseif Base.USE_BLAS64 && endswith(s, "_64_") && s[1:(end - 3)] in exported
+            s[1:(end - 3)]
+        elseif Base.USE_BLAS64 && endswith(s, "64_") && (s[1:(end - 3)] * "_") in exported
+            s[1:(end - 3)] * "_"
+        else
+            throw(ArgumentError("configure_hybrid_blas!: unknown LBT BLAS/LAPACK symbol $(repr(raw)); pass canonical Fortran names such as \"zpbtrf_\" or \"zpbtrs_\""))
+        end
+        if !(canon in seen)
+            push!(seen, canon)
+            push!(out, canon)
+        end
+    end
+    isempty(out) && throw(ArgumentError("configure_hybrid_blas!: fallback_symbols must not be empty"))
+    return out
+end
+
+function _discover_default_fallback_lib(prev_cfg, iface::Symbol)
+    idx = findlast(l -> Symbol(l.interface) == iface && occursin("openblas", lowercase(String(l.libname))),
+                   prev_cfg.loaded_libs)
+    if idx !== nothing
+        lib = prev_cfg.loaded_libs[idx]
+        return (; libname=String(lib.libname), suffix=String(lib.suffix), f2c=Symbol(lib.f2c))
+    end
+    stem = iface === :ilp64 ? "libopenblas64_" : "libopenblas"
+    default_suffix = iface === :ilp64 ? "64_" : ""
+    bundled = joinpath(Sys.BINDIR, "..", "lib", "julia", stem * "." * Base.Libc.Libdl.dlext)
+    if isfile(bundled)
+        return (; libname=bundled, suffix=default_suffix, f2c=:plain)
+    end
+    found = Base.Libc.Libdl.find_library([stem, stem * "." * Base.Libc.Libdl.dlext])
+    if !isempty(found)
+        return (; libname=found, suffix=default_suffix, f2c=:plain)
+    end
+    idx_any = findlast(l -> Symbol(l.interface) == iface, prev_cfg.loaded_libs)
+    if idx_any !== nothing
+        lib = prev_cfg.loaded_libs[idx_any]
+        return (; libname=String(lib.libname), suffix=String(lib.suffix), f2c=Symbol(lib.f2c))
+    end
+    return nothing
+end
+
+function _resolve_fallback_symbol_ptr(
+    handle::Ptr{Cvoid},
+    sym::String,
+    iface::Symbol,
+    suffix_hint::Union{Nothing,String},
+    known_interface::Symbol
+)::Tuple{Ptr{Cvoid},String}
+    candidates = String[]
+    if suffix_hint !== nothing
+        if isempty(suffix_hint)
+            push!(candidates, sym)
+        else
+            push!(candidates, sym * suffix_hint)
+            if endswith(sym, "_") && !endswith(suffix_hint, "_")
+                push!(candidates, sym * suffix_hint * "_")
+            end
+        end
+    elseif iface === :ilp64
+        push!(candidates, sym * "64_")
+        push!(candidates, sym * "64")
+        push!(candidates, sym)
+    else
+        push!(candidates, sym)
+    end
+    for cand in candidates
+        ptr = Base.Libc.Libdl.dlsym_e(handle, cand)
+        ptr == C_NULL && continue
+        # Guard against resolving an unsuffixed LP64 symbol into an ILP64 trampoline slot.
+        if iface === :ilp64 && cand == sym && suffix_hint === nothing && known_interface !== :ilp64
+            detected = _probe_unsuffixed_blas_interface(handle)
+            detected === :lp64 && continue
+        end
+        return (ptr, cand)
+    end
+    return (C_NULL, "")
+end
+
+function _set_openblas_handle_threads!(handle::Ptr{Cvoid}, iface::Symbol, threads::Int)
+    get_sym = iface === :ilp64 ? :openblas_get_num_threads64_ : :openblas_get_num_threads
+    set_sym = iface === :ilp64 ? :openblas_set_num_threads64_ : :openblas_set_num_threads
+    get_ptr = Base.Libc.Libdl.dlsym_e(handle, get_sym)
+    set_ptr = Base.Libc.Libdl.dlsym_e(handle, set_sym)
+    (get_ptr == C_NULL || set_ptr == C_NULL) && return nothing
+    prev = max(Int(ccall(get_ptr, Cint, ())), 1)
+    ccall(set_ptr, Cvoid, (Cint,), Cint(threads))
+    return (; get_ptr, set_ptr, prev)
+end
+
 function _restore_blas_libraries!(cfg)
     isempty(cfg.loaded_libs) && return false
     restored = true
@@ -169,10 +324,39 @@ function _restore_blas_libraries!(cfg)
         suffix = isempty(lib.suffix) ? nothing : lib.suffix
         try
             ret = BLAS.lbt_forward(String(lib.libname); clear=(i == 1), suffix_hint=suffix)
-            restored &= ret >= 0
+            restored &= ret > 0
         catch
             restored = false
         end
+    end
+    return restored
+end
+
+function _restore_blas_state!(prev_cfg, prev_pinned::Dict{Tuple{String,Symbol,Symbol},Ptr{Cvoid}},
+                              prev_threads::Int; fb_thread_restore=nothing,
+                              prev_setters::Vector{Tuple{Ptr{Cvoid},Ptr{Cvoid}}}=copy(_HYBRID_FALLBACK_THREAD_SETTERS))::Bool
+    restored = _restore_blas_libraries!(prev_cfg)
+    for ((sym, iface, f2c), ptr) in prev_pinned
+        try
+            rc = BLAS.lbt_set_forward(sym, ptr, iface, :normal, f2c)
+            restored &= (rc == 0)
+        catch
+            restored = false
+        end
+    end
+    empty!(_HYBRID_PINNED_SYMBOLS)
+    merge!(_HYBRID_PINNED_SYMBOLS, prev_pinned)
+    empty!(_HYBRID_FALLBACK_THREAD_SETTERS)
+    append!(_HYBRID_FALLBACK_THREAD_SETTERS, prev_setters)
+    if fb_thread_restore !== nothing
+        try
+            ccall(fb_thread_restore.set_ptr, Cvoid, (Cint,), Cint(fb_thread_restore.prev))
+        catch
+        end
+    end
+    try
+        _set_all_blas_threads!(prev_threads)
+    catch
     end
     return restored
 end
@@ -358,6 +542,14 @@ backends is refused while a `with_blas_threads` scope is active, because concurr
 must never observe a mid-flight swap. If ABI verification fails, the previously loaded
 library list is restored on a best-effort basis and an `ErrorException` is thrown.
 
+# Workload guidance on Zen 5
+
+On AMD Zen 5 systems, switching to `AOCL` (e.g. `using AOCL` or `--blas-pkg AOCL` in
+`scripts/run_batch.jl`) speeds up ideal, Riccati, and Vacuum sweeps, whereas `AOCL`
+`libFLAME` regresses Galerkin banded Cholesky (`zpbtrf`) by ~29%. For Galerkin workloads,
+keep OpenBLAS or call [`configure_hybrid_blas!`](@ref) to forward general BLAS/LAPACK to
+`AOCL` while pinning `zpbtrf_`/`zpbtrs_` to OpenBLAS.
+
 Returns `blas_backend_info()` for the newly configured backend.
 """
 function configure_blas!(libpath::AbstractString; clear::Bool=true,
@@ -378,15 +570,13 @@ function configure_blas!(libpath::AbstractString; clear::Bool=true,
         isempty(_BLAS_ACTIVE_CAPS) ||
             throw(ErrorException("configure_blas!: cannot switch BLAS backend while inside an active with_blas_threads scope"))
         prev_cfg = BLAS.get_config()
+        prev_pinned = copy(_HYBRID_PINNED_SYMBOLS)
+        prev_setters = copy(_HYBRID_FALLBACK_THREAD_SETTERS)
         prev_threads = max(BLAS.get_num_threads(), 1)
 
         nfwd = BLAS.lbt_forward(path; clear=clear, suffix_hint=suffix)
-        if nfwd < 0
-            restored = _restore_blas_libraries!(prev_cfg)
-            try
-                BLAS.set_num_threads(prev_threads)
-            catch
-            end
+        if nfwd <= 0
+            restored = _restore_blas_state!(prev_cfg, prev_pinned, prev_threads; prev_setters=prev_setters)
             rollback_msg = restored ? "restored the previous backend" :
                            "WARNING: failed to restore the previous backend; BLAS state may be inconsistent"
             throw(ErrorException("configure_blas!: libblastrampoline could not forward symbols from $(repr(path)) (return code $nfwd); $rollback_msg"))
@@ -406,11 +596,7 @@ function configure_blas!(libpath::AbstractString; clear::Bool=true,
                 verification_error = err
             end
             if !ok
-                restored = _restore_blas_libraries!(prev_cfg)
-                try
-                    BLAS.set_num_threads(prev_threads)
-                catch
-                end
+                restored = _restore_blas_state!(prev_cfg, prev_pinned, prev_threads; prev_setters=prev_setters)
                 detail = verification_error === nothing ? "" :
                          " ($(sprint(showerror, verification_error)))"
                 rollback_msg = restored ? "restored the previous backend" :
@@ -419,13 +605,218 @@ function configure_blas!(libpath::AbstractString; clear::Bool=true,
             end
         end
 
+        if clear
+            empty!(_HYBRID_PINNED_SYMBOLS)
+            empty!(_HYBRID_FALLBACK_THREAD_SETTERS)
+        else
+            for ((sym, s_iface, s_f2c), ptr) in collect(_HYBRID_PINNED_SYMBOLS)
+                cur_ptr = try
+                    BLAS.lbt_get_forward(sym, s_iface, s_f2c)
+                catch
+                    C_NULL
+                end
+                if cur_ptr != ptr
+                    delete!(_HYBRID_PINNED_SYMBOLS, (sym, s_iface, s_f2c))
+                end
+            end
+            isempty(_HYBRID_PINNED_SYMBOLS) && empty!(_HYBRID_FALLBACK_THREAD_SETTERS)
+            if threads !== nothing
+                for (get_ptr, set_ptr) in _HYBRID_FALLBACK_THREAD_SETTERS
+                    ccall(set_ptr, Cvoid, (Cint,), Cint(threads))
+                end
+            end
+        end
         return blas_backend_info()
     finally
         unlock(_BLAS_THREAD_LOCK)
     end
 end
 
-export blas_backend_info, verify_blas_abi, configure_blas!
+"""
+    configure_hybrid_blas!(primary_lib::AbstractString;
+                           fallback_symbols=("zpbtrf_", "zpbtrs_"),
+                           fallback_lib::Union{Nothing,AbstractString}=nothing,
+                           suffix_hint::Union{Nothing,AbstractString}=nothing,
+                           fallback_suffix_hint::Union{Nothing,AbstractString}=nothing,
+                           threads::Union{Nothing,Int}=nothing,
+                           verify::Bool=true)
+
+Forward BLAS/LAPACK symbols to `primary_lib` through libblastrampoline (`clear=true`), then
+selectively pin `fallback_symbols` back to `fallback_lib` via `BLAS.lbt_set_forward`.
+
+This supports workload-matched BLAS routing on AMD Zen 5: forwarding general BLAS/LAPACK to
+`AOCL` (`libaocl64.so`) accelerates ideal, Riccati, and Vacuum sweeps, while pinning
+Galerkin's banded Cholesky routines `("zpbtrf_", "zpbtrs_")` back to OpenBLAS avoids
+`AOCL` `libFLAME`'s ~29% regression on Galerkin `zpbtrf`.
+
+When `fallback_lib` is `nothing` (the default), the OpenBLAS library matching Julia's active
+interface (`:ilp64` or `:lp64`) is resolved dynamically from the pre-swap `BLAS.get_config()`
+or Julia's bundled `libopenblas64_`, along with its exact `64_` / unsuffixed ELF symbol name.
+All arguments and fallback symbol pointers are validated before mutating libblastrampoline.
+Switching is refused inside an active [`with_blas_threads`](@ref) scope, and any forwarding,
+symbol-pinning, or `verify_blas_abi()` failure atomically rolls back the previous LBT library
+list, prior manual overrides, and thread count.
+
+Returns `(; libraries, num_threads, primary_lib, fallback_lib, fallback_symbols)`.
+"""
+function configure_hybrid_blas!(
+    primary_lib::AbstractString;
+    fallback_symbols=_DEFAULT_HYBRID_FALLBACK_SYMBOLS,
+    fallback_lib::Union{Nothing,AbstractString}=nothing,
+    suffix_hint::Union{Nothing,AbstractString}=nothing,
+    fallback_suffix_hint::Union{Nothing,AbstractString}=nothing,
+    threads::Union{Nothing,Int}=nothing,
+    verify::Bool=true
+)
+    primary_path = String(primary_lib)
+    isempty(primary_path) &&
+        throw(ArgumentError("configure_hybrid_blas!: primary_lib must not be empty"))
+    _resolve_library_path(primary_path) !== nothing ||
+        throw(ArgumentError("configure_hybrid_blas!: primary BLAS library not found: $(repr(primary_path))"))
+    if fallback_lib !== nothing
+        fb_raw = String(fallback_lib)
+        isempty(fb_raw) &&
+            throw(ArgumentError("configure_hybrid_blas!: fallback_lib must not be empty when specified"))
+        _resolve_library_path(fb_raw) !== nothing ||
+            throw(ArgumentError("configure_hybrid_blas!: fallback BLAS library not found: $(repr(fb_raw))"))
+    end
+    if threads !== nothing
+        (threads >= 1 && threads <= typemax(Cint)) ||
+            throw(ArgumentError("configure_hybrid_blas!: threads must be in 1:$(typemax(Cint)), got $threads"))
+    end
+
+    primary_suffix = suffix_hint === nothing ? nothing : String(suffix_hint)
+    fb_suffix_override = fallback_suffix_hint === nothing ? nothing : String(fallback_suffix_hint)
+    iface = _active_blas_interface()
+
+    lock(_BLAS_THREAD_LOCK)
+    try
+        isempty(_BLAS_ACTIVE_CAPS) ||
+            throw(ErrorException("configure_hybrid_blas!: cannot switch BLAS backend while inside an active with_blas_threads scope"))
+        prev_cfg = BLAS.get_config()
+        norm_symbols = _normalize_lbt_symbols(fallback_symbols, prev_cfg.exported_symbols)
+        prev_pinned = copy(_HYBRID_PINNED_SYMBOLS)
+        prev_setters = copy(_HYBRID_FALLBACK_THREAD_SETTERS)
+        prev_threads = max(BLAS.get_num_threads(), 1)
+
+        fb_path = ""
+        fb_suffix = fb_suffix_override
+        fb_f2c = :plain
+        fb_known_iface = :unknown
+        if fallback_lib === nothing
+            discovered = _discover_default_fallback_lib(prev_cfg, iface)
+            discovered === nothing &&
+                throw(ErrorException("configure_hybrid_blas!: could not determine a default fallback BLAS library for interface $(iface); pass fallback_lib explicitly"))
+            fb_path = discovered.libname
+            fb_suffix === nothing && (fb_suffix = discovered.suffix)
+            fb_f2c = discovered.f2c
+            fb_known_iface = iface
+        else
+            fb_path = something(_resolve_library_path(fallback_lib), String(fallback_lib))
+            fb_real = isfile(fb_path) ? realpath(fb_path) : fb_path
+            for lib in prev_cfg.loaded_libs
+                lib_real = isfile(lib.libname) ? realpath(lib.libname) : String(lib.libname)
+                if lib_real == fb_real && Symbol(lib.interface) == iface
+                    fb_suffix === nothing && (fb_suffix = String(lib.suffix))
+                    fb_f2c = Symbol(lib.f2c)
+                    fb_known_iface = iface
+                    break
+                end
+            end
+        end
+
+        fb_handle = _open_retained_library(fb_path)
+        fb_handle == C_NULL &&
+            throw(ErrorException("configure_hybrid_blas!: failed to dlopen fallback library $(repr(fb_path))"))
+
+        resolved_ptrs = Tuple{String,Ptr{Cvoid}}[]
+        for sym in norm_symbols
+            ptr, _ = _resolve_fallback_symbol_ptr(fb_handle, sym, iface, fb_suffix, fb_known_iface)
+            ptr == C_NULL &&
+                throw(ErrorException("configure_hybrid_blas!: symbol $(repr(sym)) (interface $(iface)) not found in fallback library $(repr(fb_path))"))
+            push!(resolved_ptrs, (sym, ptr))
+        end
+
+        nfwd = try
+            BLAS.lbt_forward(primary_path; clear=true, suffix_hint=primary_suffix)
+        catch err
+            restored = _restore_blas_state!(prev_cfg, prev_pinned, prev_threads; prev_setters=prev_setters)
+            rollback_msg = restored ? "restored the previous backend" :
+                           "WARNING: failed to restore the previous backend; BLAS state may be inconsistent"
+            throw(ErrorException("configure_hybrid_blas!: libblastrampoline threw while forwarding $(repr(primary_path)) ($(sprint(showerror, err))); $rollback_msg"))
+        end
+        if nfwd <= 0
+            restored = _restore_blas_state!(prev_cfg, prev_pinned, prev_threads; prev_setters=prev_setters)
+            rollback_msg = restored ? "restored the previous backend" :
+                           "WARNING: failed to restore the previous backend; BLAS state may be inconsistent"
+            throw(ErrorException("configure_hybrid_blas!: libblastrampoline could not forward symbols from $(repr(primary_path)) (return code $nfwd); $rollback_msg"))
+        end
+
+        post_cfg = BLAS.get_config()
+        if !any(l -> Symbol(l.interface) == iface, post_cfg.loaded_libs)
+            restored = _restore_blas_state!(prev_cfg, prev_pinned, prev_threads; prev_setters=prev_setters)
+            rollback_msg = restored ? "restored the previous backend" :
+                           "WARNING: failed to restore the previous backend; BLAS state may be inconsistent"
+            throw(ErrorException("configure_hybrid_blas!: primary library $(repr(primary_path)) provides no $(iface) BLAS/LAPACK symbols; $rollback_msg"))
+        end
+
+        new_pinned = Dict{Tuple{String,Symbol,Symbol},Ptr{Cvoid}}()
+        for (sym, ptr) in resolved_ptrs
+            rc = BLAS.lbt_set_forward(sym, ptr, iface, :normal, fb_f2c)
+            if rc != 0
+                restored = _restore_blas_state!(prev_cfg, prev_pinned, prev_threads; prev_setters=prev_setters)
+                rollback_msg = restored ? "restored the previous backend" :
+                               "WARNING: failed to restore the previous backend; BLAS state may be inconsistent"
+                throw(ErrorException("configure_hybrid_blas!: BLAS.lbt_set_forward failed for $(repr(sym)) on $(iface) (return code $rc); $rollback_msg"))
+            end
+            new_pinned[(sym, iface, fb_f2c)] = ptr
+        end
+
+        if threads !== nothing
+            BLAS.set_num_threads(threads)
+        end
+        effective_threads = threads === nothing ? max(BLAS.get_num_threads(), 1) : threads
+        fb_thread_restore = _set_openblas_handle_threads!(fb_handle, iface, effective_threads)
+
+        if verify
+            ok = false
+            verification_error = nothing
+            try
+                ok = verify_blas_abi()
+            catch err
+                verification_error = err
+            end
+            if !ok
+                restored = _restore_blas_state!(prev_cfg, prev_pinned, prev_threads;
+                                                fb_thread_restore=fb_thread_restore,
+                                                prev_setters=prev_setters)
+                detail = verification_error === nothing ? "" :
+                         " ($(sprint(showerror, verification_error)))"
+                rollback_msg = restored ? "restored the previous backend" :
+                               "WARNING: failed to restore the previous backend; BLAS state may be inconsistent"
+                throw(ErrorException(
+                    "configure_hybrid_blas!: BLAS/LAPACK ABI verification failed for " *
+                    "primary=$(repr(primary_path)) fallback=$(repr(fb_path))$(detail); $rollback_msg"
+                ))
+            end
+        end
+
+        empty!(_HYBRID_PINNED_SYMBOLS)
+        merge!(_HYBRID_PINNED_SYMBOLS, new_pinned)
+        empty!(_HYBRID_FALLBACK_THREAD_SETTERS)
+        if !isempty(new_pinned) && fb_thread_restore !== nothing
+            push!(_HYBRID_FALLBACK_THREAD_SETTERS, (fb_thread_restore.get_ptr, fb_thread_restore.set_ptr))
+        end
+        info = blas_backend_info()
+        return (; libraries=info.libraries, num_threads=info.num_threads,
+                primary_lib=primary_path, fallback_lib=fb_path,
+                fallback_symbols=copy(norm_symbols))
+    finally
+        unlock(_BLAS_THREAD_LOCK)
+    end
+end
+
+export blas_backend_info, verify_blas_abi, configure_blas!, configure_hybrid_blas!
 
 include("FourierTransforms.jl")
 include("FourierCoefficients.jl")

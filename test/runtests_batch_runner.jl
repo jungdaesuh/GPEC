@@ -733,6 +733,10 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         help_out = read(`$julia_exe --startup-file=no --project=$project $script --help`, String)
         @test occursin("--slots-per-worker", help_out)
         @test occursin("--gcthreads", help_out)
+        @test occursin("--sysimage", help_out)
+        @test occursin("AOCL", help_out)
+        @test occursin("zpbtrf", help_out)
+        @test occursin("configure_hybrid_blas!", help_out)
 
         mktempdir() do dir
             json_out = joinpath(dir, "summary.json")
@@ -752,6 +756,139 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
             @test length(summary["results"]) == 2
             @test summary["results"][1]["worker_pid"] == summary["results"][2]["worker_pid"]
             @test Float64(summary["results"][1]["metrics"]["et1"]) === Float64(summary["results"][2]["metrics"]["et1"])
+        end
+    end
+
+    @testset "--sysimage validation, worker command placement, and live forwarding" begin
+        BR = GeneralizedPerturbedEquilibrium.BatchRunner
+        mktempdir() do dir
+            dummy_so = joinpath(dir, "custom.so")
+            write(dummy_so, "placeholder")
+            @test BR._resolve_sysimage(nothing) === nothing
+            @test BR._resolve_sysimage(dummy_so) == realpath(dummy_so)
+            @test_throws ArgumentError BR._resolve_sysimage("")
+            @test_throws ArgumentError BR._resolve_sysimage("   ")
+            @test_throws ArgumentError BR._resolve_sysimage(joinpath(dir, "missing.so"))
+            @test_throws ArgumentError BR._resolve_sysimage(dir)
+
+            task = BatchTask(_BATCH_SOLOVEV; id="sysimg_val")
+            @test_throws ArgumentError run_batch([task]; sysimage="")
+            @test_throws ArgumentError run_batch([task]; sysimage=joinpath(dir, "missing.so"))
+            @test_throws ArgumentError run_batch([task]; sysimage=dir)
+
+            if Sys.isunix()
+                link_so = joinpath(dir, "link_custom.so")
+                symlink(dummy_so, link_so)
+                @test BR._resolve_sysimage(link_so) == realpath(dummy_so)
+            end
+
+            cmd_no_sys = BR._worker_cmd(1, "julia", ".", 2, 1, nothing, nothing, String[],
+                "1.5G", "worker.jl", "TOK", 1, nothing)
+            @test !any(arg -> startswith(arg, "--sysimage"), cmd_no_sys)
+
+            cmd_with_sys = BR._worker_cmd(1, "julia", ".", 2, 1, nothing, nothing, String[],
+                "1.5G", "worker.jl", "TOK", 1, nothing, "/opt/gpec.so")
+            idx_startup = findfirst(==("--startup-file=no"), cmd_with_sys)
+            idx_sys = findfirst(==("--sysimage=/opt/gpec.so"), cmd_with_sys)
+            idx_proj = findfirst(==("--project=."), cmd_with_sys)
+            @test idx_startup !== nothing && idx_sys !== nothing && idx_proj !== nothing
+            @test idx_startup < idx_sys < idx_proj
+        end
+
+        # Live forwarding of the active Julia sysimage matches no-sysimage bit-for-bit
+        # on both API and CLI paths.
+        base_sysimg = unsafe_string(Base.JLOptions().image_file)
+        @test isfile(base_sysimg)
+        ref_res = only(run_batch([BatchTask(_BATCH_SOLOVEV; id="no_sysimg")];
+            nworkers=1, task_timeout_s=900.0, worker_startup_timeout_s=300.0))
+        sys_res = only(run_batch([BatchTask(_BATCH_SOLOVEV; id="with_sysimg")];
+            nworkers=1, sysimage=base_sysimg, task_timeout_s=900.0,
+            worker_startup_timeout_s=300.0))
+        @test ref_res.ok && sys_res.ok
+        for key in ("q0", "q95", "qmin", "et1", "et1_im")
+            @test Float64(sys_res.metrics[key]) === Float64(ref_res.metrics[key])
+        end
+
+        script = abspath(joinpath(@__DIR__, "..", "scripts", "run_batch.jl"))
+        project = abspath(joinpath(@__DIR__, ".."))
+        julia_exe = joinpath(Sys.BINDIR, "julia")
+        cli_cmd = Cmd([julia_exe, "--startup-file=no", "--project=$project", script,
+            "--workers", "1", "--sysimage", base_sysimg, "--timeout", "300", _BATCH_SOLOVEV])
+        cli_out = read(cli_cmd, String)
+        @test occursin("Tasks: 1   succeeded: 1   failed: 0", cli_out)
+
+        bad_cli = ignorestatus(Cmd([julia_exe, "--startup-file=no", "--project=$project", script,
+            "--workers", "1", "--sysimage", "/nonexistent/gpec_missing.so", _BATCH_SOLOVEV]))
+        @test !success(pipeline(bad_cli; stdout=devnull, stderr=devnull))
+    end
+
+    @testset "scripts/build_sysimage.jl CLI, arg parsing, and external build-env guard" begin
+        build_script = abspath(joinpath(@__DIR__, "..", "scripts", "build_sysimage.jl"))
+        @test isfile(build_script)
+        julia_exe = joinpath(Sys.BINDIR, "julia")
+        help_out = read(`$julia_exe --startup-file=no $build_script --help`, String)
+        for token in ("--output", "--project", "--extra-pkgs", "--cpu-target", "native",
+                      "znver5", "--precompile-script", "--build-env", "--incremental",
+                      "--no-incremental", "Project.toml")
+            @test occursin(token, help_out)
+        end
+
+        sandbox = Module()
+        Base.include(sandbox, build_script)
+        defaults = Base.invokelatest(sandbox.parse_args, String[])
+        @test defaults["help"] === false
+        @test defaults["cpu_target"] == "native"
+        @test defaults["incremental"] === true
+        @test isempty(defaults["extra_pkgs"])
+        @test !startswith(defaults["output"], abspath(joinpath(@__DIR__, "..")))
+
+        mktempdir() do dir
+            pre_file = joinpath(dir, "pre.jl")
+            write(pre_file, "using GeneralizedPerturbedEquilibrium\n")
+            env_dir = joinpath(dir, "pc_env")
+            mkpath(env_dir)
+            out_so = joinpath(dir, "out.so")
+            parsed = Base.invokelatest(sandbox.parse_args, [
+                "--output", out_so,
+                "--project", abspath(joinpath(@__DIR__, "..")),
+                "--extra-pkgs", "IMASdd,ExtraPkg",
+                "--cpu-target=generic;znver5,clone_all",
+                "--precompile-script", pre_file,
+                "--build-env", env_dir,
+                "--no-incremental",
+            ])
+            @test parsed["output"] == abspath(out_so)
+            @test parsed["extra_pkgs"] == ["IMASdd", "ExtraPkg"]
+            @test parsed["cpu_target"] == "generic;znver5,clone_all"
+            @test parsed["precompile_script"] == abspath(pre_file)
+            @test parsed["build_env"] == abspath(env_dir)
+            @test parsed["incremental"] === false
+
+            ErrT = getfield(sandbox, :BuildSysimageError)
+            @test_throws ErrT Base.invokelatest(sandbox.parse_args, ["--unknown-flag"])
+            @test_throws ErrT Base.invokelatest(sandbox.parse_args, ["--extra-pkgs", "bad;pkg"])
+            @test_throws ErrT Base.invokelatest(sandbox.parse_args, ["--output", dir])
+            @test_throws ErrT Base.invokelatest(sandbox.parse_args, ["--precompile-script", joinpath(dir, "nope.jl")])
+            @test_throws ErrT Base.invokelatest(sandbox.parse_args, ["--build-env", joinpath(dir, "nope_env")])
+            @test_throws ErrT Base.invokelatest(sandbox.parse_args, ["unexpected_positional"])
+
+            # Default precompile workload covers every required GPEC stage.
+            src_txt = Base.invokelatest(sandbox.default_precompile_script_source, String["IMASdd"])
+            for needle in ("Riccati", "Forward", "Galerkin", "LocalStability", "TearingProblem",
+                           "ErrorFields", "KineticForces", "verify_blas_abi", "using IMASdd")
+                @test occursin(needle, src_txt)
+            end
+
+            # Explicit --build-env without PackageCompiler fails cleanly with actionable message.
+            write(joinpath(env_dir, "Project.toml"), "")
+            err_buf = IOBuffer()
+            proc = run(pipeline(ignorestatus(`$julia_exe --startup-file=no $build_script --build-env $env_dir --output $out_so`);
+                stdout=devnull, stderr=err_buf))
+            err_text = String(take!(err_buf))
+            @test !success(proc)
+            @test occursin("PackageCompiler is not available", err_text)
+            @test occursin("Project.toml", err_text)
+            @test !isfile(out_so)
         end
     end
 end

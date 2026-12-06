@@ -15,6 +15,7 @@ Options:
   --load-pkg NAME        Load an optional package in each worker (e.g. IMASdd; repeatable)
   --heap-size-hint H     Julia --heap-size-hint per worker (default: 1.5G * slots; "" or "none" to disable)
   --gcthreads SPEC       Julia --gcthreads per worker (default: auto for slots > 1; "" or "none" to disable)
+  --sysimage PATH        Custom Julia sysimage per worker (built via scripts/build_sysimage.jl)
   --nn 1,2,3             Solve each listed toroidal mode separately per deck
   --write-output         Write gpec.h5 / gpec_n<n>.h5 under --output-root
   --output-root DIR      Root for isolated per-task output directories
@@ -22,6 +23,12 @@ Options:
   --load-path DIR        Extra Julia load path for optional packages (repeatable)
   --json-out FILE        Write a JSON summary
   --toml-out FILE        Write a TOML summary
+
+BLAS notes (Zen 5):
+  --blas-pkg AOCL speeds up ideal/Riccati/Vacuum sweeps on Zen 5, whereas AOCL
+  libFLAME regresses Galerkin banded Cholesky (zpbtrf) by ~29%. For Galerkin
+  workloads, keep OpenBLAS or use Utilities.configure_hybrid_blas! to pin
+  zpbtrf_/zpbtrs_ to OpenBLAS while forwarding other BLAS/LAPACK calls to AOCL.
 """
 # Load BatchRunner standalone so the coordinator avoids loading GPEC (~740 MiB).
 include(joinpath(@__DIR__, "..", "src", "BatchRunner.jl"))
@@ -46,6 +53,7 @@ function parse_args(args)
         "extra_pkgs" => String[],
         "heap_size_hint" => nothing,
         "gcthreads" => nothing,
+        "sysimage" => nothing,
         "nn" => Int[],
         "write_output" => false,
         "output_root" => nothing,
@@ -92,7 +100,7 @@ function parse_args(args)
             elseif key == "load_pkg"
                 push!(options["extra_pkgs"], String(value))
             elseif key in ("blas_pkg", "blas_lib", "heap_size_hint", "gcthreads",
-                           "output_root", "json_out", "toml_out", "manifest")
+                           "sysimage", "output_root", "json_out", "toml_out", "manifest")
                 options[key] = String(value)
             else
                 usage_error("unknown option --$(replace(key, "_" => "-"))")
@@ -212,6 +220,7 @@ function main(args)
             extra_pkgs=options["extra_pkgs"],
             heap_size_hint=options["heap_size_hint"],
             gcthreads=options["gcthreads"],
+            sysimage=options["sysimage"],
             project=project,
             load_paths=options["load_paths"],
             task_timeout_s=Float64(options["timeout"]),
