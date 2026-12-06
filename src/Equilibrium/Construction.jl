@@ -7,9 +7,8 @@
     run_input(eq_config::EquilibriumConfig, source) -> DirectRunInput or InverseRunInput
 
 Build the solver input for `eq_config` from `source`: `nothing` reads `eq_config.eq_filename`, an
-[`AnalyticEquilibriumConfig`](@ref) runs its analytic solver, an `IMASdd.dd` (with `using IMASdd`)
-is read by [`read_imas`](@ref), and a run input rebuilt from a stored ingest is rebound onto
-`eq_config`.
+[`AnalyticEquilibriumConfig`](@ref) runs its analytic solver, an `IMASdd.dd` is read by
+[`read_imas`](@ref), and a run input rebuilt from a stored ingest is rebound onto `eq_config`.
 """
 function run_input(eq_config::EquilibriumConfig, ::Nothing)
     eq_type = eq_config.eq_type
@@ -21,7 +20,7 @@ function run_input(eq_config::EquilibriumConfig, ::Nothing)
         spec = ANALYTIC_EQ[eq_type]
         error("analytic eq_type=\"$eq_type\" needs its $(spec.config_type) as the source (a deck states it as a [$(spec.section)] section)")
     end
-    eq_type == "imas" && error("eq_type=\"imas\" needs an IMASdd.dd as the source (load IMASdd with `using IMASdd`)")
+    eq_type == "imas" && error("eq_type=\"imas\" needs an IMASdd.dd as the source")
     return error("Equilibrium type $(eq_type) is not implemented")
 end
 
@@ -30,6 +29,11 @@ function run_input(eq_config::EquilibriumConfig, cfg::AnalyticEquilibriumConfig)
     spec !== nothing && cfg isa spec.config_type ||
         error("eq_type=\"$(eq_config.eq_type)\" is not an analytic kind solved from a $(typeof(cfg))")
     return spec.run_fn(eq_config, cfg)
+end
+
+function run_input(eq_config::EquilibriumConfig, dd::IMASdd.dd)
+    eq_config.eq_type == "imas" || error("an IMASdd.dd source needs eq_type=\"imas\", not \"$(eq_config.eq_type)\"")
+    return read_imas(eq_config, dd)
 end
 
 # A run input rebuilt from an ingest is rebound onto the current config, resetting psihigh so a
@@ -119,8 +123,7 @@ point of the scripting API: `kwargs` are [`EquilibriumConfig`](@ref) fields, so
 `PlasmaEquilibrium("g000001.00001"; jac_type="hamada", mpsi=128)` is the whole setup.
 
 Only file-based equilibria go through this constructor. Analytic and IMAS equilibria have
-their own `PlasmaEquilibrium(::AnalyticEquilibriumConfig)` and `PlasmaEquilibrium(::IMASdd.dd)`
-(with `using IMASdd`) forms.
+their own `PlasmaEquilibrium(::AnalyticEquilibriumConfig)` and `PlasmaEquilibrium(::IMASdd.dd)` forms.
 
 ```julia
 eq = PlasmaEquilibrium("input.geqdsk"; jac_type="hamada")
@@ -151,4 +154,18 @@ eq = PlasmaEquilibrium(Equilibrium.SolovevConfig(; elongation=1.5); mpsi=0, psi_
 """
 function PlasmaEquilibrium(cfg::AnalyticEquilibriumConfig; kwargs...)
     return PlasmaEquilibrium(EquilibriumConfig(; eq_type=analytic_eq_type(cfg), kwargs...), cfg)
+end
+
+"""
+    PlasmaEquilibrium(dd::IMASdd.dd; kwargs...) -> PlasmaEquilibrium
+
+Read the active equilibrium time slice of the IMAS data dictionary `dd` and return the processed
+equilibrium. `kwargs` are [`EquilibriumConfig`](@ref) fields; `imas_cocos` sets the ψ convention.
+
+```julia
+eq = PlasmaEquilibrium(dd; imas_cocos=11, jac_type="hamada")
+```
+"""
+function PlasmaEquilibrium(dd::IMASdd.dd; kwargs...)
+    return PlasmaEquilibrium(EquilibriumConfig(; eq_type="imas", kwargs...), dd)
 end

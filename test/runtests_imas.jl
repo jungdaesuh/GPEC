@@ -7,7 +7,9 @@ using GeneralizedPerturbedEquilibrium
 using GeneralizedPerturbedEquilibrium.Equilibrium
 
 @testset "IMAS integration" begin
-    @test Base.get_extension(GeneralizedPerturbedEquilibrium, :GPECIMASddExt) !== nothing
+    @test GeneralizedPerturbedEquilibrium.IMASdd === IMASdd
+    @test Equilibrium.IMASdd === IMASdd
+    @test hasmethod(Equilibrium.run_input, Tuple{EquilibriumConfig,IMASdd.dd})
 
     # Helpers: build a minimal mock IMASdd.dd with a simple circular equilibrium
     function make_mock_dd(; cocos=11)

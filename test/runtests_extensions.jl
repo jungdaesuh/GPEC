@@ -1,8 +1,8 @@
 @testset "optional package extensions" begin
     using Test
 
-    # IMASdd stays a weak dependency, while DelaunayTriangulation and OrdinaryDiffEqRosenbrock
-    # are test-only extras; default AMR tearing and LAR/SLAYER ODEs run on built-in kernels.
+    # On the keep-deps companion branch, IMASdd is loaded eagerly while built-in kernels still handle
+    # AMR tearing and LAR/SLAYER ODEs without loading DelaunayTriangulation or OrdinaryDiffEqRosenbrock.
     project = pkgdir(GeneralizedPerturbedEquilibrium)
     script = """
     using Test
@@ -17,9 +17,9 @@
         error("expected an exception")
     end
 
-    @testset "GPEC loads without optional extensions or pruned extras while AMR tearing works eagerly" begin
+    @testset "GPEC loads eagerly with IMASdd while built-in AMR/ODE kernels avoid DelaunayTriangulation/Rosenbrock" begin
         loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
-        @test !("IMASdd" in loaded)
+        @test "IMASdd" in loaded
         @test !("DelaunayTriangulation" in loaded)
         @test !("OrdinaryDiffEqRosenbrock" in loaded)
 
@@ -30,9 +30,12 @@
         @test isfinite(gr.gamma)
         @test abs(gr.Q_root - (0.3 + 0.4im)) < 1e-2
 
+        # Eager IMASdd validation accepts IMASdd.dd and rejects non-dd values.
+        dd = GeneralizedPerturbedEquilibrium.Equilibrium.IMASdd.dd()
+        @test GeneralizedPerturbedEquilibrium._validate_imas_dd(dd) === dd
         err = caught(() -> GeneralizedPerturbedEquilibrium.main(["."]; dd="not_a_dd"))
         @test err isa ArgumentError
-        @test occursin("using IMASdd", sprint(showerror, err))
+        @test occursin("IMASdd.dd", sprint(showerror, err))
 
         err = caught(() -> GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
             GeneralizedPerturbedEquilibrium.Equilibrium.EquilibriumConfig(; eq_type="imas", eq_filename="mock")))

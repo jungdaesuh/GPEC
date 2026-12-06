@@ -28,22 +28,6 @@ Installing it means installing Julia, cloning the repository and letting Julia's
 Every `julia` command on GPEC needs `--project=.` (or `--project=/path/to/GPEC`): without it Julia uses the default environment and cannot find the package.
 Never run Julia with `sudo`.
 
-## Optional extensions
-
-`IMASdd` is an optional package extension, so a normal GPEC install does not load it at startup.
-Install it into your default Julia environment (not into GPEC's `Project.toml`) and load it in the session:
-
-```bash
-julia -e 'using Pkg; Pkg.add("IMASdd")' # IMAS data-dictionary equilibria
-```
-
-```julia
-using IMASdd # activates GPECIMASddExt; then PlasmaEquilibrium(dd) works unchanged
-```
-
-The extension activates in either load order. Without `IMASdd`, passing a `dd` to `main` or constructing an IMAS
-equilibrium raises an error that names `using IMASdd`. File-based and analytic equilibria never load it.
-
 ## First run
 
 Run one of the shipped examples; the deck, the equilibrium file and the coil geometry are all in the directory:

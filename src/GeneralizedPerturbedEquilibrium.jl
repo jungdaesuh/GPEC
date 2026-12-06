@@ -6,6 +6,7 @@ using TOML
 using Printf
 using HDF5
 using FastInterpolations
+import IMASdd
 
 import CommonSolve: solve
 
@@ -98,10 +99,10 @@ include("Deck.jl")
 include("Display.jl")
 
 # Validate the `dd` keyword passed to `main` and `build_inputs_from_toml`.
-# `GPECIMASddExt` adds the method accepting `IMASdd.dd` once `IMASdd` is loaded.
 _validate_imas_dd(::Nothing) = nothing
+_validate_imas_dd(dd::IMASdd.dd) = dd
 function _validate_imas_dd(dd)
-    throw(ArgumentError("IMAS `dd` support requires `IMASdd`: run `using IMASdd` and pass an `IMASdd.dd` (got $(typeof(dd)))"))
+    throw(ArgumentError("expected `dd` to be an `IMASdd.dd` or `nothing` (got $(typeof(dd)))"))
 end
 
 function main(args::Vector{String}=String[]; dd=nothing,
@@ -144,9 +145,8 @@ end
 Build the pipeline inputs from a working directory containing `gpec.toml`. Returns the
 parsed `inputs` dict, the `EquilibriumConfig`, and the `additional_input` consumed by
 `PlasmaEquilibrium` — the analytic `*Config` a `[Solovev]`, `[LargeAspectRatio]` or
-`[TJAnalytic]` section states, the `dd` data dictionary for IMAS (load `IMASdd` with `using
-IMASdd` first), or `nothing` for file-based equilibria (efit, chease) that `PlasmaEquilibrium`
-reads from disk.
+`[TJAnalytic]` section states, the `dd` data dictionary for IMAS, or `nothing` for
+file-based equilibria (efit, chease) that `PlasmaEquilibrium` reads from disk.
 """
 function build_inputs_from_toml(path::String; dd=nothing)
     _validate_imas_dd(dd)
