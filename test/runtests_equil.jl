@@ -1,6 +1,11 @@
 using Statistics
 using TOML
 
+const _HAS_ODE_ROSENBROCK_EQUIL = Base.find_package("OrdinaryDiffEqRosenbrock") !== nothing
+if _HAS_ODE_ROSENBROCK_EQUIL
+    import OrdinaryDiffEqRosenbrock
+end
+
 @testset "Equilibrium Unit Tests" begin
 
     # --- Directory Configuration ---
@@ -588,6 +593,71 @@ using TOML
         @test 1 < jmin < length(q_rs)
         @test q_rs[jmin] < 2 < min(q_rs[1], q_rs[end])
         @test isapprox(q_rs[1], 2.4; rtol=0.05)
+
+        @testset "Self-contained 5-variable Rosenbrock23: guards, accuracy, and oracle parity" begin
+            Eq = GeneralizedPerturbedEquilibrium.Equilibrium
+            SV5 = Eq.SVector{5,Float64}
+
+            # All 5 state variables and save_everystep trajectory are preserved.
+            r0_c, y0_c = Eq.lar_init_conditions(1e-4, hollow_input)
+            sol_c = Eq._lar_rosenbrock23_solve(Eq._lar_rhs, SV5(y0_c...), (r0_c, hollow_input.a), hollow_input;
+                reltol=1e-7, abstol=1e-8)
+            @test sol_c.retcode == Eq.ReturnCode.Success
+            @test length(sol_c.t) == length(sol_c.u) && length(sol_c.t) > 20
+            @test length(sol_c.u[1]) == 5
+            @test Eq.check_equil_solve(sol_c, "lar-test") === sol_c
+
+            # Guard coverage: maxiters, dtmin, dt NaN/non-positive, non-finite u0, invalid tol, zero span.
+            lin_rhs(u, _, t) = SV5(-50.0 * (u[1] - cos(t)) - sin(t), -u[2], u[3] * 0.5, -2.0 * u[4] + t, 1.0)
+            u0_lin = SV5(1.0, 1.0, 1.0, 0.0, 0.0)
+            sol_maxit = Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-9, abstol=1e-10, maxiters=1)
+            @test sol_maxit.retcode == Eq.ReturnCode.MaxIters
+            @test_throws r"retcode MaxIters" Eq.check_equil_solve(sol_maxit, "lar-maxiters")
+
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, SV5(NaN, 0.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9).retcode == Eq.ReturnCode.Unstable
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9, dt=NaN).retcode == Eq.ReturnCode.DtNaN
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9, dt=0.0).retcode == Eq.ReturnCode.DtLessThanMin
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9, dt=0.5, dtmin=0.5).retcode == Eq.ReturnCode.DtLessThanMin
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=NaN, abstol=1e-9).retcode == Eq.ReturnCode.DtNaN
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (1.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9).retcode == Eq.ReturnCode.Success
+
+            # Analytic 5D stiff non-autonomous ODE convergence.
+            sol_lin = Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing; reltol=1e-9, abstol=1e-10)
+            @test sol_lin.retcode == Eq.ReturnCode.Success
+            exact_lin = SV5(cos(1.0), exp(-1.0), exp(0.5), 0.25 * (1.0 + exp(-2.0)), 1.0)
+            @test maximum(abs.(sol_lin.u[end] .- exact_lin)) < 1e-6
+
+            # Differential parity vs OrdinaryDiffEqRosenbrock.Rosenbrock23(; autodiff=false) when test extra is available.
+            if _HAS_ODE_ROSENBROCK_EQUIL
+                for (rtol, lcfg) in (
+                    (1e-7, lar_input),
+                    (1e-10, Eq.LargeAspectRatioConfig(; r0=10.0, a=1.0, q0=1.5, beta0=1e-3, p_pres=1.001, p_sig=1.5, sigma_type="default", mtheta=64, ma=64)),
+                    (1e-10, Eq.LargeAspectRatioConfig(; r0=5.0, a=1.0, q0=1.2, beta0=5e-3, p_pres=2.5, p_sig=2.0, sigma_type="wesson", mtheta=64, ma=64)),
+                    (1e-10, hollow_input),
+                )
+                    r0_t, y0_t = Eq.lar_init_conditions(1e-4, lcfg)
+                    atol_t = Eq.equil_abstol(rtol)
+                    prob_ref = Eq.ODEProblem((du, u, p, r) -> Eq.lar_der(du, r, u, p), y0_t, (r0_t, lcfg.a), lcfg)
+                    sol_ref = Eq.solve(prob_ref, OrdinaryDiffEqRosenbrock.Rosenbrock23(; autodiff=false);
+                        reltol=rtol, abstol=atol_t, dense=false)
+                    sol_own = Eq._lar_rosenbrock23_solve(Eq._lar_rhs, SV5(y0_t...), (r0_t, lcfg.a), lcfg;
+                        reltol=rtol, abstol=atol_t)
+                    @test sol_own.retcode == Eq.ReturnCode.Success
+                    @test length(sol_own.t) == length(sol_ref.t)
+                    @test maximum(abs.(sol_own.u[end] .- sol_ref.u[end])) < 1e-11
+                end
+            else
+                loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
+                @test !("OrdinaryDiffEqRosenbrock" in loaded)
+            end
+        end
     end
 
     @testset "Solovev Equilibrium" begin

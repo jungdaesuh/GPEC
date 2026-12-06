@@ -20,6 +20,7 @@ include("Coupled.jl")
 include("CoupledFullMatch.jl")
 include("BruteForceScan.jl")
 include("ContourSearchAMR.jl")
+include("Delaunay2D.jl")
 include("GrowthRateExtraction.jl")
 include("GGJGrowthRates.jl")
 

@@ -21,13 +21,13 @@ module Equilibrium
 
 # --- Module-level Dependencies ---
 
-using Printf, OrdinaryDiffEqVerner, OrdinaryDiffEqTsit5, OrdinaryDiffEqRosenbrock, DiffEqCallbacks, LinearAlgebra, HDF5
+using Printf, OrdinaryDiffEqVerner, OrdinaryDiffEqTsit5, DiffEqCallbacks, LinearAlgebra, HDF5
 using Statistics: median
 using Roots
 using TOML
 using FastInterpolations
 using AdaptiveArrayPools
-import StaticArrays: @MMatrix, SVector
+import StaticArrays: @MMatrix, SMatrix, SVector
 import ..Utilities
 
 # --- Constants ---

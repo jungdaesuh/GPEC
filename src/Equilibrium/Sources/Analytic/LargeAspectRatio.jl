@@ -106,36 +106,303 @@ at a given radius `r`, using the current state vector `y` and equilibrium parame
 - 0; the derivatives are written to `dy` in place.
 """
 
-function lar_der(dy::Vector{Float64}, r::Float64, y::Vector{Float64}, lar_input::LargeAspectRatioConfig)
+@inline function _lar_rhs(u::SVector{5,Float64}, lar_input::LargeAspectRatioConfig, r::Float64)::SVector{5,Float64}
     lar_a = lar_input.a
     lar_r0 = lar_input.r0
-
     q0 = lar_input.q0
-
-    beta0 = lar_input.beta0
-    p00 = beta0 / 2.0
+    p00 = lar_input.beta0 / 2.0
     p_pres = lar_input.p_pres
 
     x = r / lar_a
-    xfac = 1 - x^2
-    pp = -2 * p_pres * p00 * x * xfac^(p_pres - 1)  # p'
+    xfac = 1.0 - x * x
+    pp = -2.0 * p_pres * p00 * x * xfac^(p_pres - 1.0)
     sigma0 = 2.0 / (q0 * lar_r0)
-
     sigma = _lar_sigma(x, sigma0, lar_input)
 
     # LAR equations have singularities at r=0; ensure we never evaluate there
     @assert r > 0.0 "LAR equations require r > 0 (called with r=$r)"
 
-    bsq = (y[1] / r)^2 + y[2]^2     # B²
-    q = r^2 * y[2] / (lar_r0 * y[1])
+    u1, u2, _, _, u5 = u
+    bsq = (u1 / r)^2 + u2^2
+    q = r^2 * u2 / (lar_r0 * u1)
 
-    dy[1] = -pp / bsq * y[1] + sigma * y[2] * r
-    dy[2] = -pp / bsq * y[2] - sigma * y[1] / r
-    dy[3] = y[1] * lar_r0 / r
-    dy[4] = (q / r)^2 * y[5] / r
-    dy[5] = y[2] * (r / q)^2 * (r / lar_r0) * (1 - 2 * (lar_r0 * q / y[2])^2 * pp)
+    dy1 = -pp / bsq * u1 + sigma * u2 * r
+    dy2 = -pp / bsq * u2 - sigma * u1 / r
+    dy3 = u1 * lar_r0 / r
+    dy4 = (q / r)^2 * u5 / r
+    dy5 = u2 * (r / q)^2 * (r / lar_r0) * (1.0 - 2.0 * (lar_r0 * q / u2)^2 * pp)
+    return SVector{5,Float64}(dy1, dy2, dy3, dy4, dy5)
+end
 
+function lar_der(dy::Vector{Float64}, r::Float64, y::Vector{Float64}, lar_input::LargeAspectRatioConfig)
+    u = SVector{5,Float64}(y[1], y[2], y[3], y[4], y[5])
+    du = _lar_rhs(u, lar_input, r)
+    @inbounds for i in 1:5
+        dy[i] = du[i]
+    end
     return 0
+end
+
+# ---------------------------------------------------------------------
+# Self-contained 5-variable adaptive Rosenbrock23 (Shampine 2(3) W-method)
+# ---------------------------------------------------------------------
+
+const _R23_D = 1.0 / (2.0 + sqrt(2.0))
+const _R23_C32 = 6.0 + sqrt(2.0)
+const _R23_BETA1 = 7.0 / 20.0
+const _R23_BETA2 = 2.0 / 10.0
+const _R23_GAMMA = 0.9
+const _R23_INV_QMIN = 5.0
+const _R23_INV_QMAX = 0.1
+const _R23_INV_QMAX_FIRST = 1e-4
+const _R23_QSTEADY_MIN = 1.0
+const _R23_QSTEADY_MAX = 1.2
+const _R23_QOLDINIT = 1e-4
+const _R23_FD_STEP = sqrt(eps(Float64))
+const _R23_JAC_REUSE_GAMMA_TOL = 0.03
+
+@inline _r23_rms(v::SVector{5,Float64}) = sqrt(sum(abs2, v) * 0.2)
+
+@inline function _r23_fastpower(x::Float64, y::Float64)::Float64
+    iszero(x) && return 0.0
+    (isinf(x) && isinf(y)) && return Inf
+    xf = Float32(x)
+    ux1i = reinterpret(UInt32, xf)
+    e = Int32((ux1i & 0x7F800000) >> 23)
+    if iszero(ux1i & 0x00400000)
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f800000
+        e -= Int32(0x7f)
+    else
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f000000
+        e -= Int32(0x7e)
+    end
+    signif = reinterpret(Float32, ux2i)
+    quot = muladd(signif, 0.338953f0, 1.8596461f0) / (signif + 0.523692f0)
+    fl2 = muladd(signif - 1.0f0, quot, e)
+    return Float64(@fastmath exp2(Float32(y) * fl2))
+end
+
+@inline function _r23_fd_jac_tgrad(
+    rhs::F, u::SVector{5,Float64}, f0::SVector{5,Float64}, p, t::Float64, tf::Float64
+) where {F}
+    # Forward finite-difference Jacobian matching AutoFiniteDiff (Val(:forward)).
+    e1 = max(_R23_FD_STEP * abs(u[1]), _R23_FD_STEP)
+    c1 = (rhs(SVector{5,Float64}(u[1] + e1, u[2], u[3], u[4], u[5]), p, t) - f0) / e1
+    e2 = max(_R23_FD_STEP * abs(u[2]), _R23_FD_STEP)
+    c2 = (rhs(SVector{5,Float64}(u[1], u[2] + e2, u[3], u[4], u[5]), p, t) - f0) / e2
+    e3 = max(_R23_FD_STEP * abs(u[3]), _R23_FD_STEP)
+    c3 = (rhs(SVector{5,Float64}(u[1], u[2], u[3] + e3, u[4], u[5]), p, t) - f0) / e3
+    e4 = max(_R23_FD_STEP * abs(u[4]), _R23_FD_STEP)
+    c4 = (rhs(SVector{5,Float64}(u[1], u[2], u[3], u[4] + e4, u[5]), p, t) - f0) / e4
+    e5 = max(_R23_FD_STEP * abs(u[5]), _R23_FD_STEP)
+    c5 = (rhs(SVector{5,Float64}(u[1], u[2], u[3], u[4], u[5] + e5), p, t) - f0) / e5
+    J = hcat(c1, c2, c3, c4, c5)
+
+    # Keep perturbed radius strictly within (0, tf] so (1 - (r/a)^2)^(p_pres - 1) never leaves its domain.
+    et_mag = max(_R23_FD_STEP * abs(t), _R23_FD_STEP)
+    et = (t + et_mag <= tf) ? et_mag : -et_mag
+    dT = (rhs(u, p, t + et) - f0) / et
+    return J, dT
+end
+
+function _r23_initdt(
+    rhs::F, u0::SVector{5,Float64}, f0::SVector{5,Float64}, p,
+    t0::Float64, tf::Float64, reltol::Float64, abstol::Float64, dtmin::Float64
+)::Float64 where {F}
+    dtmax = tf - t0
+    dtmin_eff = nextfloat(max(dtmin, eps(t0)))
+    smalldt = max(dtmin_eff, 1e-6)
+    sk = abstol .+ abs.(u0) .* reltol
+    d0 = _r23_rms(u0 ./ sk)
+    d1 = _r23_rms(f0 ./ sk)
+    dt0 = (d0 < 1e-5 || d1 < 1e-5) ? smalldt : (d0 / d1) / 100.0
+    dt0 = min(dt0, dtmax)
+
+    u1 = u0 + dt0 * f0
+    f1 = rhs(u1, p, t0 + dt0)
+    if !all(isfinite, f1)
+        return max(dtmin_eff, dt0)
+    end
+    f1 == f0 && return max(dtmin_eff, min(100.0 * dt0, dtmax))
+    d2 = _r23_rms((f1 - f0) ./ sk) / dt0
+    max_d = max(d1, d2)
+    dt1 = max_d <= 1e-15 ? max(smalldt, dt0 * 1e-3) : 10.0^(-(2.0 + log10(max_d)) / 2.0)
+    return max(dtmin_eff, min(100.0 * dt0, dt1, dtmax))
+end
+
+"""
+    _lar_rosenbrock23_solve(rhs, u0, tspan, p; reltol, abstol, dt=nothing, dtmin=0.0, maxiters=100_000)
+
+Integrate a 5-variable ODE system forward across `tspan = (t0, tf)` using Shampine's L-stable
+Rosenbrock-W 2(3) method with finite-difference Jacobians and PI step-size control, returning
+`(; t, u, retcode)` compatible with [`check_equil_solve`](@ref).
+"""
+function _lar_rosenbrock23_solve(
+    rhs::F,
+    u0::SVector{5,Float64},
+    tspan::Tuple{Float64,Float64},
+    p;
+    reltol::Float64,
+    abstol::Float64,
+    dt::Union{Nothing,Float64}=nothing,
+    dtmin::Float64=0.0,
+    maxiters::Int=100_000
+) where {F}
+    t0, tf = tspan
+    ts = Float64[t0]
+    us = SVector{5,Float64}[u0]
+
+    if !all(isfinite, u0)
+        return (; t=ts, u=us, retcode=ReturnCode.Unstable)
+    end
+    if !isfinite(reltol) || !isfinite(abstol) || reltol < 0.0 || abstol < 0.0 || (reltol == 0.0 && abstol == 0.0)
+        return (; t=ts, u=us, retcode=ReturnCode.DtNaN)
+    end
+    if !isfinite(t0) || !isfinite(tf)
+        return (; t=ts, u=us, retcode=ReturnCode.DtNaN)
+    end
+    if t0 >= tf
+        return (; t=ts, u=us, retcode=ReturnCode.Success)
+    end
+
+    f0 = rhs(u0, p, t0)
+    if !all(isfinite, f0)
+        return (; t=ts, u=us, retcode=ReturnCode.Unstable)
+    end
+
+    dtmax = tf - t0
+    cur_dt = if dt === nothing
+        _r23_initdt(rhs, u0, f0, p, t0, tf, reltol, abstol, dtmin)
+    else
+        dt
+    end
+    if !isfinite(cur_dt) || cur_dt <= 0.0
+        code = isnan(cur_dt) ? ReturnCode.DtNaN : ReturnCode.DtLessThanMin
+        return (; t=ts, u=us, retcode=code)
+    end
+
+    I5 = SMatrix{5,5,Float64,25}(
+        1, 0, 0, 0, 0,
+        0, 1, 0, 0, 0,
+        0, 0, 1, 0, 0,
+        0, 0, 0, 1, 0,
+        0, 0, 0, 0, 1
+    )
+    J = zero(SMatrix{5,5,Float64,25})
+    dT = zero(SVector{5,Float64})
+    last_dtγ = 0.0
+    pending_dtγ = 0.0
+    t = t0
+    u = u0
+    qold = _R23_QOLDINIT
+    iter = 0
+    success_iter = 0
+    accept_step = true
+    last_EEst = 0.0
+
+    while t < tf
+        iter += 1
+        if !isfinite(cur_dt)
+            return (; t=ts, u=us, retcode=ReturnCode.DtNaN)
+        end
+        if iter > maxiters
+            return (; t=ts, u=us, retcode=ReturnCode.MaxIters)
+        end
+
+        cur_dt = min(dtmax, cur_dt)
+        cur_dt = max(cur_dt, max(eps(t), dtmin))
+        distance = tf - t
+        tstop_tol = 100.0 * eps(max(abs(t), abs(tf)))
+        dtpropose = cur_dt
+        next_step_tstop = !(cur_dt + tstop_tol < distance)
+        h = next_step_tstop ? distance : min(cur_dt, distance)
+
+        if dtmin > 0.0 && h <= dtmin && (!accept_step || t + h < tf)
+            return (; t=ts, u=us, retcode=ReturnCode.DtLessThanMin)
+        elseif !accept_step && h <= eps(t)
+            return (; t=ts, u=us, retcode=ReturnCode.DtLessThanMin)
+        end
+        if next_step_tstop && abs(h) < eps(abs(t))
+            return (; t=ts, u=us, retcode=ReturnCode.Success)
+        end
+
+        dtγ = h * _R23_D
+        neginvdtγ = -inv(dtγ)
+        # Match OrdinaryDiffEqRosenbrock.Rosenbrock23 W-method Jacobian reuse policy.
+        need_jac = (iter == 1) || !accept_step || iszero(last_dtγ) || last_EEst > 1.0 ||
+                   abs(dtγ / last_dtγ - 1.0) > _R23_JAC_REUSE_GAMMA_TOL
+        if need_jac
+            J, dT = _r23_fd_jac_tgrad(rhs, u, f0, p, t, tf)
+            if !all(isfinite, J) || !all(isfinite, dT)
+                accept_step = false
+                last_EEst = 2.0
+                cur_dt = h * 0.2
+                continue
+            end
+            pending_dtγ = dtγ
+        end
+
+        luW = lu(J + neginvdtγ * I5; check=false)
+        if !issuccess(luW)
+            accept_step = false
+            last_EEst = 2.0
+            cur_dt = h * 0.2
+            continue
+        end
+
+        k1 = (luW \ (f0 + dtγ * dT)) * neginvdtγ
+        t_mid = t + h / 2.0
+        f1 = rhs(u + (h / 2.0) * k1, p, t_mid)
+        k2 = (luW \ (f1 - k1)) * neginvdtγ + k1
+        u_new = u + h * k2
+        t_end = next_step_tstop ? tf : t + h
+        f2 = rhs(u_new, p, t_end)
+        k3 = (luW \ (f2 - _R23_C32 * (k2 - f1) - 2.0 * (k1 - f0) + h * dT)) * neginvdtγ
+        err = (h / 6.0) * (k1 - 2.0 * k2 + k3)
+
+        scale = abstol .+ reltol .* max.(abs.(u), abs.(u_new))
+        EEst = _r23_rms(err ./ scale)
+
+        if !all(isfinite, u_new) || !all(isfinite, f2) || !isfinite(EEst)
+            accept_step = false
+            last_EEst = 2.0
+            cur_dt = h * 0.2
+            continue
+        end
+
+        last_EEst = EEst
+        if EEst <= 1.0
+            accept_step = true
+            inv_qmax = success_iter == 0 ? _R23_INV_QMAX_FIRST : _R23_INV_QMAX
+            q = if iszero(EEst)
+                inv_qmax
+            else
+                q11 = _r23_fastpower(EEst, _R23_BETA1)
+                q_div = q11 / (_r23_fastpower(qold, _R23_BETA2) * _R23_GAMMA)
+                max(inv_qmax, min(_R23_INV_QMIN, q_div))
+            end
+            if _R23_QSTEADY_MIN <= q <= _R23_QSTEADY_MAX
+                q = 1.0
+            end
+            qold = max(EEst, _R23_QOLDINIT)
+            dt_base = next_step_tstop ? dtpropose : h
+            cur_dt = clamp(dt_base / q, max(eps(t_end), dtmin), dtmax)
+            last_dtγ = pending_dtγ
+            success_iter += 1
+            t = t_end
+            u = u_new
+            f0 = f2
+            push!(ts, t)
+            push!(us, u)
+            next_step_tstop && break
+        else
+            accept_step = false
+            q11 = _r23_fastpower(EEst, _R23_BETA1)
+            cur_dt = h / min(_R23_INV_QMIN, q11 / _R23_GAMMA)
+        end
+    end
+
+    return (; t=ts, u=us, retcode=ReturnCode.Success)
 end
 
 """
@@ -162,28 +429,23 @@ function lar_run(equil_input::EquilibriumConfig, lar_config::LargeAspectRatioCon
     ma = lar_input.ma
     mtau = lar_input.mtheta
 
-    function dydr(du, u, p, r)
-        lar_input = p
-        return lar_der(du, r, u, lar_input)
-    end
-
     r0, y0 = lar_init_conditions(rmin, lar_input)
+    u0 = SVector{5,Float64}(y0[1], y0[2], y0[3], y0[4], y0[5])
     tspan = (r0, lar_a)
-    p = lar_input
+    rtol = Float64(equil_input.flux_surface_rtol)
+    atol = Float64(equil_abstol(rtol))
 
-    prob = ODEProblem(dydr, y0, tspan, p)
-
-    sol = solve(prob, Rosenbrock23(; autodiff=false); reltol=equil_input.flux_surface_rtol, abstol=equil_abstol(equil_input.flux_surface_rtol), dense=false)
+    sol = _lar_rosenbrock23_solve(_lar_rhs, u0, tspan, lar_input; reltol=rtol, abstol=atol)
     check_equil_solve(sol, "large-aspect-ratio radial profiles")
 
     r_arr = sol.t
-    y_mat = reduce(hcat, sol.u)'
+    u_arr = sol.u
     steps = length(r_arr)
 
     temp = zeros(steps, 9)
     for i in 1:steps
         r = r_arr[i]
-        @views y = y_mat[i, :]
+        y = u_arr[i]
         x = r / lar_a
         xfac = 1 - x^2
         pval = p00 * xfac^lar_input.p_pres

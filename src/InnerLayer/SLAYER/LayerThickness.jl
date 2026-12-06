@@ -5,8 +5,6 @@
 # Distinct from the matching Δ of Riccati.jl: a reduced Riccati ODE at the electron diamagnetic frequency gives the
 # ratio delta_s/d_beta, which depends only on Q_e, P_perp, P_tor, tau and D_norm.
 
-using OrdinaryDiffEqRosenbrock
-
 # ---------------------------------------------------------------------
 # Pre-computed q-independent constants for the del_s Riccati ODE.
 # Normalisation block:
@@ -57,7 +55,7 @@ end
     riccati_del_s(p::SLAYERParameters;
                   q_start=5*p.D_norm, q_min=1e-5,
                   reltol=1e-10, abstol=1e-10, maxiters=50_000,
-                  solver=Rodas5P(autodiff=false)) -> ComplexF64
+                  solver=nothing) -> ComplexF64
 
 Solve the SLAYER `del_s` inner-layer Riccati ODE and return the
 **dimensionless** layer-thickness ratio `δ_s / d_β` at one rational
@@ -68,6 +66,10 @@ to `q_min`, with asymptotic boundary value `W = −α·q_start² − 0.5`,
 `α = √(P̂_⊥ / (1 + 1/τ))`. The result is
 `−(π / √(1 + 1/τ)) · W′(q_min)`, evaluated from a single RHS call at the
 inner endpoint.
+
+By default (`solver=nothing`), runs the built-in zero-allocation scalar
+`Rodas5P` stepper with analytic Jacobian; pass any SciML/OrdinaryDiffEq
+algorithm (e.g. `Tsit5()`) to delegate to `SciMLBase.solve`.
 
 Returns `NaN + NaN·im` if the stiff integration does not converge (the
 caller treats this as a missing diagnostic rather than a hard error).
@@ -81,7 +83,7 @@ function riccati_del_s(p::SLAYERParameters;
     reltol::Real=1e-10,
     abstol::Real=1e-10,
     maxiters::Integer=50_000,
-    solver=Rodas5P(; autodiff=false))
+    solver=nothing)
     if !(q_start > q_min)
         @debug "riccati_del_s: degenerate integration span" q_start q_min p.D_norm
         return ComplexF64(NaN, NaN)
@@ -93,18 +95,29 @@ function riccati_del_s(p::SLAYERParameters;
     α = sqrt(c.Pperp_hat * c.inv_c)
     W0 = ComplexF64(-α * q_start^2 - 0.5)
 
-    f = ODEFunction{false}(_dels_rhs; jac=_dels_jac)
-    prob = ODEProblem(f, W0, (q_start, q_min), c)
-    sol = solve(prob, solver;
-        reltol=reltol, abstol=abstol, maxiters=maxiters,
-        save_everystep=false, dense=false)
+    if solver === nothing
+        W_end, retcode = _rodas5p_scalar_solve(
+            _dels_rhs, _dels_jac, W0, Float64(q_start), Float64(q_min), c;
+            reltol=Float64(reltol), abstol=Float64(abstol), maxiters=Int(maxiters)
+        )
+        if retcode !== :Success
+            @debug "SLAYER riccati_del_s did not return Success" retcode
+            return ComplexF64(NaN, NaN)
+        end
+    else
+        f = ODEFunction{false}(_dels_rhs; jac=_dels_jac)
+        prob = ODEProblem(f, W0, (q_start, q_min), c)
+        sol = solve(prob, solver;
+            reltol=reltol, abstol=abstol, maxiters=maxiters,
+            save_everystep=false, dense=false)
 
-    if sol.retcode != ReturnCode.Success
-        @debug "SLAYER riccati_del_s did not return Success" sol.retcode
-        return ComplexF64(NaN, NaN)
+        if sol.retcode != ReturnCode.Success
+            @debug "SLAYER riccati_del_s did not return Success" sol.retcode
+            return ComplexF64(NaN, NaN)
+        end
+        W_end = sol.u[end]
     end
 
-    W_end = sol.u[end]
     dW_end = _dels_rhs(W_end, c, q_min)
     return -(π / sqrt(c.one_plus)) * dW_end
 end

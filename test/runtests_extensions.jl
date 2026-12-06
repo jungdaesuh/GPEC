@@ -1,8 +1,8 @@
 @testset "optional package extensions" begin
     using Test
 
-    # The package's own project keeps IMASdd as a weak dependency while DelaunayTriangulation
-    # remains an eager dependency so default AMR tearing workflows work without extra `using` calls.
+    # IMASdd stays a weak dependency, while DelaunayTriangulation and OrdinaryDiffEqRosenbrock
+    # are test-only extras; default AMR tearing and LAR/SLAYER ODEs run on built-in kernels.
     project = pkgdir(GeneralizedPerturbedEquilibrium)
     script = """
     using Test
@@ -17,12 +17,13 @@
         error("expected an exception")
     end
 
-    @testset "GPEC loads without optional IMASdd extension while AMR tearing works eagerly" begin
+    @testset "GPEC loads without optional extensions or pruned extras while AMR tearing works eagerly" begin
         loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
         @test !("IMASdd" in loaded)
-        @test "DelaunayTriangulation" in loaded
+        @test !("DelaunayTriangulation" in loaded)
+        @test !("OrdinaryDiffEqRosenbrock" in loaded)
 
-        # AMR contour extraction works out of the box without an extra `using DelaunayTriangulation`.
+        # AMR contour extraction works out of the box without loading DelaunayTriangulation.
         D = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
         amr = D.amr_scan(Q -> ComplexF64(Q) - (0.3 + 0.4im), (-1.0, 1.0), (-1.0, 1.0); nre0=4, nim0=4, passes=1)
         gr = D.find_growth_rates(amr, 1.0)

@@ -5,8 +5,6 @@
 # the highest-γ root. Regular grids use Contour.jl; AMR scans use Delaunay triangulation and marching triangles.
 
 using Contour
-using DelaunayTriangulation
-using Random: Xoshiro
 
 # ---------- Public result struct and entry points ----------
 
@@ -990,9 +988,9 @@ function _extract_growth_rates_amr(Q::Vector{ComplexF64},
         throw(ArgumentError("_extract_growth_rates_amr: need ≥ 3 points to triangulate"))
 
     pts = [(real(q), imag(q)) for q in Q]
-    # AMR grids are full of cocircular points, where the Delaunay triangulation is not unique and
-    # the randomized insertion order picks the diagonals; a fixed seed makes the contours reproducible.
-    tri = triangulate(pts; rng=Xoshiro(0))
+    # Exact-predicate Bowyer-Watson with deterministic index-based SoS breaks AMR cocircular ties
+    # without drawing from any RNG.
+    tris = _delaunay_triangulate_2d(pts)
 
     # Segment types (carry complementary-field value at each endpoint)
     re_segs = NamedTuple{(:p1, :p2, :a1, :a2),
@@ -1000,8 +998,7 @@ function _extract_growth_rates_amr(Q::Vector{ComplexF64},
     im_segs = NamedTuple{(:p1, :p2, :a1, :a2),
         Tuple{ComplexF64,ComplexF64,Float64,Float64}}[]
 
-    for T in each_solid_triangle(tri)
-        i1, i2, i3 = T
+    for (i1, i2, i3) in tris
         p1 = Q[i1]
         p2 = Q[i2]
         p3 = Q[i3]
