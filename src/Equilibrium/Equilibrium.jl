@@ -21,7 +21,7 @@ module Equilibrium
 
 # --- Module-level Dependencies ---
 
-using Printf, OrdinaryDiffEqVerner, OrdinaryDiffEqLowOrderRK, OrdinaryDiffEqRosenbrock, DiffEqCallbacks, LinearAlgebra, HDF5
+using Printf, OrdinaryDiffEqVerner, OrdinaryDiffEqTsit5, OrdinaryDiffEqRosenbrock, DiffEqCallbacks, LinearAlgebra, HDF5
 using Statistics: median
 using Roots
 using TOML

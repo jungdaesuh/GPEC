@@ -1,6 +1,11 @@
 using HDF5
 using TOML
 
+const _HAS_LOW_ORDER_RK = Base.find_package("OrdinaryDiffEqLowOrderRK") !== nothing
+if _HAS_LOW_ORDER_RK
+    import OrdinaryDiffEqLowOrderRK
+end
+
 # The LocalStability stage on the coarse Solovev fixture deck (mpsi=16): the named profiles of
 # solve(LocalStabilityProblem, Ballooning()) against their kernels.
 @testset "LocalStability" begin
@@ -260,21 +265,32 @@ using TOML
         @test isapprox(LS._ballooning_fastpower(0.5, 0.17), 0.5^0.17; rtol=1e-3)
         @test isinf(LS._ballooning_fastpower(Inf, 0.17))
 
-        # Direct parity against OrdinaryDiffEqLowOrderRK.DP5() via compute_ballooning_ode.
+        # Direct parity against OrdinaryDiffEqLowOrderRK.DP5() via compute_ballooning_ode
+        # (executed under Pkg.test() where OrdinaryDiffEqLowOrderRK is in [targets].test;
+        # cleanly skipped when running direct `--project=. test/runtests.jl` without test extras).
         cd = LS.prepare_ballooning_coefficients(8, equil; theta_k=0.0)
         ode_spec = cd.ode_coefficient_spline
-        got_dp = LS.integrate_ballooning_ode(ode_spec; theta_k=0.0, tol=1e-8).value
-        params_ref = (
-            itp=ode_spec.itp, coeffs=zeros(Float64, 7),
-            theta_min=first(ode_spec.xs), theta_period=last(ode_spec.xs) - first(ode_spec.xs),
-            hint=Ref(1)
-        )
-        prob_l = LS.OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
-        prob_r = LS.OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
-        sol_l = LS.OrdinaryDiffEqLowOrderRK.solve(prob_l, LS.OrdinaryDiffEqLowOrderRK.DP5(); reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
-        sol_r = LS.OrdinaryDiffEqLowOrderRK.solve(prob_r, LS.OrdinaryDiffEqLowOrderRK.DP5(); reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
-        ref_dp = (sol_r.u[end][2] / sol_r.u[end][1]) - (sol_l.u[end][2] / sol_l.u[end][1])
-        @test isapprox(got_dp, ref_dp; atol=1e-12, rtol=1e-12)
+        if _HAS_LOW_ORDER_RK
+            got_dp = LS.integrate_ballooning_ode(ode_spec; theta_k=0.0, tol=1e-8).value
+            params_ref = (
+                itp=ode_spec.itp, coeffs=zeros(Float64, 7),
+                theta_min=first(ode_spec.xs), theta_period=last(ode_spec.xs) - first(ode_spec.xs),
+                hint=Ref(1)
+            )
+            prob_l = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
+            prob_r = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
+            sol_l = OrdinaryDiffEqLowOrderRK.solve(
+                prob_l, OrdinaryDiffEqLowOrderRK.DP5();
+                reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+            sol_r = OrdinaryDiffEqLowOrderRK.solve(
+                prob_r, OrdinaryDiffEqLowOrderRK.DP5();
+                reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+            ref_dp = (sol_r.u[end][2] / sol_r.u[end][1]) - (sol_l.u[end][2] / sol_l.u[end][1])
+            @test isapprox(got_dp, ref_dp; atol=1e-12, rtol=1e-12)
+        else
+            loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
+            @test !("OrdinaryDiffEqLowOrderRK" in loaded)
+        end
 
         # Direct failure-path tests: initial NaN, late mid-trajectory NaN, minimum-step abort, and maxiters cap.
         bad_init_itp = (out, th; hint=nothing) -> (fill!(out, NaN); out)
@@ -310,5 +326,40 @@ using TOML
             maxiters=2
         )
         @test !ok_maxit && all(isnan, y_maxit)
+    end
+
+    @testset "fresh-process precompiled FFTW cache safety (mtheta=64)" begin
+        # Precompile.jl runs LocalStability at mtheta=64; FFTW plans must never survive
+        # pkgimage serialization as C_NULL pointers, and diagnostic counters must start at 0.
+        project = pkgdir(GeneralizedPerturbedEquilibrium)
+        script = """
+        using Test
+        using GeneralizedPerturbedEquilibrium
+        G = GeneralizedPerturbedEquilibrium
+        LS = G.LocalStability
+        @test isempty(LS._BALLOONING_FFT_PLAN_CACHE)
+        @test LS._BALLOONING_SPLINE_HITS[] == 0
+        @test LS._BALLOONING_PPRIME_BASIS_HITS[] == 0
+        @test G.Equilibrium._DIRECT_REINIT_HITS[] == 0
+        @test G.ForceFreeStates._RICCATI_REINIT_HITS[] == 0
+        @test G.KineticForces._BOUNCE_SCRATCH_HITS[] == 0
+        eq = G.Equilibrium.PlasmaEquilibrium(
+            G.Equilibrium.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+                grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995,
+                mpsi=16, mtheta=64, flux_surface_rtol=1e-7),
+            G.Equilibrium.SolovevConfig(; mr=64, mz=64, ma=64, elongation=1.6, a=0.33, r0=1.0, q0=1.9)
+        )
+        res = G.solve(G.LocalStabilityProblem(eq; theta_k=0.0, alpha_boundary_scan=false), G.Ballooning())
+        @test all(isfinite, res.D_I)
+        @test all(isfinite, res.ballooning_Delta_prime)
+        println("FRESH_MTHETA64_PASS")
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --project=$project -t 1 -e $script`
+        out = IOBuffer()
+        ok = success(pipeline(cmd; stdout=out, stderr=out))
+        log = String(take!(out))
+        ok || @error "fresh mtheta=64 subprocess failed" log
+        @test ok
+        @test occursin("FRESH_MTHETA64_PASS", log)
     end
 end

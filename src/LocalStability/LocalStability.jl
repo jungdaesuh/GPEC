@@ -4,7 +4,6 @@ module LocalStability
 # scans. Depends only on Equilibrium (plus math libraries) — no stability-solver state.
 using LinearAlgebra
 using FFTW
-using OrdinaryDiffEqLowOrderRK
 using FastInterpolations
 using StaticArrays: SVector
 import CommonSolve
@@ -18,5 +17,7 @@ export LocalStabilityProblem, Ballooning, LocalStabilityResult, mercier_D_I
 export compute_ballooning_stability!, ballooning_alpha_boundary, ballooning_alpha_boundaries
 
 include("Output.jl")
+
+__init__() = reset_caches!()
 
 end

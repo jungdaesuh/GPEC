@@ -408,7 +408,12 @@ function _ballooning_fft_plans(n::Int)
     lock(_BALLOONING_FFT_PLAN_LOCK)
     try
         cached = get(_BALLOONING_FFT_PLAN_CACHE, n, nothing)
-        cached === nothing || return cached
+        if cached !== nothing
+            if cached[1].plan != C_NULL && cached[2].p.plan != C_NULL
+                return cached
+            end
+            delete!(_BALLOONING_FFT_PLAN_CACHE, n)
+        end
 
         plans = (
             FFTW.plan_fft(Vector{ComplexF64}(undef, n)),
@@ -431,6 +436,25 @@ function _ballooning_fft_plans(n::Int)
     finally
         unlock(_BALLOONING_FFT_PLAN_LOCK)
     end
+end
+
+"""
+    reset_caches!()
+
+Clear cached FFTW plans (which carry raw C pointers invalid across pkgimage/sysimage
+deserialization) and reset LocalStability diagnostic hit counters.
+"""
+function reset_caches!()
+    lock(_BALLOONING_FFT_PLAN_LOCK)
+    try
+        empty!(_BALLOONING_FFT_PLAN_CACHE)
+        empty!(_BALLOONING_FFT_PLAN_ORDER)
+    finally
+        unlock(_BALLOONING_FFT_PLAN_LOCK)
+    end
+    _reset_ballooning_spline_hits!()
+    _reset_ballooning_pprime_basis_hits!()
+    return nothing
 end
 
 function _periodic_fft_lowpass_derivative(
