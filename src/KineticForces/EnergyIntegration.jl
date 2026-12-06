@@ -376,6 +376,22 @@ end
 
 @assert isbitstype(ResonantIntegrandU)
 
+"""
+    ResonantCoCounterIntegrandU
+
+`isbits` callable summing the pole-subtracted co-passing (`+wb`) and counter-passing (`-wb`)
+energy integrands in `u = √x`. Used as the exact scalar fallback for fused circulating-orbit
+GK15 segments.
+"""
+struct ResonantCoCounterIntegrandU
+    f_co::ResonantIntegrandU
+    f_ctr::ResonantIntegrandU
+end
+
+@assert isbitstype(ResonantCoCounterIntegrandU)
+
+@inline (f::ResonantCoCounterIntegrandU)(u::Float64)::ComplexF64 = f.f_co(u) + f.f_ctr(u)
+
 @inline function (f::ResonantIntegrandU)(u::Float64)::ComplexF64
     x = u * u
     val = _energy_integrand_real_u(u, f.p)
@@ -415,7 +431,7 @@ Exact scalar G7-K15 evaluation on `(a, b)` using 15 scalar calls to `f` in `Quad
 node and accumulation order, reproducing `QuadGK` roundoff bit-for-bit.  Serves as the exact
 fallback for [`_gk15_segment`](@ref) outside the SIMD path's proven-safe domain.
 """
-@inline function _gk15_segment_scalar(f::ResonantIntegrandU, a::Float64, b::Float64)
+@inline function _gk15_segment_scalar(f::Union{ResonantIntegrandU,ResonantCoCounterIntegrandU}, a::Float64, b::Float64)
     @inbounds begin
         s = 0.5 * (b - a)
         f0 = f(a + s)
@@ -746,6 +762,132 @@ end
     return true, QuadGK.Segment(a, b, Ik_s, E)
 end
 
+# 16-lane fused SIMD G7-K15 segment for circulating co-passing (+wb) + counter-passing (-wb).
+# Evaluates shared u, x, _fast_exp_neg(x), x25, num_re, u³, n_f*(we + wd*x) once per lane and
+# computes both resonance denominators simultaneously; falls back cleanly to exact scalar
+# `_gk15_segment_scalar` whenever either branch leaves the proven-safe SIMD domain.
+@inline function _gk15_segment_simd_co_counter_pre(pre::_GK15SimdPrecomp, a::Float64, b::Float64,
+    ::Val{NP}, ::Val{HARM})::Tuple{Bool,QuadGK.Segment{Float64,ComplexF64,Float64}} where {NP,HARM}
+    dummy = QuadGK.Segment{Float64,ComplexF64,Float64}(a, b, zero(ComplexF64), 0.0)
+    pre.ok || return false, dummy
+    (0.0 <= a && a < b && b <= _SIMD_UMAX) || return false, dummy
+    s = 0.5 * (b - a)
+    if HARM
+        u_lo = a + (1.0 + _GK15_X[1]) * s
+        (u_lo * u_lo * u_lo >= _FAST_DIV_LO) || return false, dummy
+    end
+    is_maxw = pre.is_maxw
+    qt = pre.qt
+    wn_we = pre.wn_we
+    wt = pre.wt
+    wn_we2 = pre.wn_we2
+    we = pre.we
+    wd = pre.wd
+    n_f = pre.n_f
+    leff_wb = pre.leff_wb
+    a_d = pre.a_d
+    a_d2 = pre.a_d2
+    xp1_r = pre.xp1_r; dy1_sq = pre.dy1_sq; r1_r = pre.r1_r; r1_i = pre.r1_i; r1i_dy1 = pre.r1i_dy1; r1r_dy1 = pre.r1r_dy1
+    xp2_r = pre.xp2_r; dy2_sq = pre.dy2_sq; r2_r = pre.r2_r; r2_i = pre.r2_i; r2i_dy2 = pre.r2i_dy2; r2r_dy2 = pre.r2r_dy2
+
+    ik_re = 0.0
+    ik_im = 0.0
+    ig_re = 0.0
+    ig_im = 0.0
+    term_norm = 0.0
+    unsafe = false
+    @inbounds @simd ivdep for k in 1:16
+        u = a + _GK15_1PX16[k] * s
+        x = u * u
+        emx = _fast_exp_neg(x)
+        x25 = x * x * u
+        num_re = (ifelse(is_maxw, wn_we + wt * (x - 1.5), wn_we2)) * x25
+        num_re = ifelse(qt, num_re * (x - 2.5), num_re) * emx
+        n_we_wd = n_f * (we + wd * x)
+        lw_u = leff_wb * u
+        b_co = n_we_wd + lw_u
+        b_ctr = n_we_wd - lw_u
+        if HARM
+            u3 = x * u
+            b_co_eff = b_co * u3
+            b_ctr_eff = b_ctr * u3
+            num_eff = num_re * u3
+        else
+            b_co_eff = b_co
+            b_ctr_eff = b_ctr
+            num_eff = num_re
+        end
+        d2_co = a_d2 + b_co_eff * b_co_eff
+        d2_ctr = a_d2 + b_ctr_eff * b_ctr_eff
+        bad = !(d2_co >= _SIMD_D_LO) | !(d2_co <= _SIMD_D_HI) |
+              !(d2_ctr >= _SIMD_D_LO) | !(d2_ctr <= _SIMD_D_HI) |
+              !_in_safe_div_range(num_eff) |
+              !_in_safe_div_range(b_co_eff) | !_in_safe_div_range(b_ctr_eff) |
+              (HARM & (!_in_safe_div_range(num_re) | !_in_safe_div_range(b_co) | !_in_safe_div_range(b_ctr)))
+        inv_co = num_eff / ifelse(d2_co >= _SIMD_D_LO, d2_co, 1.0)
+        inv_ctr = num_eff / ifelse(d2_ctr >= _SIMD_D_LO, d2_ctr, 1.0)
+        vr_co = a_d * inv_co
+        vi_co = -b_co_eff * inv_co
+        vr_ctr = a_d * inv_ctr
+        vi_ctr = -b_ctr_eff * inv_ctr
+        vr = vr_co + vr_ctr
+        vi = vi_co + vi_ctr
+        w2 = 2.0 * u
+        wk = _GK15_WK16[k]
+        if NP >= 1
+            lane_norm = abs(vr_co) + abs(vi_co) + abs(vr_ctr) + abs(vi_ctr)
+            dx1 = x - xp1_r
+            d1 = dx1 * dx1 + dy1_sq
+            bad |= !(d1 >= _SIMD_D_LO) | !(d1 <= _SIMD_D_HI) | !_in_safe_div_range(dx1)
+            id1 = 1.0 / ifelse(d1 >= _SIMD_D_LO, d1, 1.0)
+            p1_r = (r1_r * dx1 + r1i_dy1) * id1
+            p1_i = (r1_i * dx1 - r1r_dy1) * id1
+            lane_norm += abs(p1_r) + abs(p1_i)
+            vr -= p1_r
+            vi -= p1_i
+            if NP >= 2
+                dx2 = x - xp2_r
+                d2p = dx2 * dx2 + dy2_sq
+                bad |= !(d2p >= _SIMD_D_LO) | !(d2p <= _SIMD_D_HI) | !_in_safe_div_range(dx2)
+                id2 = 1.0 / ifelse(d2p >= _SIMD_D_LO, d2p, 1.0)
+                p2_r = (r2_r * dx2 + r2i_dy2) * id2
+                p2_i = (r2_i * dx2 - r2r_dy2) * id2
+                lane_norm += abs(p2_r) + abs(p2_i)
+                vr -= p2_r
+                vi -= p2_i
+            end
+            term_norm = muladd(lane_norm * w2, wk, term_norm)
+        end
+        v_re = vr * w2
+        v_im = vi * w2
+        ik_re = muladd(v_re, wk, ik_re)
+        ik_im = muladd(v_im, wk, ik_im)
+        ig_re = muladd(v_re, _GK15_WG16[k], ig_re)
+        ig_im = muladd(v_im, _GK15_WG16[k], ig_im)
+        unsafe |= bad
+    end
+    unsafe && return false, dummy
+    if NP >= 1 && term_norm > 400.0 * (abs(ik_re) + abs(ik_im))
+        return false, dummy
+    end
+    Ik_s = ComplexF64(ik_re * s, ik_im * s)
+    Ig_s = ComplexF64(ig_re * s, ig_im * s)
+    E = _fast_abs_complex(Ik_s - Ig_s)
+    (isfinite(E) && isfinite(real(Ik_s)) && isfinite(imag(Ik_s))) || return false, dummy
+    return true, QuadGK.Segment(a, b, Ik_s, E)
+end
+
+@inline function _gk15_segment_co_counter_pre(f::ResonantCoCounterIntegrandU, pre::_GK15SimdPrecomp,
+    a::Float64, b::Float64, ::Val{NP}, ::Val{HARM},
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing) where {NP,HARM}
+    ok, seg = _gk15_segment_simd_co_counter_pre(pre, a, b, Val(NP), Val(HARM))
+    if ok
+        simd_hits === nothing || (simd_hits[] += 1)
+        return seg
+    end
+    return _gk15_segment_scalar(f, a, b)
+end
+
 """
     _gk15_segment(f, a, b, simd_hits=nothing) → QuadGK.Segment
 
@@ -936,7 +1078,62 @@ function _gk15_integrate_u_simd(f::ResonantIntegrandU, pts::Vector{Float64}, npt
     return I, E
 end
 
-function _gk15_integrate_u_impl(f::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+function _gk15_integrate_u_co_counter_simd(f::ResonantCoCounterIntegrandU,
+    f_union::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+    atol::Float64, rtol::Float64, segbuf, ::Val{NP}, ::Val{HARM},
+    simd_hits::Union{Nothing,Base.RefValue{Int}})::Tuple{ComplexF64,Float64} where {NP,HARM}
+    pre = _prep_gk15_simd(f_union, Val(NP), Val(HARM))
+    pre.ok || return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(false), nothing)
+    segs = segbuf === nothing ?
+        Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}(undef, max(npts - 1, 1)) : segbuf
+    nseg = npts - 1
+    nseg >= 1 || return zero(ComplexF64), 0.0
+    resize!(segs, nseg)
+    @inbounds for i in 1:nseg
+        segs[i] = _gk15_segment_co_counter_pre(f, pre, pts[i], pts[i+1], Val(NP), Val(HARM), simd_hits)
+    end
+    I = segs[1].I
+    E = segs[1].E
+    @inbounds for i in 2:nseg
+        I += segs[i].I
+        E += segs[i].E
+    end
+
+    maxevals = 10^7
+    numevals = 15 * nseg
+    if numevals >= maxevals || E <= atol || E <= rtol * _fast_abs_complex(I)
+        return I, E
+    end
+
+    _gk15_heapify!(segs)
+    while E > atol && E > rtol * _fast_abs_complex(I) && numevals < maxevals
+        s = _gk15_heappop!(segs)
+        mid = (s.a + s.b) / 2
+        if _gk15_endpoint_roundoff(s.a, mid) || _gk15_endpoint_roundoff(mid, s.b)
+            _gk15_heappush!(segs, s)
+            break
+        end
+        s1 = _gk15_segment_co_counter_pre(f, pre, s.a, mid, Val(NP), Val(HARM), simd_hits)
+        s2 = _gk15_segment_co_counter_pre(f, pre, mid, s.b, Val(NP), Val(HARM), simd_hits)
+        I = (I - s.I) + s1.I + s2.I
+        E = (E - s.E) + s1.E + s2.E
+        numevals += 30
+        _gk15_heappush!(segs, s1)
+        _gk15_heappush!(segs, s2)
+    end
+    I = segs[1].I
+    E = segs[1].E
+    @inbounds for i in 2:length(segs)
+        I += segs[i].I
+        E += segs[i].E
+    end
+    return I, E
+end
+
+@inline _gk15_eval_segment(::Val{false}, f::ResonantCoCounterIntegrandU, a::Float64, b::Float64,
+    simd_hits) = _gk15_segment_scalar(f, a, b)
+
+function _gk15_integrate_u_impl(f::Union{ResonantIntegrandU,ResonantCoCounterIntegrandU}, pts::Vector{Float64}, npts::Int,
     atol::Float64, rtol::Float64, segbuf, use_simd::Val{SIMD},
     simd_hits::Union{Nothing,Base.RefValue{Int}})::Tuple{ComplexF64,Float64} where {SIMD}
     segs = segbuf === nothing ?
@@ -1102,6 +1299,115 @@ pole's real part, and ±2/±10 widths around a narrow pole.  Allocation-free.
     return npts
 end
 
+@inline function _gk15_integrate_u_co_counter(f::ResonantCoCounterIntegrandU,
+    f_union::ResonantIntegrandU, pts::Vector{Float64}, npts::Int,
+    atol::Float64, rtol::Float64, segbuf,
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)::Tuple{ComplexF64,Float64}
+    np = f_union.npole
+    if f_union.p.nutype_id == 4
+        np == 0 && return _gk15_integrate_u_co_counter_simd(f, f_union, pts, npts, atol, rtol, segbuf, Val(0), Val(true), simd_hits)
+        np == 1 && return _gk15_integrate_u_co_counter_simd(f, f_union, pts, npts, atol, rtol, segbuf, Val(1), Val(true), simd_hits)
+        np == 2 && return _gk15_integrate_u_co_counter_simd(f, f_union, pts, npts, atol, rtol, segbuf, Val(2), Val(true), simd_hits)
+    else
+        np == 0 && return _gk15_integrate_u_co_counter_simd(f, f_union, pts, npts, atol, rtol, segbuf, Val(0), Val(false), simd_hits)
+        np == 1 && return _gk15_integrate_u_co_counter_simd(f, f_union, pts, npts, atol, rtol, segbuf, Val(1), Val(false), simd_hits)
+        np == 2 && return _gk15_integrate_u_co_counter_simd(f, f_union, pts, npts, atol, rtol, segbuf, Val(2), Val(false), simd_hits)
+    end
+    return _gk15_integrate_u_impl(f, pts, npts, atol, rtol, segbuf, Val(false), nothing)
+end
+
+"""
+    _energy_breakpoints_union!(pts, npole, xp1, xp2) → npts
+
+Sorted, tolerance-deduplicated `u = √x` breakpoints for the fused co+counter passing integral.
+Merges adjacent breakpoints whose panel width collapses under G7-K15 endpoint roundoff while
+always preserving the exact domain bounds `[0.0, sqrt(X_ENERGY_MAX)]`.
+"""
+@inline function _energy_breakpoints_union!(pts::Vector{Float64}, npole::Int,
+    xp1::ComplexF64, xp2::ComplexF64)::Int
+    npts = _energy_breakpoints!(pts, npole, xp1, xp2)
+    npts <= 2 && return npts
+    u_max = pts[npts]
+    m = 1
+    @inbounds for i in 2:npts
+        if pts[i] != pts[m] && !_gk15_endpoint_roundoff(pts[m], pts[i])
+            m += 1
+            pts[m] = pts[i]
+        end
+    end
+    @inbounds if m >= 2
+        pts[m] = u_max
+    else
+        m = 2
+        pts[2] = u_max
+    end
+    return m
+end
+
+"""
+    _integrate_energy_co_counter_fast(pk_co::EnergyKernelParams, atol, rtol, segbuf, pts_buf, simd_hits=nothing) → ComplexF64
+
+Fused circulating-orbit energy integral summing the co-passing (`+wb`) and counter-passing
+(`-wb`) branches over a single adaptive G7-K15 heap. Computes union resonance breakpoints from
+both branches, subtracts residues from both poles, and evaluates shared `u`, `x`, `exp(-x)`,
+numerator, and precession terms once per 16-lane AVX-512 SIMD panel.
+"""
+@noinline function _integrate_energy_co_counter_fast(pk_co::EnergyKernelParams, atol::Float64, rtol::Float64,
+    segbuf=nothing, pts_buf=nothing,
+    simd_hits::Union{Nothing,Base.RefValue{Int}}=nothing)::ComplexF64
+    if pk_co.f0type_id == 3
+        # CGL has no wb dependence: co and counter branches are identical.
+        val = _integrate_energy_fast(pk_co, atol, rtol, segbuf, pts_buf, simd_hits)
+        return val + val
+    end
+
+    pk_ctr = EnergyKernelParams(pk_co.wn, pk_co.wt, pk_co.we, pk_co.wd, -pk_co.wb, pk_co.nuk,
+        pk_co.leff, pk_co.n, pk_co.nufac, pk_co.qt, pk_co.nutype_id, pk_co.f0type_id)
+
+    np_co, xp1_co, xp2_co, r1_co, r2_co, contrib_co = _energy_poles(pk_co)
+    np_ctr, xp1_ctr, xp2_ctr, r1_ctr, r2_ctr, contrib_ctr = _energy_poles(pk_ctr)
+
+    # Combine poles across +wb and -wb (algebraically np_co + np_ctr <= 2; guard overflow safely).
+    np_tot = np_co
+    xp1 = xp1_co
+    xp2 = xp2_co
+    r1 = r1_co
+    r2 = r2_co
+    overflow = false
+    for k in 1:np_ctr
+        xp = k == 1 ? xp1_ctr : xp2_ctr
+        rk = k == 1 ? r1_ctr : r2_ctr
+        if np_tot == 1 && xp == xp1
+            r1 += rk
+        elseif np_tot == 0
+            np_tot = 1
+            xp1 = xp
+            r1 = rk
+        elseif np_tot == 1
+            np_tot = 2
+            xp2 = xp
+            r2 = rk
+        else
+            overflow = true
+            break
+        end
+    end
+    if overflow
+        return _integrate_energy_fast(pk_co, atol, rtol, segbuf, pts_buf, simd_hits) +
+               _integrate_energy_fast(pk_ctr, atol, rtol, segbuf, pts_buf, simd_hits)
+    end
+
+    f_co = ResonantIntegrandU(pk_co, np_co, xp1_co, xp2_co, r1_co, r2_co)
+    f_ctr = ResonantIntegrandU(pk_ctr, np_ctr, xp1_ctr, xp2_ctr, r1_ctr, r2_ctr)
+    f_cc = ResonantCoCounterIntegrandU(f_co, f_ctr)
+    f_union = ResonantIntegrandU(pk_co, np_tot, xp1, xp2, r1, r2)
+    pts = pts_buf === nothing ? Vector{Float64}(undef, MAX_ENERGY_BREAKS) : pts_buf
+    npts = _energy_breakpoints_union!(pts, np_tot, xp1, xp2)
+    smooth_val, err = _gk15_integrate_u_co_counter(f_cc, f_union, pts, npts, atol, rtol, segbuf, simd_hits)
+    check_inner_quadrature(smooth_val, err, atol, rtol, "energy")
+    return smooth_val + contrib_co + contrib_ctr
+end
+
 """
     _integrate_energy_fast(p::EnergyKernelParams, atol, rtol, segbuf, pts_buf) → ComplexF64
 
@@ -1207,5 +1513,8 @@ end
 # hot-path scratch construction off the first-call compile.
 precompile(_alloc_energy_segbuf, (Int,))
 precompile(_integrate_energy_fast, (
+    EnergyKernelParams, Float64, Float64,
+    Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}, Vector{Float64}))
+precompile(_integrate_energy_co_counter_fast, (
     EnergyKernelParams, Float64, Float64,
     Vector{QuadGK.Segment{Float64,ComplexF64,Float64}}, Vector{Float64}))

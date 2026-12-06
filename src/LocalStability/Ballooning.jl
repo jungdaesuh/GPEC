@@ -12,6 +12,8 @@ const _BALLOONING_PPRIME_BASIS_HITS = Threads.Atomic{Int}(0)
 _reset_ballooning_pprime_basis_hits!() = (_BALLOONING_PPRIME_BASIS_HITS[] = 0)
 const _BALLOONING_DIRECT_CUBIC_HITS = Threads.Atomic{Int}(0)
 _reset_ballooning_direct_cubic_hits!() = (_BALLOONING_DIRECT_CUBIC_HITS[] = 0)
+const _BALLOONING_FAST_EVAL_HITS = Threads.Atomic{Int}(0)
+_reset_ballooning_fast_eval_hits!() = (_BALLOONING_FAST_EVAL_HITS[] = 0)
 # Default ψ_N window of the α-boundary scans: mid-radius and pedestal, skipping the costly packed axis and far edge.
 const BALLOONING_SCAN_PSI_WINDOW = (0.1, 0.99)
 
@@ -37,6 +39,7 @@ function compute_ballooning_stability!(
     compute_delta_prime::Bool=true,
     ode_tol::Float64=1e-8,
     verbose::Bool=false,
+    fast_eval::Bool=false,
     _surface_bases=nothing,
     _perturb_psi_window::Union{Nothing,Tuple{Float64,Float64}}=nothing
 )
@@ -54,7 +57,9 @@ function compute_ballooning_stability!(
     n_theta = length(shared_theta_grid)
 
     function _eval_ballooning_surface!(flux_surface_index::Int, bf_fs_buf::Matrix{Float64},
-                                       n0_fs_buf::Matrix{Float64}, spline_ws)
+                                       n0_fs_buf::Matrix{Float64}, spline_ws,
+                                       y8_buf::Union{Nothing,Vector{SVector{8,Float64}}},
+                                       z8_buf::Union{Nothing,Vector{SVector{8,Float64}}})
         psi = xs[flux_surface_index]
         in_win = _surface_bases !== nothing && _perturb_psi_window !== nothing &&
                  _in_ballooning_scan_window(psi, psi_edge, _perturb_psi_window)
@@ -84,7 +89,10 @@ function compute_ballooning_stability!(
             result = integrate_ballooning_ode(
                 coeff_data.ode_coefficient_spline;
                 theta_k=theta_k,
-                tol=ode_tol
+                tol=ode_tol,
+                fast_eval=fast_eval,
+                _y8_buf=y8_buf,
+                _z8_buf=z8_buf
             )
             locstab_fs[flux_surface_index, 4] = result.value
         end
@@ -94,26 +102,32 @@ function compute_ballooning_stability!(
     if Utilities._use_threads() && num_psi >= 2
         # Checked-out per-task scratch pool (safe under `:greedy` task migration).
         n_slots = max(1, min(num_psi, Threads.nthreads()))
-        ws_pool = Channel{Tuple{Matrix{Float64},Matrix{Float64},_BallooningSplineWorkspace}}(n_slots)
+        ws_pool = Channel{Tuple{Matrix{Float64},Matrix{Float64},_BallooningSplineWorkspace,
+            Union{Nothing,Vector{SVector{8,Float64}}},Union{Nothing,Vector{SVector{8,Float64}}}}}(n_slots)
         for _ in 1:n_slots
-            put!(ws_pool, (Matrix{Float64}(undef, n_theta, 7), Matrix{Float64}(undef, n_theta, 4), _BallooningSplineWorkspace()))
+            y8_b = fast_eval ? Vector{SVector{8,Float64}}(undef, n_theta) : nothing
+            z8_b = fast_eval ? Vector{SVector{8,Float64}}(undef, n_theta) : nothing
+            put!(ws_pool, (Matrix{Float64}(undef, n_theta, 7), Matrix{Float64}(undef, n_theta, 4),
+                _BallooningSplineWorkspace(), y8_b, z8_b))
         end
 
         # All data is thread-local; `:greedy` scheduling measured fastest for this workload.
         Threads.@threads :greedy for flux_surface_index in 1:num_psi
-            local bf_fs_buf, n0_fs_buf, spline_ws = take!(ws_pool)
+            local bf_fs_buf, n0_fs_buf, spline_ws, y8_b, z8_b = take!(ws_pool)
             try
-                _eval_ballooning_surface!(flux_surface_index, bf_fs_buf, n0_fs_buf, spline_ws)
+                _eval_ballooning_surface!(flux_surface_index, bf_fs_buf, n0_fs_buf, spline_ws, y8_b, z8_b)
             finally
-                put!(ws_pool, (bf_fs_buf, n0_fs_buf, spline_ws))
+                put!(ws_pool, (bf_fs_buf, n0_fs_buf, spline_ws, y8_b, z8_b))
             end
         end
     else
         let bf_fs_buf = Matrix{Float64}(undef, n_theta, 7),
             n0_fs_buf = Matrix{Float64}(undef, n_theta, 4),
-            spline_ws = _BallooningSplineWorkspace()
+            spline_ws = _BallooningSplineWorkspace(),
+            y8_b = fast_eval ? Vector{SVector{8,Float64}}(undef, n_theta) : nothing,
+            z8_b = fast_eval ? Vector{SVector{8,Float64}}(undef, n_theta) : nothing
             for flux_surface_index in 1:num_psi
-                _eval_ballooning_surface!(flux_surface_index, bf_fs_buf, n0_fs_buf, spline_ws)
+                _eval_ballooning_surface!(flux_surface_index, bf_fs_buf, n0_fs_buf, spline_ws, y8_b, z8_b)
             end
         end
     end
@@ -474,6 +488,7 @@ function reset_caches!()
     _reset_ballooning_spline_hits!()
     _reset_ballooning_pprime_basis_hits!()
     _reset_ballooning_direct_cubic_hits!()
+    _reset_ballooning_fast_eval_hits!()
     return nothing
 end
 
@@ -731,6 +746,10 @@ mutable struct _BallooningPPrimeBasis{IB,IW}
     coeffs::Vector{Float64}
     hint::Base.RefValue{Int}
     is_uniform::Bool
+    is_strictly_uniform::Bool
+    h2_over_6::Float64
+    y8::Vector{SVector{8,Float64}}
+    z8_sc::Vector{SVector{8,Float64}}
 end
 
 # Reusable periodic cubic spline workspace bound to one surface's `theta_grid` and `(n_theta, 7)`
@@ -856,10 +875,18 @@ function _build_ballooning_pprime_basis(base::BallooningSurfaceBase)
     FastInterpolations.precompute_transpose!(work_itp)
     yp, zp = FastInterpolations._ensure_point_layout!(work_itp)
 
-    is_uniform = _check_uniform_ballooning_vec(work_itp.cache.x, first(theta_grid), last(theta_grid) - first(theta_grid), n_pts)
+    theta_min = first(theta_grid)
+    theta_period = last(theta_grid) - theta_min
+    is_uniform = _check_uniform_ballooning_vec(work_itp.cache.x, theta_min, theta_period, n_pts)
+    is_strictly_uniform = _check_strictly_uniform_ballooning_vec(work_itp.cache.x, theta_min, theta_period, n_pts)
+    h_nom = theta_period / (n_pts - 1)
+    h2_over_6 = (h_nom * h_nom) * (1.0 / 6.0)
     pb = _BallooningPPrimeBasis(
         base, theta_grid, basis_itp, basis_itp.y, basis_itp.z,
-        work_itp, yp, zp, Vector{Float64}(undef, 7), Ref(1), is_uniform
+        work_itp, yp, zp, Vector{Float64}(undef, 7), Ref(1), is_uniform,
+        is_strictly_uniform, h2_over_6,
+        Vector{SVector{8,Float64}}(undef, n_pts),
+        Vector{SVector{8,Float64}}(undef, n_pts)
     )
     _sync_pprime_constant_cols!(pb)
     return pb
@@ -921,6 +948,55 @@ function _combine_ballooning_pprime_basis!(
     @inbounds for k in (1, 2, 4)
         y[n_pts, k] = y[1, k]; yp[k, n_pts] = y[1, k]
         z[n_pts, k] = z[1, k]; zp[k, n_pts] = z[1, k]
+    end
+    if count_hit
+        Threads.atomic_add!(_BALLOONING_PPRIME_BASIS_HITS, 1)
+        Threads.atomic_add!(_BALLOONING_SPLINE_HITS, 1)
+    end
+    return pb.itp
+end
+
+# Opt-in L2b padded 8-lane combiner: packs channels 1:6 and pre-scaled (h²/6)*z into aligned
+# SVector{8,Float64} tables directly per Δp' trial with zero allocations.
+function _combine_ballooning_pprime_basis_padded!(
+    pb::_BallooningPPrimeBasis,
+    corr_pprime::Float64;
+    count_hit::Bool=true
+)
+    by = pb.by
+    bz = pb.bz
+    y = pb.itp.y
+    y8 = pb.y8
+    z8_sc = pb.z8_sc
+    n_pts = size(by, 1)
+    dp = corr_pprime
+    dp2 = dp * dp
+    h2_6 = pb.h2_over_6
+
+    @inbounds for idx in 1:n_pts
+        y1 = muladd(dp2, by[idx, 3], muladd(dp, by[idx, 2], by[idx, 1]))
+        z1 = muladd(dp2, bz[idx, 3], muladd(dp, bz[idx, 2], bz[idx, 1]))
+        y2 = muladd(dp, by[idx, 5], by[idx, 4])
+        z2 = muladd(dp, bz[idx, 5], bz[idx, 4])
+        y3 = by[idx, 6]
+        z3 = bz[idx, 6]
+        y4 = muladd(dp, by[idx, 8], by[idx, 7])
+        z4 = muladd(dp, bz[idx, 8], bz[idx, 7])
+        y5 = by[idx, 9]
+        z5 = bz[idx, 9]
+        y6 = by[idx, 10]
+        z6 = bz[idx, 10]
+
+        y[idx, 1] = y1
+        y[idx, 2] = y2
+        y8[idx] = SVector{8,Float64}(y1, y2, y3, y4, y5, y6, 0.0, 0.0)
+        z8_sc[idx] = SVector{8,Float64}(h2_6 * z1, h2_6 * z2, h2_6 * z3, h2_6 * z4, h2_6 * z5, h2_6 * z6, 0.0, 0.0)
+    end
+    @inbounds begin
+        y[n_pts, 1] = y[1, 1]
+        y[n_pts, 2] = y[1, 2]
+        y8[n_pts] = y8[1]
+        z8_sc[n_pts] = z8_sc[1]
     end
     if count_hit
         Threads.atomic_add!(_BALLOONING_PPRIME_BASIS_HITS, 1)
@@ -1099,8 +1175,52 @@ end
 function _ballooning_delta_prime_from_basis(
     pb::_BallooningPPrimeBasis,
     corr_pprime::Float64;
-    tol::Float64=1e-8
+    tol::Float64=1e-8,
+    fast_eval::Bool=false
 )::Float64
+    theta_min = first(pb.theta_grid)
+    theta_period = last(pb.theta_grid) - theta_min
+    if fast_eval && pb.is_strictly_uniform
+        itp = _combine_ballooning_pprime_basis_padded!(pb, corr_pprime; count_hit=true)
+        y_mat = itp.y
+        theta_scale = _ballooning_theta_scale(
+            @view(y_mat[:, 1]),
+            @view(y_mat[:, 2]),
+            @view(y_mat[:, 3])
+        )
+        theta_max = max(min(BALLOONING_THETA_MAX_CAP, BALLOONING_THETA_SCALE_MULTIPLIER * theta_scale), 10.0 * MATCHING_POINT)
+        n_cells = length(pb.theta_grid) - 1
+        pprime_chiprime = (pb.base.p0prime + corr_pprime) / pb.base.chi_prime0
+        Threads.atomic_add!(_BALLOONING_FAST_EVAL_HITS, 1)
+        if theta_min == 0.0 && theta_period == 1.0
+            fast_ctx = _FastBallooningCubic6Padded{true}(
+                pb.y8, pb.z8_sc, 0.0, 1.0, Float64(n_cells), n_cells, pprime_chiprime
+            )
+            ok_left, y_left = _dp5_integrate_ballooning_core(
+                fast_ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+            )
+            ok_left || return NaN
+            ok_right, y_right = _dp5_integrate_ballooning_core(
+                fast_ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+            )
+            ok_right || return NaN
+            return (y_right[2] / y_right[1]) - (y_left[2] / y_left[1])
+        else
+            fast_ctx = _FastBallooningCubic6Padded{false}(
+                pb.y8, pb.z8_sc, theta_min, inv(theta_period), Float64(n_cells), n_cells, pprime_chiprime
+            )
+            ok_left, y_left = _dp5_integrate_ballooning_core(
+                fast_ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+            )
+            ok_left || return NaN
+            ok_right, y_right = _dp5_integrate_ballooning_core(
+                fast_ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+            )
+            ok_right || return NaN
+            return (y_right[2] / y_right[1]) - (y_left[2] / y_left[1])
+        end
+    end
+
     itp = _combine_ballooning_pprime_basis!(pb, corr_pprime; count_hit=true)
     y_mat = itp.y
     theta_scale = _ballooning_theta_scale(
@@ -1109,8 +1229,6 @@ function _ballooning_delta_prime_from_basis(
         @view(y_mat[:, 3])
     )
     theta_max = max(min(BALLOONING_THETA_MAX_CAP, BALLOONING_THETA_SCALE_MULTIPLIER * theta_scale), 10.0 * MATCHING_POINT)
-    theta_min = first(pb.theta_grid)
-    theta_period = last(pb.theta_grid) - theta_min
     if pb.is_uniform
         cx = itp.cache.x
         if cx isa FastInterpolations._CachedVector{Float64,Float64}
@@ -1156,12 +1274,14 @@ function _ballooning_delta_prime(
     compute_di::Bool=true,
     bf_fs_buf=nothing,
     n0_fs_buf=nothing,
-    spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing
+    spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing,
+    ode_tol::Float64=1e-8,
+    fast_eval::Bool=false
 )
     if !compute_di && spline_ws !== nothing && spline_ws.use_pprime_basis && corr_qprime == 0.0 && !isempty(base.i_per_P_shifted)
         pb = _ensure_ballooning_pprime_basis!(spline_ws, base)
         if pb isa _BallooningPPrimeBasis
-            return (delta_prime=_ballooning_delta_prime_from_basis(pb, corr_pprime), di=NaN)
+            return (delta_prime=_ballooning_delta_prime_from_basis(pb, corr_pprime; tol=ode_tol, fast_eval=fast_eval), di=NaN)
         end
     end
     coeff_data = _prepare_ballooning_coefficients(
@@ -1175,7 +1295,9 @@ function _ballooning_delta_prime(
     )
     delta_prime = integrate_ballooning_ode(
         coeff_data.ode_coefficient_spline;
-        theta_k=theta_k
+        theta_k=theta_k,
+        tol=ode_tol,
+        fast_eval=fast_eval
     ).value
 
     return (delta_prime=delta_prime, di=coeff_data.di)
@@ -1396,6 +1518,9 @@ function ballooning_alpha_crossings(
     n_scan::Int=24,
     tol::Float64=1e-3,
     max_crossings::Int=0,
+    ode_tol::Float64=1e-8,
+    fast_eval::Bool=false,
+    fast_alpha_scan::Bool=false,
     _base::Union{Nothing,BallooningSurfaceBase}=nothing,
     _delta_prime_at_1::Union{Nothing,Float64}=nothing,
     _spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing,
@@ -1430,15 +1555,19 @@ function ballooning_alpha_crossings(
         _ensure_ballooning_pprime_basis!(spline_ws, base) : nothing
     bf_fs_buf = (base === nothing || pprime_basis isa _BallooningPPrimeBasis) ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
 
+    scan_tol = fast_alpha_scan ? max(ode_tol, 1e-6) : ode_tol
+    refine_tol = fast_alpha_scan ? max(ode_tol, min(1e-6, 0.01 * tol)) : ode_tol
+
     # Δ' vs α scaling at fixed shear; a failed evaluation (extreme corrections) returns NaN and is not a crossing.
-    delta_at(scale) =
+    eval_delta(scale, eval_tol) =
         if base === nothing
             NaN
         elseif _delta_prime_at_1 !== nothing && scale == 1.0 && isfinite(ref.pprime_norm_ref)
             _delta_prime_at_1
         elseif pprime_basis isa _BallooningPPrimeBasis
             try
-                _ballooning_delta_prime_from_basis(pprime_basis, ref.pprime_norm_ref * (scale - 1.0))
+                _ballooning_delta_prime_from_basis(pprime_basis, ref.pprime_norm_ref * (scale - 1.0);
+                    tol=eval_tol, fast_eval=fast_eval)
             catch
                 NaN
             end
@@ -1451,23 +1580,103 @@ function ballooning_alpha_crossings(
                     theta_k=theta_k,
                     compute_di=false,
                     bf_fs_buf=bf_fs_buf,
-                    spline_ws=spline_ws
+                    spline_ws=spline_ws,
+                    ode_tol=eval_tol,
+                    fast_eval=fast_eval
                 ).delta_prime
             catch
                 NaN
             end
         end
 
+    delta_scan(scale) = eval_delta(scale, scan_tol)
+    delta_refine(scale) = eval_delta(scale, refine_tol)
+
     samples = collect(range(0.0, max_alpha_scale; length=n_scan + 1))
-    scales = _ballooning_marginal_crossings(delta_at, samples, tol; max_crossings=max_crossings)
+    scales = _ballooning_marginal_crossings(delta_scan, samples, tol;
+        max_crossings=max_crossings, fast_root=fast_alpha_scan,
+        refine_delta_at=delta_refine, reeval_bracket=(fast_alpha_scan && refine_tol < scan_tol))
 
     return (scales=scales, alphas=ref.alpha_ref .* scales, reference=ref)
 end
 
-# Bisect every sign change of `delta_at` along monotone `samples`, marching from the first finite nonzero
-# (stable anchor) sample; changes with endpoint |Δ'| above pole_cap*|Δ'_anchor| are poles and skipped.
-# Samples are evaluated lazily, so `max_crossings > 0` stops the march early.
-function _ballooning_marginal_crossings(delta_at, samples, tol; pole_cap=3.0, max_crossings=0)
+# Safeguarded bracketed Brent root refinement on `[lo, hi]` with `sign(f_lo) != sign(f_hi)`.
+# Works for either bracket orientation (`lo < hi` or `lo > hi`), guarantees final bracket width `<= tol`,
+# and falls back to bisection on any non-finite interior evaluation.
+function _ballooning_brent_root(delta_at, lo::Float64, hi::Float64, f_lo::Float64, f_hi::Float64, tol::Float64)::Float64
+    a = lo; fa = f_lo
+    b = hi; fb = f_hi
+    c = a; fc = fa
+    d = b - a
+    e = d
+    for _ in 1:64
+        if (fb > 0.0 && fc > 0.0) || (fb < 0.0 && fc < 0.0)
+            c = a; fc = fa
+            d = b - a; e = d
+        end
+        if abs(fc) < abs(fb)
+            a = b; b = c; c = a
+            fa = fb; fb = fc; fc = fa
+        end
+        fb == 0.0 && return b
+        tol1 = 0.5 * tol
+        xm = 0.5 * (c - b)
+        abs(xm) <= tol1 && return 0.5 * (b + c)
+        if abs(e) >= tol1 && abs(fa) > abs(fb)
+            s = fb / fa
+            if a == c
+                p = 2.0 * xm * s
+                q = 1.0 - s
+            else
+                q = fa / fc
+                r = fb / fc
+                p = s * (2.0 * xm * q * (q - r) - (b - a) * (r - 1.0))
+                q = (q - 1.0) * (r - 1.0) * (s - 1.0)
+            end
+            if p > 0.0
+                q = -q
+            else
+                p = -p
+            end
+            s_old = e
+            e = d
+            if 2.0 * p < min(3.0 * xm * q - abs(tol1 * q), abs(s_old * q))
+                d = p / q
+            else
+                d = xm
+                e = d
+            end
+        else
+            d = xm
+            e = d
+        end
+        a = b; fa = fb
+        if abs(d) > tol1
+            b += d
+        else
+            b += copysign(tol1, xm)
+        end
+        fb = delta_at(b)
+        if !isfinite(fb)
+            sign_orig = sign(f_lo)
+            blo, bhi = (sign(fa) == sign_orig) ? (a, c) : (c, a)
+            while abs(bhi - blo) > tol
+                mid = 0.5 * (blo + bhi)
+                dm = delta_at(mid)
+                (isfinite(dm) && sign(dm) == sign_orig) ? (blo = mid) : (bhi = mid)
+            end
+            return 0.5 * (blo + bhi)
+        end
+    end
+    return 0.5 * (b + c)
+end
+
+# Bisect (or, with `fast_root=true`, Brent-refine) every sign change of `delta_at` along monotone `samples`,
+# marching from the first finite nonzero (stable anchor) sample; changes with endpoint |Δ'| above
+# `pole_cap*|Δ'_anchor|` are poles and skipped. Samples are evaluated lazily, so `max_crossings > 0` stops early.
+function _ballooning_marginal_crossings(delta_at, samples, tol;
+    pole_cap=3.0, max_crossings=0, fast_root::Bool=false,
+    refine_delta_at=delta_at, reeval_bracket::Bool=false)
     n = length(samples)
     k0 = 0
     d_prev = NaN
@@ -1486,13 +1695,28 @@ function _ballooning_marginal_crossings(delta_at, samples, tol; pole_cap=3.0, ma
         d = delta_at(samples[k])
         if isfinite(d_prev) && isfinite(d) && sign(d) != sign(d_prev) && max(abs(d_prev), abs(d)) <= pole_cap * d_anchor
             lo, hi = samples[k-1], samples[k]
-            sign_lo = sign(d_prev)
-            while abs(hi - lo) > tol
-                mid = 0.5 * (lo + hi)
-                dm = delta_at(mid)
-                (isfinite(dm) && sign(dm) == sign_lo) ? (lo = mid) : (hi = mid)
+            if fast_root
+                f_lo, f_hi = d_prev, d
+                if reeval_bracket
+                    r_lo = refine_delta_at(lo)
+                    r_hi = refine_delta_at(hi)
+                    if !(isfinite(r_lo) && isfinite(r_hi) && sign(r_lo) != sign(r_hi) &&
+                         max(abs(r_lo), abs(r_hi)) <= pole_cap * d_anchor)
+                        d_prev = d
+                        continue
+                    end
+                    f_lo, f_hi = r_lo, r_hi
+                end
+                push!(locs, _ballooning_brent_root(refine_delta_at, lo, hi, f_lo, f_hi, tol))
+            else
+                sign_lo = sign(d_prev)
+                while abs(hi - lo) > tol
+                    mid = 0.5 * (lo + hi)
+                    dm = delta_at(mid)
+                    (isfinite(dm) && sign(dm) == sign_lo) ? (lo = mid) : (hi = mid)
+                end
+                push!(locs, 0.5 * (lo + hi))
             end
-            push!(locs, 0.5 * (lo + hi))
             (max_crossings > 0 && length(locs) >= max_crossings) && break
         end
         d_prev = d
@@ -1546,6 +1770,9 @@ function ballooning_alpha_boundary(
     tol::Float64=1e-3,
     psi_window::Tuple{Float64,Float64}=BALLOONING_SCAN_PSI_WINDOW,
     verbose::Bool=false,
+    ode_tol::Float64=1e-8,
+    fast_eval::Bool=false,
+    fast_alpha_scan::Bool=false,
     _surface_bases::Union{Nothing,Vector{Union{Nothing,BallooningSurfaceBase}}}=nothing,
     _delta_prime_at_1::Union{Nothing,Vector{Union{Nothing,Float64}}}=nothing
 )
@@ -1567,7 +1794,8 @@ function ballooning_alpha_boundary(
             cached_dp1 = _delta_prime_at_1 === nothing ? nothing : _delta_prime_at_1[i]
             cr = ballooning_alpha_crossings(i, plasma_eq;
                 theta_k=theta_k, n_scan=n_scan, max_alpha_scale=max_alpha_scale, tol=tol,
-                max_crossings=1, _base=cached_base, _delta_prime_at_1=cached_dp1,
+                max_crossings=1, ode_tol=ode_tol, fast_eval=fast_eval, fast_alpha_scan=fast_alpha_scan,
+                _base=cached_base, _delta_prime_at_1=cached_dp1,
                 _spline_ws=spline_ws, _dVdpsi_int=dVdpsi_int, _theta_grid=shared_theta_grid)
             alpha[i] = cr.reference.alpha_ref
             isempty(cr.alphas) || (alpha_critical[i] = cr.alphas[1])
@@ -1897,7 +2125,10 @@ Integrates the ballooning ODE inward from `∓theta_max` to `∓MATCHING_POINT` 
 `(value=Δ',)` with `Δ' = (y'/y)_right - (y'/y)_left`, or `(value=NaN,)` if either solve fails.
 `tol` is the relative and absolute ODE tolerance.
 """
-function integrate_ballooning_ode(ode_coefficient_spline; theta_k::Float64=0.0, tol::Float64=1e-8)
+function integrate_ballooning_ode(ode_coefficient_spline; theta_k::Float64=0.0, tol::Float64=1e-8,
+    fast_eval::Bool=false,
+    _y8_buf::Union{Nothing,Vector{SVector{8,Float64}}}=nothing,
+    _z8_buf::Union{Nothing,Vector{SVector{8,Float64}}}=nothing)
     theta_max = max(ode_coefficient_spline.theta_max, 10.0 * MATCHING_POINT)
 
     # Periodic-wrap constants; dispatch to the direct 6-channel periodic cubic evaluator when
@@ -1905,6 +2136,35 @@ function integrate_ballooning_ode(ode_coefficient_spline; theta_k::Float64=0.0, 
     itp = ode_coefficient_spline.itp
     theta_min = Float64(first(ode_coefficient_spline.xs))
     theta_period = Float64(last(ode_coefficient_spline.xs)) - theta_min
+
+    if fast_eval
+        pad_ctx = _try_fast_ballooning_cubic6_padded(itp, theta_min, theta_period;
+            y8_buf=_y8_buf, z8_buf=_z8_buf)
+        if pad_ctx isa _FastBallooningCubic6Padded{true}
+            Threads.atomic_add!(_BALLOONING_FAST_EVAL_HITS, 1)
+            ok_left, y_left = _dp5_integrate_ballooning_core(
+                pad_ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+            )
+            ok_left || return (value=NaN,)
+            ok_right, y_right = _dp5_integrate_ballooning_core(
+                pad_ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+            )
+            ok_right || return (value=NaN,)
+            return (value=(y_right[2] / y_right[1]) - (y_left[2] / y_left[1]),)
+        elseif pad_ctx isa _FastBallooningCubic6Padded{false}
+            Threads.atomic_add!(_BALLOONING_FAST_EVAL_HITS, 1)
+            ok_left, y_left = _dp5_integrate_ballooning_core(
+                pad_ctx, SVector(0.0, 1.0), -theta_max, -MATCHING_POINT, tol
+            )
+            ok_left || return (value=NaN,)
+            ok_right, y_right = _dp5_integrate_ballooning_core(
+                pad_ctx, SVector(0.0, -1.0), theta_max, MATCHING_POINT, tol
+            )
+            ok_right || return (value=NaN,)
+            return (value=(y_right[2] / y_right[1]) - (y_left[2] / y_left[1]),)
+        end
+    end
+
     fast_ctx = _try_fast_ballooning_cubic6(itp, theta_min, theta_period)
 
     # Only the endpoint log-derivative is used, so the trajectory is never stored.
@@ -1978,6 +2238,18 @@ struct _FastBallooningCubic6Range
     pprime_chiprime::Float64
 end
 
+# Opt-in L2b branchless periodic cubic evaluator with pre-scaled `(h²/6)z` padded 8-lane tables.
+# `UNIT == true` specializes unit-period `[0, 1]` grids directly to `θ - floor(θ)`.
+struct _FastBallooningCubic6Padded{UNIT}
+    y8::Vector{SVector{8,Float64}}
+    z8_sc::Vector{SVector{8,Float64}}
+    theta_min::Float64
+    inv_period::Float64
+    n_cells_f::Float64
+    n_cells::Int
+    pprime_chiprime::Float64
+end
+
 struct _GenericBallooningEval{F,C}
     itp::F
     coeffs::C
@@ -1990,6 +2262,81 @@ end
 @inline _try_fast_ballooning_cubic6(itp, theta_min::Float64, theta_period::Float64) = nothing
 
 @inline _check_uniform_ballooning_vec(cx, theta_min::Float64, theta_period::Float64, n_pts::Int) = false
+@inline _check_strictly_uniform_ballooning_vec(cx, theta_min::Float64, theta_period::Float64, n_pts::Int) = false
+
+function _check_strictly_uniform_ballooning_vec(
+    cx::FastInterpolations._CachedVector{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64,
+    n_pts::Int
+)::Bool
+    (isfinite(theta_min) && isfinite(theta_period) && theta_period > 0.0 && n_pts >= 2) || return false
+    n_cells = n_pts - 1
+    x = cx.inner
+    length(x) == n_pts || return false
+    (@inbounds(x[1]) == theta_min && (@inbounds(x[n_pts]) - @inbounds(x[1])) == theta_period) || return false
+    h_nom = theta_period / n_cells
+    (isfinite(h_nom) && h_nom > 0.0) || return false
+    tol_u = 32.0 * eps(max(1.0, abs(theta_min) + theta_period))
+    @inbounds for k in 1:n_pts
+        abs(x[k] - (theta_min + (k - 1) * h_nom)) <= tol_u || return false
+    end
+    return true
+end
+
+function _fill_padded_cubic6!(
+    y8::Vector{SVector{8,Float64}},
+    z8_sc::Vector{SVector{8,Float64}},
+    yp::Matrix{Float64},
+    zp::Matrix{Float64},
+    h2_over_6::Float64
+)
+    n_pts = size(yp, 2)
+    @inbounds for j in 1:n_pts
+        y8[j] = SVector{8,Float64}(yp[1, j], yp[2, j], yp[3, j], yp[4, j], yp[5, j], yp[6, j], 0.0, 0.0)
+        z8_sc[j] = SVector{8,Float64}(
+            h2_over_6 * zp[1, j], h2_over_6 * zp[2, j], h2_over_6 * zp[3, j],
+            h2_over_6 * zp[4, j], h2_over_6 * zp[5, j], h2_over_6 * zp[6, j], 0.0, 0.0
+        )
+    end
+    return nothing
+end
+
+@inline _try_fast_ballooning_cubic6_padded(itp, theta_min::Float64, theta_period::Float64;
+    y8_buf=nothing, z8_buf=nothing) = nothing
+
+function _try_fast_ballooning_cubic6_padded(
+    itp::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    theta_min::Float64,
+    theta_period::Float64;
+    y8_buf::Union{Nothing,Vector{SVector{8,Float64}}}=nothing,
+    z8_buf::Union{Nothing,Vector{SVector{8,Float64}}}=nothing
+)
+    cx = itp.cache.x
+    ok = if cx isa FastInterpolations._CachedVector{Float64,Float64}
+        _can_fast_ballooning_cubic6_vec(itp, cx, theta_min, theta_period) &&
+            _check_strictly_uniform_ballooning_vec(cx, theta_min, theta_period, size(itp.y, 1))
+    elseif cx isa FastInterpolations._CachedRange{Float64,Float64}
+        _can_fast_ballooning_cubic6_range(itp, cx, theta_min, theta_period)
+    else
+        false
+    end
+    ok || return nothing
+    n_pts = size(itp.y, 1)
+    p7 = @inbounds itp.y[1, 7]
+    yp, zp = FastInterpolations._ensure_point_layout!(itp)
+    (size(yp) == (7, n_pts) && size(zp) == (7, n_pts)) || return nothing
+    n_cells = n_pts - 1
+    h = theta_period / n_cells
+    h2_over_6 = (h * h) * (1.0 / 6.0)
+    y8 = y8_buf === nothing ? Vector{SVector{8,Float64}}(undef, n_pts) : (length(y8_buf) == n_pts ? y8_buf : resize!(y8_buf, n_pts))
+    z8_sc = z8_buf === nothing ? Vector{SVector{8,Float64}}(undef, n_pts) : (length(z8_buf) == n_pts ? z8_buf : resize!(z8_buf, n_pts))
+    _fill_padded_cubic6!(y8, z8_sc, yp, zp, h2_over_6)
+    if theta_min == 0.0 && theta_period == 1.0
+        return _FastBallooningCubic6Padded{true}(y8, z8_sc, 0.0, 1.0, Float64(n_cells), n_cells, p7)
+    end
+    return _FastBallooningCubic6Padded{false}(y8, z8_sc, theta_min, inv(theta_period), Float64(n_cells), n_cells, p7)
+end
 
 function _check_uniform_ballooning_vec(
     cx::FastInterpolations._CachedVector{Float64,Float64},
@@ -2178,8 +2525,36 @@ end
     return _ballooning_eval_6ch(ctx.yp, ctx.zp, idx, h, inv_h, theta_wrapped - xL)
 end
 
+@inline function _ballooning_eval_6ch_at(ctx::_FastBallooningCubic6Padded{UNIT}, poloidal_angle::Float64) where {UNIT}
+    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+    u = if UNIT
+        poloidal_angle - floor(poloidal_angle)
+    else
+        q = (poloidal_angle - ctx.theta_min) * ctx.inv_period
+        isfinite(q) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+        q - floor(q)
+    end
+    s = u * ctx.n_cells_f
+    n_cells = ctx.n_cells
+    idxL = clamp(unsafe_trunc(Int, s) + 1, 1, n_cells)
+    t = s - Float64(idxL - 1)
+    c = t * (1.0 - t)
+    wyL = 1.0 - t
+    wyR = t
+    wzL = fma(c, t, -2.0 * c)
+    wzR = fma(-c, t, -c)
+    @inbounds begin
+        yL = ctx.y8[idxL]
+        yR = ctx.y8[idxL + 1]
+        zL = ctx.z8_sc[idxL]
+        zR = ctx.z8_sc[idxL + 1]
+    end
+    v = muladd(wyR, yR, muladd(wyL, yL, muladd(wzR, zR, wzL * zL)))
+    return @inbounds (v[1], v[2], v[3], v[4], v[5], v[6])
+end
+
 @inline function _ballooning_fg(
-    ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range},
+    ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range,_FastBallooningCubic6Padded},
     poloidal_angle::Float64
 )
     periodic, peculiar_1st, peculiar_2nd, kappaw_periodic, kappaw_secular, jac_chiprime =

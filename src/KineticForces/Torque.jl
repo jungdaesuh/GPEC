@@ -267,7 +267,8 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
     imx_override::Union{Nothing,Float64}=nothing,
     atol_xlmda::Float64=1e-9, rtol_xlmda::Float64=1e-6,
     atol_x::Float64=NaN, rtol_x::Float64=NaN,
-    nested_tolerance_margin::Float64=1e-2)
+    nested_tolerance_margin::Float64=1e-2,
+    fuse_passing_energy::Bool=false)
 
     # The pitch integrand is itself the energy integral, so the energy level is resolved
     # tighter than the pitch level (explicit atol_x/rtol_x override the derived values).
@@ -316,7 +317,8 @@ function tpsi!(tpsi_var::Ref{ComplexF64}, psi::Float64, n::Int, l::Int,
             rex_override=rex_override, imx_override=imx_override,
             bounce_geometry=surf isa TorqueSurface ? surf.geometry : get(surf, :geometry, nothing),
             bounce_data=bd,
-            shared_fbnce=sf)
+            shared_fbnce=sf,
+            fuse_passing_energy=fuse_passing_energy)
     end
 
     return nothing
@@ -428,7 +430,8 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
     surface_field::Union{Nothing,SurfaceBField}=nothing,
     bounce_geometry::Union{Nothing,BounceGeometry}=nothing,
     bounce_data::Union{Nothing,BounceData}=nothing,
-    shared_fbnce::Union{Nothing,_SurfaceSharedFbnce}=nothing)::ComplexF64
+    shared_fbnce::Union{Nothing,_SurfaceSharedFbnce}=nothing,
+    fuse_passing_energy::Bool=false)::ComplexF64
 
     # Fast scalar-path dispatch using the surface-shared [wbbar, wdbar, dJdJ(-nl:nl)] λ-spline.
     if shared_fbnce !== nothing && isnothing(op_wmats) && abs(l) <= shared_fbnce.nl
@@ -451,7 +454,8 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
             wdian, wdiat, welec, nuk, bo / bmax, epsr, q,
             fb_l, l, n, rex, imx, psi, method;
             nutype, f0type, nufac, qt,
-            energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+            energy_atol, energy_rtol, pitch_atol, pitch_rtol,
+            fuse_passing_energy)
         tnorm = (-2 * n^2 / sqrt(π)) * (ro / bo) * n_s * T_s * (chi1 / twopi)
         return tnorm * (I / shared_fbnce.fbnce_norm[ell_idx])
     end
@@ -537,7 +541,8 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
             wdian, wdiat, welec, nuk, bo / bmax, epsr, q,
             fbnce, l, n, rex, imx, psi, method;
             nutype, f0type, nufac, qt,
-            energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+            energy_atol, energy_rtol, pitch_atol, pitch_rtol,
+            fuse_passing_energy)
         return tnorm * (I_scalar / fbnce_norm[1])
     end
 
@@ -545,7 +550,8 @@ function calculate_gar(psi, n, l, q, epsr, wdian, wdiat, welec, nuk, bo,
         wdian, wdiat, welec, nuk, bo / bmax, epsr, q,
         fbnce, fbnce_norm, nqty, l, n, rex, imx, psi, method;
         nutype, f0type, nufac, qt,
-        energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+        energy_atol, energy_rtol, pitch_atol, pitch_rtol,
+        fuse_passing_energy)
     tpsi_val = tnorm * (lxint[1] / fbnce_norm[1])
 
     # Kinetic matrix assembly (A,B,C,D,E,H)
@@ -1080,7 +1086,8 @@ function _kinetic_matrices_from_fbnce!(
     nutype::String="harmonic", f0type::String="maxwellian",
     nufac::Float64=1.0,
     energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
-    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
+    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6,
+    fuse_passing_energy::Bool=false
 )
     mpert = intr.mpert
     chi1 = intr.chi1
@@ -1094,7 +1101,8 @@ function _kinetic_matrices_from_fbnce!(
         bo / state.bmax, state.epsr, state.q,
         fbnce, fbnce_norm, nqty, l, n, psi, "fwmm";
         nutype, f0type, nufac, qt=false,
-        energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+        energy_atol, energy_rtol, pitch_atol, pitch_rtol,
+        fuse_passing_energy)
 
     # Torque → energy normalization, Eq. (19) of Logan et al., Phys. Plasmas 20, 122507 (2013).
     tnorm = (-2 * n^2 / sqrt(π)) * (ro / bo) * state.n_s * state.T_s *
@@ -1175,7 +1183,8 @@ function kinetic_energy_matrices_for_euler_lagrange!(
     tmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
     xmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
     ymat::Union{Nothing,Matrix{ComplexF64}}=nothing,
-    zmat::Union{Nothing,Matrix{ComplexF64}}=nothing
+    zmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    fuse_passing_energy::Bool=false
 )
     mpert = intr.mpert
     mfac = intr.mfac
@@ -1219,7 +1228,8 @@ function kinetic_energy_matrices_for_euler_lagrange!(
     fbnce, fbnce_norm = _build_matrix_fbnce(bounce, mpert)
     return _kinetic_matrices_from_fbnce!(
         kwmat, ktmat, fbnce, fbnce_norm, state, psi, n, l, intr;
-        nutype, f0type, nufac, energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+        nutype, f0type, nufac, energy_atol, energy_rtol, pitch_atol, pitch_rtol,
+        fuse_passing_energy)
 end
 
 
@@ -1264,7 +1274,8 @@ function compute_kinetic_matrices_at_psi!(
     tmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
     xmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
     ymat::Union{Nothing,Matrix{ComplexF64}}=nothing,
-    zmat::Union{Nothing,Matrix{ComplexF64}}=nothing)
+    zmat::Union{Nothing,Matrix{ComplexF64}}=nothing,
+    fuse_passing_energy::Bool=false)
 
     # Bypass ψ > 1 (no kinetic contribution outside plasma)
     if psi > 1
@@ -1285,7 +1296,8 @@ function compute_kinetic_matrices_at_psi!(
         nutype, f0type, nufac,
         energy_atol=atol_energy, energy_rtol=rtol_energy,
         pitch_atol=atol_xlmda, pitch_rtol=rtol_xlmda,
-        geometry, bounce_data, smat, tmat, xmat, ymat, zmat)
+        geometry, bounce_data, smat, tmat, xmat, ymat, zmat,
+        fuse_passing_energy)
 
     return nothing
 end

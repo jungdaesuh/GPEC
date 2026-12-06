@@ -130,6 +130,9 @@ Immutable: vary a field by building a new control.
 
     # Diagnostic parameters
     psilims::Vector{Float64} = [0.0, 1.0]  # Integration limits in psi
+
+    # Opt-in Tier 2 numerical levers (false preserves bit-exact default behavior)
+    fuse_passing_energy::Bool = false  # Fuse co+counter passing GK15 energy integral into one heap
 end
 
 """

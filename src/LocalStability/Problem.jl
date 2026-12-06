@@ -25,7 +25,7 @@ LocalStabilityProblem(equil::Equilibrium.PlasmaEquilibrium; theta_k::Real=0.0, a
     LocalStabilityProblem(equil, Float64(theta_k), alpha_boundary_scan)
 
 """
-    Ballooning(; ode_tol=1e-8, n_scan=24, max_alpha_scale=8.0, alpha_tol=1e-3, psi_window=(0.1, 0.99))
+    Ballooning(; ode_tol=1e-8, n_scan=24, max_alpha_scale=8.0, alpha_tol=1e-3, psi_window=(0.1, 0.99), fast_eval=false, fast_alpha_scan=false)
 
 The local-stability algorithm: the ballooning coefficient system per flux surface, plus the
 BALOO-style α-boundary scan. Its fields control numerical accuracy and scan resolution;
@@ -37,8 +37,10 @@ Pass `verbose=true` to `solve` for progress and per-surface α-scan failures.
   - `ode_tol::Float64` - Relative and absolute tolerance of the ballooning ODE integration behind Δ'.
   - `n_scan::Int` - Resolution of the α scan for the first boundary (see [`ballooning_alpha_boundary`](@ref)).
   - `max_alpha_scale::Float64` - Upper end of the α search, as a multiple of the experimental α; no crossing below it gives NaN.
-  - `alpha_tol::Float64` - Bisection tolerance of the critical α, in the same multiples.
+  - `alpha_tol::Float64` - Root-finding tolerance of the critical α, in the same multiples.
   - `psi_window::Tuple{Float64,Float64}` - ψ_N range of the α scan; surfaces outside it are NaN.
+  - `fast_eval::Bool` - Opt-in branchless periodic cubic evaluator with pre-scaled `(h²/6)z` padded 6-ch tables (default `false`).
+  - `fast_alpha_scan::Bool` - Opt-in coarse scan ODE tolerance (`max(ode_tol, 1e-6)`) with bracketed Brent root refinement (default `false`).
 """
 @kwdef struct Ballooning
     ode_tol::Float64 = 1e-8
@@ -46,7 +48,14 @@ Pass `verbose=true` to `solve` for progress and per-surface α-scan failures.
     max_alpha_scale::Float64 = 8.0
     alpha_tol::Float64 = 1e-3
     psi_window::Tuple{Float64,Float64} = BALLOONING_SCAN_PSI_WINDOW
+    fast_eval::Bool = false
+    fast_alpha_scan::Bool = false
 end
+
+Ballooning(ode_tol::Real, n_scan::Integer, max_alpha_scale::Real, alpha_tol::Real,
+    psi_window::Tuple{Float64,Float64}) =
+    Ballooning(Float64(ode_tol), Int(n_scan), Float64(max_alpha_scale), Float64(alpha_tol),
+        psi_window, false, false)
 
 """
     LocalStabilityResult
@@ -100,11 +109,14 @@ function CommonSolve.solve(prob::LocalStabilityProblem, alg::Ballooning; verbose
     surface_bases = prob.alpha_boundary_scan ? Vector{Union{Nothing,BallooningSurfaceBase}}(nothing, length(xs)) : nothing
     perturb_window = prob.alpha_boundary_scan ? alg.psi_window : nothing
     compute_ballooning_stability!(locstab_fs, equil; theta_k=prob.theta_k, ode_tol=alg.ode_tol, verbose=verbose,
+        fast_eval=alg.fast_eval,
         _surface_bases=surface_bases, _perturb_psi_window=perturb_window)
     boundary = if prob.alpha_boundary_scan
         dp1 = _alpha_scan_delta_prime_at_1(locstab_fs, xs, alg.ode_tol)
+        scan_ode_tol = alg.fast_alpha_scan ? alg.ode_tol : 1e-8
         ballooning_alpha_boundary(equil; theta_k=prob.theta_k, n_scan=alg.n_scan, max_alpha_scale=alg.max_alpha_scale,
             tol=alg.alpha_tol, psi_window=alg.psi_window, verbose=verbose,
+            ode_tol=scan_ode_tol, fast_eval=alg.fast_eval, fast_alpha_scan=alg.fast_alpha_scan,
             _surface_bases=surface_bases, _delta_prime_at_1=dp1)
     else
         (psi=Float64[], alpha=Float64[], alpha_critical=Float64[])

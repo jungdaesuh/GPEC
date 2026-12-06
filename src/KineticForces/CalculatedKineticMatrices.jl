@@ -188,7 +188,8 @@ function compute_calculated_kinetic_matrices(
                         nutype=kf_ctrl.nutype, f0type=kf_ctrl.f0type,
                         nufac=kf_ctrl.collisionality_factor,
                         energy_atol=atol_energy, energy_rtol=rtol_energy,
-                        pitch_atol=kf_ctrl.atol_pitch, pitch_rtol=rtol_pitch
+                        pitch_atol=kf_ctrl.atol_pitch, pitch_rtol=rtol_pitch,
+                        fuse_passing_energy=kf_ctrl.fuse_passing_energy
                     )
                     full_w .+= block_w
                     full_t .+= block_t

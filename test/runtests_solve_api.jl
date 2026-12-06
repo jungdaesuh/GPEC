@@ -814,5 +814,62 @@ include("display_check.jl")
                 @test minimum(raised.kinetic.total.method_results["fgar"].psi_grid) >= raised.pe.psi_grid[1]
             end
         end
+
+        @testset "opt-in Forward, Ballooning, and KineticForces numerical keywords" begin
+            # [Forward] decouple_toroidal_modes & ode_solver deck vs API parity.
+            mktempdir() do dir
+                deck_dir = _stage_deck(dir;
+                    ffs_overrides=Dict{String,Any}("nn" => [1, 2], "vac_flag" => false),
+                    extra_sections=Dict{String,Any}(
+                        "Forward" => merge(deck["Forward"], Dict{String,Any}(
+                            "decouple_toroidal_modes" => true, "ode_solver" => "vern8")),
+                        "LocalStability" => Dict{String,Any}("theta_k" => 0.0, "alpha_boundary_scan" => true),
+                        "Ballooning" => Dict{String,Any}("fast_eval" => true, "fast_alpha_scan" => true),
+                    ))
+                deck_in = TOML.parsefile(joinpath(deck_dir, "gpec.toml"))
+                alg_deck = GPEC.force_balance_algorithm(deck_in)
+                @test alg_deck isa Forward
+                @test alg_deck.decouple_toroidal_modes == true
+                @test alg_deck.ode_solver === :vern8
+                bal_deck = GPEC.local_stability_from_deck(deck_in).algorithm
+                @test bal_deck isa Ballooning
+                @test bal_deck.fast_eval == true
+                @test bal_deck.fast_alpha_scan == true
+
+                reference = GPEC.main([deck_dir])
+                api_ffs = solve(equil, Forward(; ode_kwargs..., decouple_toroidal_modes=true, ode_solver=:vern8);
+                    nn=1:2, wall=wall, merge(ffs_kwargs, Dict{Symbol,Any}(:vac_flag => false))...)
+                @test api_ffs.wp ≈ reference.ffs.wp rtol = 1e-12
+                @test api_ffs.diagnostics.nzero == reference.ffs.diagnostics.nzero
+
+                api_ls = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true),
+                    Ballooning(; fast_eval=true, fast_alpha_scan=true))
+                @test api_ls.ballooning_Delta_prime == reference.local_stability.ballooning_Delta_prime
+                @test isequal(api_ls.alpha_critical, reference.local_stability.alpha_critical)
+            end
+
+            # [KineticForces] fuse_passing_energy deck vs API parity on TJ_kinetic_NTV_example.
+            ntv_dir = joinpath(@__DIR__, "..", "examples", "TJ_kinetic_NTV_example")
+            mktempdir() do dir
+                for name in readdir(ntv_dir)
+                    cp(joinpath(ntv_dir, name), joinpath(dir, name))
+                end
+                ntv_deck = TOML.parsefile(joinpath(dir, "gpec.toml"))
+                delete!(ntv_deck, "LocalStability")
+                delete!(ntv_deck, "Ballooning")
+                ntv_deck["Run"]["verbose"] = false
+                ntv_deck["KineticForces"]["fuse_passing_energy"] = true
+                open(io -> TOML.print(io, ntv_deck), joinpath(dir, "gpec.toml"), "w")
+                kf_ctrl_deck = GPEC.kinetic_forces_control(ntv_deck)
+                @test kf_ctrl_deck.fuse_passing_energy == true
+                reference = GPEC.main([dir])
+                api_kf = kinetic_torque(reference.pe, KineticForcesControl(;
+                    GPEC.section_keywords(ntv_deck["KineticForces"], "KineticForces",
+                        GPEC._struct_fields(KineticForcesControl))...))
+                for (method, r) in api_kf.total.method_results
+                    @test r.total_torque == reference.kinetic.total.method_results[method].total_torque
+                end
+            end
+        end
     end
 end

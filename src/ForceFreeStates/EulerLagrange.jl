@@ -254,7 +254,19 @@ via `transform_u!` at the end, so `odet.u_store` comes back dense in the axis ba
 must be a `Forward`, whose settings it reads; `verbose` overrides `intr.verbose` for progress logging.
 """
 function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, intr::ForceFreeStatesInternal;
-    verbose::Bool=intr.verbose)
+    verbose::Bool=intr.verbose, _skip_edge_scan::Bool=false,
+    _crossing_dpsi::Union{Nothing,AbstractVector{Float64}}=nothing,
+    _bases_out::Union{Nothing,Base.RefValue{Any}}=nothing)
+
+    if ctrl.algorithm.decouple_toroidal_modes && ctrl.kinetic === nothing &&
+       intr.npert > 1 && intr.numpert_total == intr.mpert * intr.npert &&
+       _ideal_mats_block_diagonal(mats, intr.mpert, intr.npert)
+        edge_safe = ctrl.dW_edge_scan_start >= intr.psilim ||
+            (!ctrl.truncate_at_dW_peak && all(s -> s.psifac < ctrl.dW_edge_scan_start, intr.sing[1:intr.msing]))
+        if edge_safe
+            return _forward_eulerlagrange_decoupled(ctrl, equil, mats, intr; verbose)
+        end
+    end
 
     return Utilities.with_blas_threads(1) do
         # Pre-size storage closer to expected step count to avoid repeated doubling copies;
@@ -267,8 +279,9 @@ function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::
         odet = OdeState(intr.numpert_total, init_steps, init_unorms, msing_alloc)
         initialize_el_at_axis!(odet, ctrl, mats, equil.profiles, intr)
 
-        chunks = chunk_el_integration_bounds(odet, ctrl, intr)
+        chunks = chunk_el_integration_bounds(odet, ctrl, intr; _crossing_dpsi)
         bases = ctrl.kinetic === nothing ? asymptotic_bases(chunks, ctrl, equil, mats, intr) : nothing
+        _bases_out === nothing || (_bases_out[] = bases)
 
         if verbose
             @info "   ψ = $((@sprintf "%.3f" odet.psifac)),  q = $((@sprintf "%.3f" equil.profiles.q_spline(odet.psifac)))"
@@ -295,7 +308,7 @@ function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::
         odet.step -= 1
         trim_storage!(odet)
 
-        scan_edge_dW!(odet, ctrl, equil, mats, intr; verbose)
+        _skip_edge_scan || scan_edge_dW!(odet, ctrl, equil, mats, intr; verbose)
 
         if verbose
             @info "Evaluating fixed-boundary stability criterion"
@@ -303,7 +316,7 @@ function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::
         odet.nzero = evaluate_stability_criterion!(odet, equil.profiles; npert=intr.npert)
 
         # Undo Gaussian reduction to get true solution vectors
-        transform_u!(odet, intr)
+        transform_u!(odet, intr; decouple=ctrl.algorithm.decouple_toroidal_modes && ctrl.kinetic === nothing)
         bases === nothing || fill_crossings!(odet, bases, crossing_fill_fractions(ctrl), equil, intr)
 
         return odet, nothing
@@ -434,7 +447,8 @@ end
 Split the domain from `odet.psifac` to the edge into `IntegrationChunk`s, each ending
 `singfac_min` short of the next singular surface to cross (kinetic runs: kinetic singular surfaces).
 """
-function chunk_el_integration_bounds(odet::OdeState, ctrl::ForceFreeStatesControl, intr::ForceFreeStatesInternal; bidirectional::Bool=false)
+function chunk_el_integration_bounds(odet::OdeState, ctrl::ForceFreeStatesControl, intr::ForceFreeStatesInternal;
+    bidirectional::Bool=false, _crossing_dpsi::Union{Nothing,AbstractVector{Float64}}=nothing)
     chunks = IntegrationChunk[]
 
     psi_current = odet.psifac
@@ -518,8 +532,10 @@ function chunk_el_integration_bounds(odet::OdeState, ctrl::ForceFreeStatesContro
     else
         ising_current = find_next_resonant_surface!(ising_current, intr)
         while ising_current <= intr.msing && intr.psilim >= intr.sing[ising_current].psifac && ctrl.singfac_min != 0
-            psi_end = intr.sing[ising_current].psifac - ctrl.singfac_min /
-                                                        abs(minimum(intr.sing[ising_current].n) * intr.sing[ising_current].q1)
+            dpsi_s = (_crossing_dpsi !== nothing && ising_current <= length(_crossing_dpsi)) ?
+                _crossing_dpsi[ising_current] :
+                ctrl.singfac_min / abs(minimum(intr.sing[ising_current].n) * intr.sing[ising_current].q1)
+            psi_end = intr.sing[ising_current].psifac - dpsi_s
 
             # The crossing standoff singfac_min/|n q'| must not reach back past the current chunk start.
             if psi_end <= psi_current
@@ -687,17 +703,27 @@ end
 # Refresh-only callback for solves with no reduction, renormalization or storage of their own.
 const COLUMN_ABSTOL_CALLBACK = DiscreteCallback((u, t, integrator) -> true, refresh_column_abstol!; save_positions=(false, false))
 
-"""
-    solve_el(prob, rtol; callback=COLUMN_ABSTOL_CALLBACK, save_everystep=false)
+function _forward_ode_solver(sym::Symbol)
+    sym === :vern9 && return Vern9()
+    sym === :vern8 && return Vern8()
+    sym === :vern7 && return Vern7()
+    throw(ArgumentError("Unknown Forward ode_solver `:$sym`. Expected one of :vern9, :vern8, :vern7."))
+end
 
-Vern9 solve of an Euler-Lagrange problem with the per-column abstol of `column_abstol!`, returning the end state
-or, with `save_everystep`, the state at every solver step.
+"""
+    solve_el(prob, rtol; callback=COLUMN_ABSTOL_CALLBACK, save_everystep=false, ode_solver=:vern9)
+
+Verner ODE solve (`:vern9` default, `:vern8`, or `:vern7`) of an Euler-Lagrange problem with the
+per-column abstol of `column_abstol!`, returning the end state or, with `save_everystep`, the state
+at every solver step.
 A custom `callback` must refresh that abstol itself, after any reduction or renormalization of the state.
 Errors when the solver stops short of the interval's end (e.g. the step size underflows), naming the ψ reached.
 """
-function solve_el(prob, rtol; callback=COLUMN_ABSTOL_CALLBACK, save_everystep::Bool=false)
+function solve_el(prob, rtol; callback=COLUMN_ABSTOL_CALLBACK, save_everystep::Bool=false,
+    ode_solver::Symbol=:vern9)
+    alg = _forward_ode_solver(ode_solver)
     # dense=false: saved steps keep the state only, not the interpolation stages.
-    sol = solve(prob, Vern9(); reltol=rtol, abstol=column_abstol(prob.u0, rtol), callback, save_everystep, dense=false, save_end=true)
+    sol = solve(prob, alg; reltol=rtol, abstol=column_abstol(prob.u0, rtol), callback, save_everystep, dense=false, save_end=true)
     SciMLBase.successful_retcode(sol) ||
         error(
             "Euler-Lagrange integration aborted at ψ = $(@sprintf("%.6f", sol.t[end])) before ψ = $(@sprintf("%.6f", prob.tspan[2])) " *
@@ -706,14 +732,627 @@ function solve_el(prob, rtol; callback=COLUMN_ABSTOL_CALLBACK, save_everystep::B
     return sol
 end
 
-# Concrete parameter box for Forward Vern9 pooling via `reinit!`, avoiding per-chunk
+# Compact point-layout spline storage for the npert diagonal mpert×mpert blocks of ideal
+# (F_spline_lower, K_spline, G_spline), built once per solve when `decouple_toroidal_modes=true`
+# and every off-block knot & moment entry is verified exact zero.
+struct _BlockDiagIdealMats
+    mpert::Int
+    npert::Int
+    x::Vector{Float64}
+    h::Vector{Float64}
+    inv_h::Vector{Float64}
+    yF::Matrix{ComplexF64}   # (mpert*mpert*npert, n_knots)
+    zF::Matrix{ComplexF64}
+    yK::Matrix{ComplexF64}
+    zK::Matrix{ComplexF64}
+    yG::Matrix{ComplexF64}
+    zG::Matrix{ComplexF64}
+    f_blks::Array{ComplexF64,3}   # (mpert, mpert, npert) scratch
+    k_blks::Array{ComplexF64,3}
+    g_blks::Array{ComplexF64,3}
+    singfac_vec::Vector{Float64}  # (mpert*npert,) scratch
+end
+
+function _is_spline_block_diagonal(spl, mpert::Int, npert::Int)::Bool
+    spl isa CubicSeriesInterpolant || return false
+    N = mpert * npert
+    (npert > 1 && size(spl.y, 2) == N * N && size(spl.z) == size(spl.y)) || return false
+    y = spl.y
+    z = spl.z
+    n_knots = size(y, 1)
+    @inbounds for jb in 1:npert
+        j1 = (jb - 1) * mpert + 1
+        j2 = jb * mpert
+        for j in j1:j2
+            col_off = (j - 1) * N
+            for i in 1:(j1-1)
+                c = col_off + i
+                for k in 1:n_knots
+                    (iszero(y[k, c]) && iszero(z[k, c])) || return false
+                end
+            end
+            for i in (j2+1):N
+                c = col_off + i
+                for k in 1:n_knots
+                    (iszero(y[k, c]) && iszero(z[k, c])) || return false
+                end
+            end
+        end
+    end
+    return true
+end
+
+function _ideal_mats_block_diagonal(mats::MatrixSplines, mpert::Int, npert::Int)::Bool
+    ideal = mats.ideal
+    return _is_spline_block_diagonal(ideal.F_spline_lower, mpert, npert) &&
+           _is_spline_block_diagonal(ideal.K_spline, mpert, npert) &&
+           _is_spline_block_diagonal(ideal.G_spline, mpert, npert)
+end
+
+# Extract the `ib`-th mpert×mpert diagonal block of an N×N CubicSeriesInterpolant into a
+# standalone mpert×mpert CubicSeriesInterpolant for independent single-n ODE integration.
+function _slice_block_series_spline(spl::CubicSeriesInterpolant, ib::Int, mpert::Int, npert::Int)
+    N = mpert * npert
+    n_knots = size(spl.y, 1)
+    y_blk = Matrix{ComplexF64}(undef, n_knots, mpert * mpert)
+    r0 = (ib - 1) * mpert
+    @inbounds for jm in 1:mpert
+        j = r0 + jm
+        col_off = (j - 1) * N
+        dst_off = (jm - 1) * mpert
+        for im_ in 1:mpert
+            c = col_off + r0 + im_
+            d = dst_off + im_
+            for k in 1:n_knots
+                y_blk[k, d] = spl.y[k, c]
+            end
+        end
+    end
+    return cubic_interp(collect(Float64, spl.cache.x), Series(y_blk); extrap=ExtendExtrap())
+end
+
+# In-place 2-point cubic Hermite evaluation of `(u1, u2)` at `p ∈ (psi_a, psi_b)` from exact endpoint
+# states and Euler-Lagrange derivatives (`O(h^4)` without forward-integration amplification).
+@inline function _hermite_cubic_state!(
+    dst::AbstractArray{ComplexF64,3},
+    u_a::AbstractArray{ComplexF64,3},
+    u_b::AbstractArray{ComplexF64,3},
+    du_a::AbstractArray{ComplexF64,3},
+    du_b::AbstractArray{ComplexF64,3},
+    psi_a::Float64,
+    psi_b::Float64,
+    p::Float64
+)
+    h = psi_b - psi_a
+    t = (p - psi_a) / h
+    t2 = t * t
+    t3 = t2 * t
+    h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+    h10 = h * (t3 - 2.0 * t2 + t)
+    h01 = -2.0 * t3 + 3.0 * t2
+    h11 = h * (t3 - t2)
+    @inbounds for i in eachindex(dst, u_a, u_b, du_a, du_b)
+        dst[i] = h00 * u_a[i] + h10 * du_a[i] + h01 * u_b[i] + h11 * du_b[i]
+    end
+    return dst
+end
+
+@inline function _in_any_unfilled_gap(p::Float64, gaps::Vector{Tuple{Float64,Float64}})::Bool
+    tol = 1e-13 * max(1.0, abs(p))
+    @inbounds for (glo, ghi) in gaps
+        if p > glo + tol && p < ghi - tol
+            return true
+        end
+    end
+    return false
+end
+
+# Assemble independent single-n OdeStates onto one sorted union ψ grid: exclude knots strictly inside
+# any mode's innermost unfilled crossing gap, evaluate foreign knots inside a mode's crossing-fill band
+# from its exact asymptotic series, and interpolate foreign smooth-interval knots with 2-point cubic
+# Hermite using exact Euler-Lagrange endpoint derivatives.
+function _assemble_decoupled_odestate(
+    odets::Vector{OdeState},
+    intrs_n::Vector{ForceFreeStatesInternal},
+    mats_ns::Vector{MatrixSplines},
+    bases_ns::Vector{Any},
+    sing_maps::Vector{Vector{Int}},
+    equil::Equilibrium.PlasmaEquilibrium,
+    intr::ForceFreeStatesInternal
+)::OdeState
+    M = intr.mpert
+    npert = intr.npert
+    N = intr.numpert_total
+
+    # Collect every mode's innermost unfilled crossing gap (psi_left, psi_right) so no foreign knot
+    # is ever placed inside a rational-surface gap where asymptotic cancellation would break.
+    unfilled_gaps = Tuple{Float64,Float64}[]
+    for ib in 1:npert
+        bases = bases_ns[ib]
+        bases === nothing && continue
+        o = odets[ib]
+        psi_n = o.psi_store
+        n_n = o.step
+        intr_n = intrs_n[ib]
+        for (sn, _) in bases
+            sn <= intr_n.msing || continue
+            psi_s = intr_n.sing[sn].psifac
+            left = searchsortedlast(@view(psi_n[1:n_n]), psi_s)
+            if 1 <= left < n_n
+                push!(unfilled_gaps, (psi_n[left], psi_n[left + 1]))
+            end
+        end
+    end
+
+    # Build sorted, near-duplicate-free union ψ grid excluding strictly interior crossing-gap knots.
+    total_raw = sum(o.step for o in odets)
+    raw_psi = Vector{Float64}(undef, total_raw)
+    pos = 1
+    for o in odets
+        n_o = o.step
+        copyto!(raw_psi, pos, o.psi_store, 1, n_o)
+        pos += n_o
+    end
+    sort!(raw_psi)
+    psi_union = Float64[]
+    sizehint!(psi_union, length(raw_psi))
+    @inbounds for p in raw_psi
+        _in_any_unfilled_gap(p, unfilled_gaps) && continue
+        if isempty(psi_union) || (p - psi_union[end] > 1e-13 * max(1.0, abs(p)))
+            push!(psi_union, p)
+        end
+    end
+    @inbounds psi_union[end] = odets[1].psifac
+    nstep_u = length(psi_union)
+
+    odet = OdeState(N, nstep_u, 1, intr.msing)
+    odet.step = nstep_u
+    odet.total_steps = sum(o.total_steps for o in odets)
+    odet.psifac = odets[1].psifac
+    odet.q = odets[1].q
+    odet.psi_store .= psi_union
+    q_hint = Ref(1)
+    @inbounds for k in 1:nstep_u
+        odet.q_store[k] = equil.profiles.q_spline(psi_union[k]; hint=q_hint)
+    end
+    fill!(odet.u_store, zero(ComplexF64))
+    fill!(odet.u, zero(ComplexF64))
+    fill!(odet.crit_store, Inf)
+    odet.nzero = sum(o.nzero for o in odets)
+    odet.ca_populated = any(o -> o.ca_populated, odets)
+
+    crit_per_mode = [Vector{Float64}(undef, nstep_u) for _ in 1:npert]
+
+    function _assemble_mode!(ib::Int)
+        o = odets[ib]
+        intr_n = intrs_n[ib]
+        mats_n = mats_ns[ib]
+        bases = bases_ns[ib]
+        r = ((ib - 1) * M + 1):(ib * M)
+
+        # Exact edge state and resonant asymptotic coefficients.
+        @views odet.u[r, r, :] .= o.u
+        smap = sing_maps[ib]
+        for (sn, s_orig) in enumerate(smap)
+            @views odet.ca_l[r, r, :, s_orig] .= o.ca_l[:, :, :, sn]
+            @views odet.ca_r[r, r, :, s_orig] .= o.ca_r[:, :, :, sn]
+        end
+
+        psi_n = o.psi_store
+        u_n = o.u_store
+        crit_n = o.crit_store
+        n_n = o.step
+        crit_ib = crit_per_mode[ib]
+
+        # Precompute asymptotic-series evaluators for each crossed surface's [psi_s - dpsi, psi_s + dpsi] band.
+        cross_bands = @NamedTuple{
+            psi_s::Float64, dpsi::Float64,
+            left_series::SingAsymptotics, right_series::SingAsymptotics,
+            coeff_l::Matrix{ComplexF64}, coeff_r::Matrix{ComplexF64}
+        }[]
+        if bases !== nothing
+            for (sn, basis) in bases
+                sn <= intr_n.msing || continue
+                singp = intr_n.sing[sn]
+                psi_s = singp.psifac
+                idx_l = argmin(i -> abs((psi_s - basis.dpsi) - psi_n[i]), 1:n_n)
+                idx_r = argmin(i -> abs((psi_s + basis.dpsi) - psi_n[i]), 1:n_n)
+                (isapprox(psi_s - psi_n[idx_l], basis.dpsi; rtol=1e-7) &&
+                 isapprox(psi_n[idx_r] - psi_s, basis.dpsi; rtol=1e-7)) || continue
+                ipert_res = 1 .+ singp.m .- intr_n.mlow .+ (singp.n .- intr_n.nlow) .* intr_n.mpert
+                ca_l = sing_get_ca(u_n[:, :, :, idx_l], basis.left, intr_n)
+                ca_l[ipert_res, :, 1] .= 0
+                ca_r = sing_get_ca(u_n[:, :, :, idx_r], basis.right, intr_n)
+                ca_r[ipert_res, :, 1] .= 0
+                push!(cross_bands, (
+                    psi_s=psi_s, dpsi=basis.dpsi,
+                    left_series=basis.left_series, right_series=basis.right_series,
+                    coeff_l=[ca_l[:, :, 1]; ca_l[:, :, 2]],
+                    coeff_r=[ca_r[:, :, 1]; ca_r[:, :, 2]],
+                ))
+            end
+            sort!(cross_bands; by=cb -> cb.psi_s)
+        end
+
+        ua_buf = Array{ComplexF64,3}(undef, M, 2 * M, 2)
+        u_tmp = Array{ComplexF64,3}(undef, M, M, 2)
+        du_a = Array{ComplexF64,3}(undef, M, M, 2)
+        du_b = Array{ComplexF64,3}(undef, M, M, 2)
+        sp_hint = Ref(1)
+        mt_hint = Ref(1)
+        hermite_j = 0
+
+        j = 1
+        cb_idx = 1
+        n_cb = length(cross_bands)
+        @inbounds for k in 1:nstep_u
+            p = psi_union[k]
+            while j < n_n && psi_n[j + 1] <= p
+                j += 1
+            end
+            tol_p = 1e-13 * max(1.0, abs(p))
+            if j == n_n || p <= psi_n[1] || abs(p - psi_n[j]) <= tol_p
+                @views odet.u_store[r, r, :, k] .= u_n[:, :, :, j]
+                crit_ib[k] = crit_n[j]
+                continue
+            elseif abs(psi_n[j + 1] - p) <= tol_p
+                @views odet.u_store[r, r, :, k] .= u_n[:, :, :, j + 1]
+                crit_ib[k] = crit_n[j + 1]
+                continue
+            end
+
+            w = (p - psi_n[j]) / (psi_n[j + 1] - psi_n[j])
+            crit_ib[k] = (1.0 - w) * crit_n[j] + w * crit_n[j + 1]
+
+            # Advance crossing-band pointer past any band strictly to the left of p.
+            while cb_idx <= n_cb && p >= cross_bands[cb_idx].psi_s + cross_bands[cb_idx].dpsi
+                cb_idx += 1
+            end
+            if cb_idx <= n_cb
+                cb = cross_bands[cb_idx]
+                dist = abs(p - cb.psi_s)
+                if dist < cb.dpsi && dist > 0.0
+                    series, coeff = p < cb.psi_s ? (cb.left_series, cb.coeff_l) : (cb.right_series, cb.coeff_r)
+                    sing_get_ua!(ua_buf, series, dist)
+                    state_from_basis!(@view(odet.u_store[r, r, :, k]), ua_buf, coeff)
+                    continue
+                end
+            end
+
+            # Smooth ODE interval outside every crossing band: 2-point cubic Hermite using exact
+            # Euler-Lagrange endpoint derivatives (cached per interval, bounded, O(h^4)).
+            if hermite_j != j
+                hermite_j = j
+                copyto!(u_tmp, @view(u_n[:, :, :, j]))
+                el_derivatives!(du_a, u_tmp, false, equil, mats_n, intr_n, psi_n[j], sp_hint, mt_hint)
+                copyto!(u_tmp, @view(u_n[:, :, :, j + 1]))
+                el_derivatives!(du_b, u_tmp, false, equil, mats_n, intr_n, psi_n[j + 1], sp_hint, mt_hint)
+            end
+            _hermite_cubic_state!(@view(odet.u_store[r, r, :, k]),
+                @view(u_n[:, :, :, j]), @view(u_n[:, :, :, j + 1]),
+                du_a, du_b, psi_n[j], psi_n[j + 1], p)
+        end
+        return nothing
+    end
+
+    Utilities.with_blas_threads(1) do
+        if Utilities._use_threads()
+            Threads.@threads for ib in 1:npert
+                _assemble_mode!(ib)
+            end
+        else
+            for ib in 1:npert
+                _assemble_mode!(ib)
+            end
+        end
+    end
+
+    @inbounds for ib in 1:npert
+        crit_ib = crit_per_mode[ib]
+        for k in 1:nstep_u
+            c_ib = crit_ib[k]
+            if abs(c_ib) < abs(odet.crit_store[k])
+                odet.crit_store[k] = c_ib
+            end
+        end
+    end
+
+    return odet
+end
+
+# Opt-in decoupled multi-n forward integration: solves each toroidal mode n ∈ nlow:nhigh as an
+# independent mpert×mpert Forward integration (in parallel across n when threading is active)
+# and assembles the unified OdeState.
+function _forward_eulerlagrange_decoupled(
+    ctrl::ForceFreeStatesControl,
+    equil::Equilibrium.PlasmaEquilibrium,
+    mats::MatrixSplines,
+    intr::ForceFreeStatesInternal;
+    verbose::Bool=intr.verbose
+)
+    M = intr.mpert
+    npert = intr.npert
+    empty_sp = _empty_series_interp_complex(1; extrap=ExtendExtrap())
+    odets = Vector{OdeState}(undef, npert)
+    intrs_n = Vector{ForceFreeStatesInternal}(undef, npert)
+    mats_ns = Vector{MatrixSplines}(undef, npert)
+    bases_ns = Vector{Any}(undef, npert)
+    sing_maps = Vector{Vector{Int}}(undef, npert)
+
+    function _solve_mode(ib::Int)
+        n = intr.nlow + ib - 1
+        sings_n = SingType[]
+        dpsis_n = Float64[]
+        smap = Int[]
+        for (si, s) in enumerate(intr.sing[1:intr.msing])
+            idxs = findall(==(n), s.n)
+            isempty(idxs) && continue
+            push!(sings_n, SingType(;
+                m=s.m[idxs], n=s.n[idxs], psifac=s.psifac, rho=s.rho,
+                q=s.q, q1=s.q1, restype=s.restype))
+            # Match the coupled multi-n crossing distance so shared surfaces align identically.
+            push!(dpsis_n, ctrl.singfac_min / abs(minimum(s.n) * s.q1))
+            push!(smap, si)
+        end
+        intr_n = ForceFreeStatesInternal(;
+            mlow=intr.mlow, mhigh=intr.mhigh, mpert=M,
+            nlow=n, nhigh=n, npert=1, numpert_total=M,
+            msing=length(sings_n), sing=sings_n,
+            psilim=intr.psilim, psilow=intr.psilow, qlim=intr.qlim, q1lim=intr.q1lim,
+            wall_settings=intr.wall_settings, verbose=false)
+        ideal_n = IdealMatrices(;
+            A_spline=empty_sp, B_spline=empty_sp, C_spline=empty_sp,
+            D_spline_prim=empty_sp, E_spline_prim=empty_sp, H_spline=empty_sp,
+            F_spline_lower=_slice_block_series_spline(mats.ideal.F_spline_lower, ib, M, npert),
+            F_spline_prim=empty_sp, F_spline_gal=empty_sp,
+            K_spline=_slice_block_series_spline(mats.ideal.K_spline, ib, M, npert),
+            G_spline=_slice_block_series_spline(mats.ideal.G_spline, ib, M, npert),
+            J_spline=mats.ideal.J_spline)
+        mats_n = MatrixSplines(; ideal=ideal_n)
+        # Keep each isolated single-n block well-conditioned for interior derivative/coupling
+        # evaluations (a single n has a narrower column norm spread than the coupled multi-n pool).
+        rt_n = min(ctrl.algorithm.renorm_threshold, 100.0)
+        alg_n = Forward(ctrl.algorithm.eulerlagrange_tolerance, rt_n,
+            ctrl.algorithm.numsteps_init, ctrl.algorithm.numunorms_init, ctrl.algorithm.save_interval,
+            false, ctrl.algorithm.ode_solver)
+        ctrl_n = ForceFreeStatesControl(;
+            algorithm=alg_n, vac_flag=ctrl.vac_flag, mtheta_vacuum=ctrl.mtheta_vacuum,
+            nzeta_vacuum=ctrl.nzeta_vacuum, nn_low=n, nn_high=n,
+            delta_mlow=ctrl.delta_mlow, delta_mhigh=ctrl.delta_mhigh,
+            kinetic=nothing, kinetic_factor=1.0, singfac_min=ctrl.singfac_min,
+            crossing_fill_points=ctrl.crossing_fill_points, crossing_fill_min=ctrl.crossing_fill_min,
+            truncate_at_rational_offset=ctrl.truncate_at_rational_offset,
+            psilim_from_layer_overlap=ctrl.psilim_from_layer_overlap,
+            rational_offset_fraction=ctrl.rational_offset_fraction,
+            frobenius_order=ctrl.frobenius_order, qhigh=ctrl.qhigh, qlow=ctrl.qlow,
+            dW_edge_scan_start=ctrl.dW_edge_scan_start, truncate_at_dW_peak=false,
+            write_el_matrices=ctrl.write_el_matrices, frobenius_psi_max=ctrl.frobenius_psi_max)
+        bases_ref = Ref{Any}(nothing)
+        odet_n, _ = forward_eulerlagrange_integration(ctrl_n, equil, mats_n, intr_n;
+            verbose=false, _skip_edge_scan=true, _crossing_dpsi=dpsis_n, _bases_out=bases_ref)
+        intrs_n[ib] = intr_n
+        mats_ns[ib] = mats_n
+        bases_ns[ib] = bases_ref[]
+        sing_maps[ib] = smap
+        odets[ib] = odet_n
+        Threads.atomic_add!(_FORWARD_DECOUPLED_HITS, 1)
+        return nothing
+    end
+
+    Utilities.with_blas_threads(1) do
+        if Utilities._use_threads()
+            Threads.@threads for ib in 1:npert
+                _solve_mode(ib)
+            end
+        else
+            for ib in 1:npert
+                _solve_mode(ib)
+            end
+        end
+    end
+
+    odet = _assemble_decoupled_odestate(odets, intrs_n, mats_ns, bases_ns, sing_maps, equil, intr)
+    scan_edge_dW!(odet, ctrl, equil, mats, intr; verbose)
+    return odet, nothing
+end
+
+function _try_build_blockdiag_ideal_mats(mats::MatrixSplines, intr::ModeSpace)::Union{Nothing,_BlockDiagIdealMats}
+    mpert = intr.mpert
+    npert = intr.npert
+    N = intr.numpert_total
+    (npert > 1 && N == mpert * npert) || return nothing
+    ideal = mats.ideal
+    F = ideal.F_spline_lower
+    K = ideal.K_spline
+    G = ideal.G_spline
+    (_is_spline_block_diagonal(F, mpert, npert) &&
+     _is_spline_block_diagonal(K, mpert, npert) &&
+     _is_spline_block_diagonal(G, mpert, npert)) || return nothing
+    xF = collect(Float64, F.cache.x)
+    xK = collect(Float64, K.cache.x)
+    xG = collect(Float64, G.cache.x)
+    (xF == xK && xF == xG && length(xF) >= 2) || return nothing
+    n_knots = length(xF)
+    h = diff(xF)
+    all(>(0.0), h) || return nothing
+    inv_h = inv.(h)
+    nb = mpert * mpert * npert
+    yF = Matrix{ComplexF64}(undef, nb, n_knots)
+    zF = Matrix{ComplexF64}(undef, nb, n_knots)
+    yK = Matrix{ComplexF64}(undef, nb, n_knots)
+    zK = Matrix{ComplexF64}(undef, nb, n_knots)
+    yG = Matrix{ComplexF64}(undef, nb, n_knots)
+    zG = Matrix{ComplexF64}(undef, nb, n_knots)
+    @inbounds for k in 1:n_knots
+        dst = 1
+        for ib in 1:npert
+            r0 = (ib - 1) * mpert
+            for jm in 1:mpert
+                j = r0 + jm
+                col_off = (j - 1) * N
+                for im_ in 1:mpert
+                    c = col_off + r0 + im_
+                    yF[dst, k] = F.y[k, c]; zF[dst, k] = F.z[k, c]
+                    yK[dst, k] = K.y[k, c]; zK[dst, k] = K.z[k, c]
+                    yG[dst, k] = G.y[k, c]; zG[dst, k] = G.z[k, c]
+                    dst += 1
+                end
+            end
+        end
+    end
+    return _BlockDiagIdealMats(mpert, npert, xF, h, inv_h,
+        yF, zF, yK, zK, yG, zG,
+        Array{ComplexF64,3}(undef, mpert, mpert, npert),
+        Array{ComplexF64,3}(undef, mpert, mpert, npert),
+        Array{ComplexF64,3}(undef, mpert, mpert, npert),
+        Vector{Float64}(undef, N))
+end
+
+@inline function _locate_knot_cell(x::Vector{Float64}, xq::Float64, hint::Base.RefValue{Int})::Int
+    n = length(x)
+    n_cells = n - 1
+    idx = clamp(hint[], 1, n_cells)
+    @inbounds begin
+        if xq >= x[idx]
+            if xq < x[idx + 1]
+                return idx
+            elseif idx < n_cells && xq < x[idx + 2]
+                idx += 1
+                hint[] = idx
+                return idx
+            end
+        elseif idx > 1 && xq >= x[idx - 1]
+            idx -= 1
+            hint[] = idx
+            return idx
+        end
+        if xq <= x[1]
+            hint[] = 1
+            return 1
+        elseif xq >= x[n]
+            hint[] = n_cells
+            return n_cells
+        end
+        lo = 1
+        hi = n_cells
+        while hi - lo > 1
+            mid = (lo + hi) >>> 1
+            if x[mid] <= xq
+                lo = mid
+            else
+                hi = mid
+            end
+        end
+        idx = xq >= x[hi] ? hi : lo
+        hint[] = idx
+        return idx
+    end
+end
+
+@inline function _zero_offblocks!(A::AbstractMatrix{ComplexF64}, mpert::Int, npert::Int)
+    N = mpert * npert
+    @inbounds for jb in 1:npert
+        j1 = (jb - 1) * mpert + 1
+        j2 = jb * mpert
+        for j in j1:j2
+            for i in 1:(j1-1)
+                A[i, j] = zero(ComplexF64)
+            end
+            for i in (j2+1):N
+                A[i, j] = zero(ComplexF64)
+            end
+        end
+    end
+    return nothing
+end
+
+function _el_derivatives_blockdiag!(
+    du::Array{ComplexF64,3},
+    u::Array{ComplexF64,3},
+    equil::Equilibrium.PlasmaEquilibrium,
+    bm::_BlockDiagIdealMats,
+    intr::ModeSpace,
+    psieval::Float64,
+    spline_hint::Base.RefValue{Int},
+    mats_hint::Base.RefValue{Int}
+)
+    mpert = bm.mpert
+    npert = bm.npert
+    N = mpert * npert
+    singfac_vec = bm.singfac_vec
+
+    q = equil.profiles.q_spline(psieval; hint=spline_hint)
+    idx_sf = 1
+    @inbounds for n in intr.nlow:intr.nhigh, m in intr.mlow:intr.mhigh
+        singfac_vec[idx_sf] = inv(m - n * q)
+        idx_sf += 1
+    end
+
+    # Single cell search and shared cubic weights across all npert diagonal blocks of F, K, G.
+    idxL = _locate_knot_cell(bm.x, psieval, mats_hint)
+    idxR = idxL + 1
+    @inbounds begin
+        h = bm.h[idxL]
+        inv_h = bm.inv_h[idxL]
+        t = (psieval - bm.x[idxL]) * inv_h
+        c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
+        wyL = 1.0 - t
+        wyR = t
+        wzL = fma(c, t, -2.0 * c)
+        wzR = (-c) * t + (-c)
+        f_vec = vec(bm.f_blks)
+        k_vec = vec(bm.k_blks)
+        g_vec = vec(bm.g_blks)
+        yF = bm.yF; zF = bm.zF
+        yK = bm.yK; zK = bm.zK
+        yG = bm.yG; zG = bm.zG
+        nb = length(f_vec)
+        @simd for i in 1:nb
+            f_vec[i] = wyR * yF[i, idxR] + (wyL * yF[i, idxL] + (wzR * zF[i, idxR] + wzL * zF[i, idxL]))
+            k_vec[i] = wyR * yK[i, idxR] + (wyL * yK[i, idxL] + (wzR * zK[i, idxR] + wzL * zK[i, idxL]))
+            g_vec[i] = wyR * yG[i, idxR] + (wyL * yG[i, idxL] + (wzR * zG[i, idxR] + wzL * zG[i, idxL]))
+        end
+    end
+
+    u1 = @view u[:, :, 1]
+    u2 = @view u[:, :, 2]
+    du1 = @view du[:, :, 1]
+    du2 = @view du[:, :, 2]
+    block_u = size(u, 2) == N && _is_block_diagonal(u1, mpert, npert) && _is_block_diagonal(u2, mpert, npert)
+    if block_u
+        _zero_offblocks!(du1, mpert, npert)
+        _zero_offblocks!(du2, mpert, npert)
+    end
+    for ib in 1:npert
+        r = ((ib - 1) * mpert + 1):(ib * mpert)
+        sf_b = @view singfac_vec[r]
+        f_b = @view bm.f_blks[:, :, ib]
+        k_b = @view bm.k_blks[:, :, ib]
+        g_b = @view bm.g_blks[:, :, ib]
+        u1_b = block_u ? @view(u1[r, r]) : @view(u1[r, :])
+        u2_b = block_u ? @view(u2[r, r]) : @view(u2[r, :])
+        du1_b = block_u ? @view(du1[r, r]) : @view(du1[r, :])
+        du2_b = block_u ? @view(du2[r, r]) : @view(du2[r, :])
+        du1_b .= u2_b .* sf_b
+        mul!(du1_b, k_b, u1_b, -1.0, 1.0)
+        _solve_cholesky_lower!(f_b, du1_b)
+        mul!(du2_b, g_b, u1_b)
+        mul!(du2_b, adjoint(k_b), du1_b, 1.0, 1.0)
+        du1_b .*= sf_b
+    end
+    Threads.atomic_add!(_FORWARD_DECOUPLED_HITS, 1)
+    return q
+end
+
+# Concrete parameter box for Forward Verner pooling via `reinit!`, avoiding per-chunk
 # callback closures and allowing `FullSpecialize` reuse across inter-surface segments.
-mutable struct _ForwardOdeParams{E<:Equilibrium.PlasmaEquilibrium,M<:MatrixSplines}
+mutable struct _ForwardOdeParams{E<:Equilibrium.PlasmaEquilibrium,M<:MatrixSplines,B<:Union{Nothing,_BlockDiagIdealMats}}
     ctrl::ForceFreeStatesControl
     equil::E
     mats::M
     intr::ForceFreeStatesInternal
     odet::OdeState
+    block_mats::B
     q_start::Float64
     q_end::Float64
     q_range::Float64
@@ -721,7 +1360,13 @@ mutable struct _ForwardOdeParams{E<:Equilibrium.PlasmaEquilibrium,M<:MatrixSplin
 end
 
 function _forward_el_der!(du::Array{ComplexF64,3}, u::Array{ComplexF64,3}, p::_ForwardOdeParams, psieval::Float64)
-    p.odet.q = el_derivatives!(du, u, p.ctrl.kinetic !== nothing, p.equil, p.mats, p.intr, psieval, p.odet.spline_hint, p.odet.mats_hint)
+    if p.block_mats !== nothing
+        p.odet.q = _el_derivatives_blockdiag!(du, u, p.equil, p.block_mats, p.intr, psieval,
+            p.odet.spline_hint, p.odet.mats_hint)
+        return nothing
+    end
+    p.odet.q = el_derivatives!(du, u, p.ctrl.kinetic !== nothing, p.equil, p.mats, p.intr, psieval,
+        p.odet.spline_hint, p.odet.mats_hint)
     return nothing
 end
 
@@ -755,6 +1400,23 @@ end
 const _FORWARD_SEGMENT_CALLBACK = DiscreteCallback((u, t, integrator) -> true, _forward_segment_callback!; save_positions=(false, false))
 const _FORWARD_REINIT_HITS = Threads.Atomic{Int}(0)
 _reset_forward_reinit_hits!() = (_FORWARD_REINIT_HITS[] = 0)
+const _FORWARD_DECOUPLED_HITS = Threads.Atomic{Int}(0)
+_reset_forward_decoupled_hits!() = (_FORWARD_DECOUPLED_HITS[] = 0)
+
+function _init_forward_integrator(prob, ode_solver::Symbol, rtol::Float64)
+    abstol = column_abstol(prob.u0, rtol)
+    if ode_solver === :vern9
+        return init(prob, Vern9(); reltol=rtol, abstol=abstol,
+            callback=_FORWARD_SEGMENT_CALLBACK, save_everystep=false, dense=false, save_end=true)
+    elseif ode_solver === :vern8
+        return init(prob, Vern8(); reltol=rtol, abstol=abstol,
+            callback=_FORWARD_SEGMENT_CALLBACK, save_everystep=false, dense=false, save_end=true)
+    elseif ode_solver === :vern7
+        return init(prob, Vern7(); reltol=rtol, abstol=abstol,
+            callback=_FORWARD_SEGMENT_CALLBACK, save_everystep=false, dense=false, save_end=true)
+    end
+    throw(ArgumentError("Unknown Forward ode_solver `:$ode_solver`. Expected one of :vern9, :vern8, :vern7."))
+end
 
 """
     integrate_el_region!(odet, ctrl, equil, mats, intr, chunk[, integrator_ref])
@@ -784,11 +1446,12 @@ function integrate_el_region!(
         integ.p.ctrl === ctrl && integ.p.equil === equil &&
         integ.p.mats === mats && integ.p.intr === intr && integ.p.odet === odet
     if !can_reuse
-        params = _ForwardOdeParams(ctrl, equil, mats, intr, odet, q_start, q_end, q_range, 0)
+        block_mats = (ctrl.algorithm.decouple_toroidal_modes && ctrl.kinetic === nothing && intr.npert > 1) ?
+            _try_build_blockdiag_ideal_mats(mats, intr) : nothing
+        params = _ForwardOdeParams(ctrl, equil, mats, intr, odet, block_mats, q_start, q_end, q_range, 0)
         prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
             _forward_el_der!, copy(odet.u), tspan, params)
-        integ = init(prob, Vern9(); reltol=rtol, abstol=column_abstol(prob.u0, rtol),
-            callback=_FORWARD_SEGMENT_CALLBACK, save_everystep=false, dense=false, save_end=true)
+        integ = _init_forward_integrator(prob, ctrl.algorithm.ode_solver, rtol)
         integrator_ref === nothing || (integrator_ref[] = integ)
     else
         p = integ.p::_ForwardOdeParams
@@ -1009,15 +1672,19 @@ end
 Undo the Gaussian reductions applied during integration, transforming the stored solutions in
 `odet` in place into the true solution vectors.
 """
-function transform_u!(odet::OdeState, intr::ForceFreeStatesInternal)
+function transform_u!(odet::OdeState, intr::ForceFreeStatesInternal; decouple::Bool=false)
 
     return Utilities.with_blas_threads(1) do
         odet.ifix == 0 && return nothing
         N = intr.numpert_total
+        M = intr.mpert
+        npert = intr.npert
+        use_blk = decouple && npert > 1 && N == M * npert
         # One running region transform, one rank-1 reduction matrix, one product buffer.
         curr_T = Matrix{ComplexF64}(undef, N, N)
         G = Matrix{ComplexF64}(undef, N, N)
         buf = Matrix{ComplexF64}(undef, N, N)
+        buf_blk = use_blk ? Matrix{ComplexF64}(undef, M, M) : nothing
         mask = trues(N)
         curr_T .= 0
         @inbounds for i in 1:N
@@ -1058,11 +1725,25 @@ function transform_u!(odet::OdeState, intr::ForceFreeStatesInternal)
             jfix = ifix == 1 ? 1 : odet.fixstep[ifix - 1] + 1
             kfix = odet.fixstep[ifix]
             if jfix <= kfix
+                blk_T = use_blk && _is_block_diagonal(curr_T, M, npert)
                 for istep in jfix:kfix
-                    mul!(buf, @view(odet.u_store[:, :, 1, istep]), curr_T)
-                    @views odet.u_store[:, :, 1, istep] .= buf
-                    mul!(buf, @view(odet.u_store[:, :, 2, istep]), curr_T)
-                    @views odet.u_store[:, :, 2, istep] .= buf
+                    u1_s = @view(odet.u_store[:, :, 1, istep])
+                    u2_s = @view(odet.u_store[:, :, 2, istep])
+                    if blk_T && _is_block_diagonal(u1_s, M, npert) && _is_block_diagonal(u2_s, M, npert)
+                        for ib in 1:npert
+                            r = ((ib - 1) * M + 1):(ib * M)
+                            t_b = @view curr_T[r, r]
+                            mul!(buf_blk, @view(u1_s[r, r]), t_b)
+                            @views u1_s[r, r] .= buf_blk
+                            mul!(buf_blk, @view(u2_s[r, r]), t_b)
+                            @views u2_s[r, r] .= buf_blk
+                        end
+                    else
+                        mul!(buf, u1_s, curr_T)
+                        u1_s .= buf
+                        mul!(buf, u2_s, curr_T)
+                        u2_s .= buf
+                    end
                     # Only analytically supplied (galerkin) derivative stores exist yet; materialized ones come after
                     if !isempty(odet.du_store)
                         mul!(buf, @view(odet.du_store[:, :, istep]), curr_T)
@@ -1139,7 +1820,8 @@ caller's interval-search accelerators, so concurrent callers just pass their own
 """
 @with_pool pool function el_derivatives!(du::Array{ComplexF64,3}, u::Array{ComplexF64,3},
     kinetic::Bool, equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines,
-    intr::ModeSpace, psieval::Float64, spline_hint::Base.RefValue{Int}, mats_hint::Base.RefValue{Int})
+    intr::ModeSpace, psieval::Float64, spline_hint::Base.RefValue{Int}, mats_hint::Base.RefValue{Int};
+    decouple_toroidal_modes::Bool=false)
 
     Npert = intr.numpert_total
 
@@ -1230,9 +1912,41 @@ caller's interval-search accelerators, so concurrent callers just pass their own
         mats.ideal.K_spline(vec(kmat), psieval; hint=mats_hint)
         mats.ideal.G_spline(vec(gmat), psieval; hint=mats_hint)
 
-        # Solve the full Npert system on every call. A per-toroidal-block solve is mathematically
-        # equivalent for axisymmetric matrices, but its M×M vs Npert×Npert BLAS blocking changes
-        # the adaptive multi-n trajectory by more than the parity budget.
+        # Solve the full Npert system on every call by default. When opt-in `decouple_toroidal_modes`
+        # is enabled and F/K/G are verified block-diagonal across toroidal modes, execute npert
+        # independent mpert×mpert block solves (falling back cleanly to the full Npert solve on any
+        # nonzero off-block coupling).
+        mpert = intr.mpert
+        npert = intr.npert
+        if decouple_toroidal_modes && npert > 1 && Npert == mpert * npert &&
+           _is_block_diagonal(fmat_lower, mpert, npert) &&
+           _is_block_diagonal(kmat, mpert, npert) &&
+           _is_block_diagonal(gmat, mpert, npert)
+            block_u = size(u, 2) == Npert && _is_block_diagonal(u1, mpert, npert) && _is_block_diagonal(u2, mpert, npert)
+            if block_u
+                _zero_offblocks!(du1, mpert, npert)
+                _zero_offblocks!(du2, mpert, npert)
+            end
+            for ib in 1:npert
+                r = ((ib - 1) * mpert + 1):(ib * mpert)
+                sf_b = @view singfac_vec[r]
+                f_b = @view fmat_lower[r, r]
+                k_b = @view kmat[r, r]
+                g_b = @view gmat[r, r]
+                u1_b = block_u ? @view(u1[r, r]) : @view(u1[r, :])
+                u2_b = block_u ? @view(u2[r, r]) : @view(u2[r, :])
+                du1_b = block_u ? @view(du1[r, r]) : @view(du1[r, :])
+                du2_b = block_u ? @view(du2[r, r]) : @view(du2[r, :])
+                du1_b .= u2_b .* sf_b
+                mul!(du1_b, k_b, u1_b, -1.0, 1.0)
+                _solve_cholesky_lower!(f_b, du1_b)
+                mul!(du2_b, g_b, u1_b)
+                mul!(du2_b, adjoint(k_b), du1_b, 1.0, 1.0)
+                du1_b .*= sf_b
+            end
+            Threads.atomic_add!(_FORWARD_DECOUPLED_HITS, 1)
+            return q
+        end
         # du[1] = - F̄⁻¹ * K̄ * u[1] + F̄⁻¹ * Q⁻¹ * u[2]
         du1 .= u2 .* singfac_vec
         mul!(du1, kmat, u1, -1.0, 1.0)

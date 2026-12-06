@@ -160,7 +160,8 @@ function integrate_psi_quadgk(
                             nutype=ctrl.nutype, f0type=ctrl.f0type, nufac=ctrl.collisionality_factor,
                             atol_xlmda=ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
                             atol_x=ctrl.atol_x, rtol_x=ctrl.rtol_x,
-                            nested_tolerance_margin=ctrl.nested_tolerance_margin)
+                            nested_tolerance_margin=ctrl.nested_tolerance_margin,
+                            fuse_passing_energy=ctrl.fuse_passing_energy)
                         harm_vals[ell_idx, j] = tpsi_ref[]
                     finally
                         @lock tpsi_pool_lock push!(tpsi_pool, tpsi_ref)
@@ -178,7 +179,8 @@ function integrate_psi_quadgk(
                             nutype=ctrl.nutype, f0type=ctrl.f0type, nufac=ctrl.collisionality_factor,
                             atol_xlmda=ctrl.atol_pitch, rtol_xlmda=rtol_pitch,
                             atol_x=ctrl.atol_x, rtol_x=ctrl.rtol_x,
-                            nested_tolerance_margin=ctrl.nested_tolerance_margin)
+                            nested_tolerance_margin=ctrl.nested_tolerance_margin,
+                            fuse_passing_energy=ctrl.fuse_passing_energy)
                         harm_vals[ell_idx, j] = tpsi_ref[]
                     end
                 end

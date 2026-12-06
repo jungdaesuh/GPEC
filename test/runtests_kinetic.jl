@@ -71,6 +71,18 @@ function _d3_gk15_fixed_sum(f, pts, npts, segbuf, scalar::Bool)
     return I
 end
 
+function _k4b_alloc_and_val(pk_co, atol, rtol)
+    integ = GeneralizedPerturbedEquilibrium.KineticForces._integrate_energy_co_counter_fast
+    seg = GeneralizedPerturbedEquilibrium.KineticForces._alloc_energy_segbuf()
+    pts = Vector{Float64}(undef, GeneralizedPerturbedEquilibrium.KineticForces.MAX_ENERGY_BREAKS)
+    hits = Ref(0)
+    integ(pk_co, atol, rtol, seg, pts, hits)
+    hits[] = 0
+    alloc = @allocated integ(pk_co, atol, rtol, seg, pts, hits)
+    val = integ(pk_co, atol, rtol, seg, pts, hits)
+    return val, hits[], alloc
+end
+
 @testset "KineticForces Unit Tests" begin
 
     KF = GeneralizedPerturbedEquilibrium.KineticForces
@@ -1878,5 +1890,138 @@ end
         KF.reset_caches!()
         @test isempty(KF._BOUNCE_SCRATCH_POOL) && isempty(KF._PITCH_SCALAR_SCRATCH_POOL) && isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
         @test KF._BOUNCE_SCRATCH_HITS[] == 0 && KF._TSPL_4CH_HITS[] == 0 && KF._PITCH_SCRATCH_HITS[] == 0
+    end
+
+    # =========================================================================
+    # K4b: Opt-in fused co+counter passing GK15 single-heap energy integral
+    # =========================================================================
+    @testset "K4b fused co+counter passing GK15 energy integration" begin
+        # Default KineticForcesControl leaves fuse_passing_energy=false.
+        @test KF.KineticForcesControl().fuse_passing_energy == false
+
+        segbuf = KF._alloc_energy_segbuf()
+        ptsbuf = Vector{Float64}(undef, KF.MAX_ENERGY_BREAKS)
+
+        # Sweep across circulating regimes: normal, 2-pole split, 2-pole same-branch, near-pole,
+        # wb=0 coincident pole, all 4 nutypes (zero/small/krook/harmonic), all 3 f0types
+        # (maxwellian/park/cgl), and qt=false/true.
+        cases = [
+            ("harmonic maxwellian normal",        1e3, 2e3,  5e4,  1e2, 3e4, 1e3, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic maxwellian qt=true",       1e3, 2e3,  5e4,  1e2, 3e4, 1e3, 2.5, 1, 1.0, true,  4, 1),
+            ("harmonic maxwellian 2-pole split",  1e3, 2e3, -2e4,  5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic maxwellian 2-pole same",   1e3, 2e3,  2e4,  5e3, 1.8e4, 2e2, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic maxwellian narrow pole",   1e3, 2e3, -2e4,  5e3, 1.5e4, 1.0, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic park",                     1e3, 2e3,  5e4,  1e2, 3e4, 1e3, 2.5, 1, 1.0, false, 4, 2),
+            ("harmonic park qt=true",             1e3, 2e3, -2e4,  5e3, 1.5e4, 5e2, 2.5, 1, 1.0, true,  4, 2),
+            ("krook maxwellian",                  1e3, 2e3, -2e4,  5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 3, 1),
+            ("small maxwellian",                  1e3, 2e3, -2e4,  5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 2, 1),
+            ("zero maxwellian (real poles)",      1e3, 2e3, -2e4,  5e3, 1.5e4, 0.0, 2.5, 1, 1.0, false, 1, 1),
+            ("wb=0 coincident pole",              1e3, 2e3, -2e4,  5e3, 0.0, 5e2, 2.5, 1, 1.0, false, 4, 1),
+            ("cgl",                               1e3, 2e3,  5e4,  1e2, 3e4, 1e3, 2.5, 1, 1.0, false, 4, 3),
+            ("cgl qt=true",                       1e3, 2e3,  5e4,  1e2, 3e4, 1e3, 2.5, 1, 1.0, true,  4, 3),
+        ]
+        for (label, wn, wt, we, wd, wb, nuk, leff, n, nufac, qt, nuid, f0id) in cases
+            pk_co = KF.EnergyKernelParams(wn, wt, we, wd, wb, nuk, leff, n, nufac, qt, nuid, f0id)
+            pk_ctr = KF.EnergyKernelParams(wn, wt, we, wd, -wb, nuk, leff, n, nufac, qt, nuid, f0id)
+            v_sep = KF._integrate_energy_fast(pk_co, 1e-10, 1e-8, segbuf, ptsbuf) +
+                    KF._integrate_energy_fast(pk_ctr, 1e-10, 1e-8, segbuf, ptsbuf)
+            v_fus, hits, alloc = _k4b_alloc_and_val(pk_co, 1e-10, 1e-8)
+            @test isapprox(v_fus, v_sep; atol=1e-10, rtol=1e-8)
+            if f0id != 3
+                @test alloc == 0
+                @test hits > 0
+            end
+        end
+
+        # Per-panel SIMD vs exact scalar parity (< 1e-13) and domain-guard fallback trigger.
+        pk_split = KF.EnergyKernelParams(1e3, 2e3, -2e4, 5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 4, 1)
+        pk_split_ctr = KF.EnergyKernelParams(1e3, 2e3, -2e4, 5e3, -1.5e4, 5e2, 2.5, 1, 1.0, false, 4, 1)
+        np1, xp1, xp2, r1, r2, _ = KF._energy_poles(pk_split)
+        np2, xp3, xp4, r3, r4, _ = KF._energy_poles(pk_split_ctr)
+        f_cc = KF.ResonantCoCounterIntegrandU(
+            KF.ResonantIntegrandU(pk_split, np1, xp1, xp2, r1, r2),
+            KF.ResonantIntegrandU(pk_split_ctr, np2, xp3, xp4, r3, r4))
+        f_union = KF.ResonantIntegrandU(pk_split, 2, xp1, xp3, r1, r3)
+        pre = KF._prep_gk15_simd(f_union, Val(2), Val(true))
+        ok_p, seg_p = KF._gk15_segment_simd_co_counter_pre(pre, 0.5, 1.0, Val(2), Val(true))
+        seg_s = KF._gk15_segment_scalar(f_cc, 0.5, 1.0)
+        @test ok_p
+        @test abs(seg_p.I - seg_s.I) / abs(seg_s.I) < 1e-13
+        # Fallback domain triggers: b > _SIMD_UMAX, tiny u near 0 for harmonic, and out-of-range a_d.
+        ok_hi, _ = KF._gk15_segment_simd_co_counter_pre(pre, 0.5, 30.0, Val(2), Val(true))
+        @test !ok_hi
+        ok_lo, _ = KF._gk15_segment_simd_co_counter_pre(pre, 0.0, 1e-25, Val(2), Val(true))
+        @test !ok_lo
+        pk_extreme = KF.EnergyKernelParams(1e3, 2e3, 5e4, 1e2, 3e4, 1e80, 2.5, 1, 1.0, false, 3, 1)
+        pk_extreme_ctr = KF.EnergyKernelParams(1e3, 2e3, 5e4, 1e2, -3e4, 1e80, 2.5, 1, 1.0, false, 3, 1)
+        hits_ex = Ref(0)
+        v_ex_fus = KF._integrate_energy_co_counter_fast(pk_extreme, 0.0, 1e-12, segbuf, ptsbuf, hits_ex)
+        v_ex_sep = KF._integrate_energy_fast(pk_extreme, 0.0, 1e-12, segbuf, ptsbuf) +
+                   KF._integrate_energy_fast(pk_extreme_ctr, 0.0, 1e-12, segbuf, ptsbuf)
+        @test hits_ex[] == 0
+        @test isapprox(v_ex_fus, v_ex_sep; rtol=1e-10)
+
+        # End-to-end torque computation with fuse_passing_energy=false vs true.
+        E = GeneralizedPerturbedEquilibrium.Equilibrium
+        eq_config = E.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+            grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995, mpsi=16, mtheta=64, flux_surface_rtol=1e-7)
+        equil = E.PlasmaEquilibrium(eq_config, E.SolovevConfig())
+        psi_k = collect(range(0.0, 1.0; length=21))
+        kdata = E.KineticProfileData(;
+            psi=psi_k,
+            n_i=@.(5.0e19 * (1.0 - 0.5 * psi_k)),
+            n_e=@.(5.5e19 * (1.0 - 0.5 * psi_k)),
+            T_i=@.(2.0e3 * (1.0 - 0.5 * psi_k)),
+            T_e=@.(2.5e3 * (1.0 - 0.5 * psi_k)),
+            omega_E=@.(2.0e4 * (1.0 - 0.4 * psi_k)))
+        kprof = E.kinetic_profile_splines(kdata; zi=1, zimp=6, mi=2, mimp=12, chi1=2π * equil.psio)
+        kf_intr = KF.KineticForcesInternal(equil; verbose=false)
+        kf_intr.mlow, kf_intr.mhigh, kf_intr.mpert = -2, 2, 5
+        kf_intr.nlow, kf_intr.nhigh, kf_intr.npert, kf_intr.numpert_total = 1, 1, 1, 5
+        kf_intr.mfac = collect(-2:2)
+        kf_intr.psilow, kf_intr.psilim = 0.05, 0.95
+        kf_intr.sing_psis = Float64[]
+        psi_p = collect(range(0.0, 1.0; length=17))
+        db_mat = [ComplexF64(0.05 * (1 + k) * (0.2 + p), 0.01 * k) for p in psi_p, k in 1:5]
+        dv_mat = [ComplexF64(0.02 * (0.3 + p), -0.01 * k) for p in psi_p, k in 1:5]
+        kf_intr.dbob_m = cubic_interp(psi_p, Series(db_mat); extrap=ExtendExtrap())
+        kf_intr.divx_m = cubic_interp(psi_p, Series(dv_mat); extrap=ExtendExtrap())
+        st_def = KF.KineticForcesState()
+        st_fus = KF.KineticForcesState()
+        c_def = KF.KineticForcesControl(; fgar_flag=true, pgar_flag=true, bounce_harmonic_max=2,
+            rtol_psi=1e-2, rtol_pitch=1e-3, axis_validity_suppression=false, fuse_passing_energy=false)
+        c_fus = KF.KineticForcesControl(; fgar_flag=true, pgar_flag=true, bounce_harmonic_max=2,
+            rtol_psi=1e-2, rtol_pitch=1e-3, axis_validity_suppression=false, fuse_passing_energy=true)
+        KF.compute_torque_all_methods!(st_def, kf_intr, c_def, equil, kprof; z=1, m=2)
+        KF.compute_torque_all_methods!(st_fus, kf_intr, c_fus, equil, kprof; z=1, m=2)
+        for mname in ("fgar", "pgar")
+            r0 = st_def.method_results[mname]
+            r1 = st_fus.method_results[mname]
+            @test isapprox(r1.total_torque, r0.total_torque; rtol=1e-6)
+            @test isapprox(r1.total_energy, r0.total_energy; rtol=1e-6)
+        end
+
+        # CalculatedKineticMatrices forwarding: fuse_passing_energy=true must exercise the fused
+        # passing energy path inside compute_calculated_kinetic_matrices and match default parity.
+        let FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+            sp_ion = E.ResolvedNTVSpecies(1, 2, false, "D", kprof)
+            ctrl_ffs = FFS.ForceFreeStatesControl(; nn_low=1, nn_high=1, qlow=1.02, qhigh=1e3,
+                singfac_min=1e-4, truncate_at_rational_offset=false)
+            intr_ckm = FFS.ForceFreeStatesInternal()
+            intr_ckm.nlow, intr_ckm.nhigh, intr_ckm.npert = 1, 1, 1
+            FFS.sing_lim!(intr_ckm, ctrl_ffs, equil)
+            intr_ckm.mlow, intr_ckm.mhigh, intr_ckm.mpert = -2, 2, 5
+            intr_ckm.numpert_total = 5
+            metric_ckm = FFS.make_metric(equil, intr_ckm.mpert)
+            kw_def, kt_def = KF.compute_calculated_kinetic_matrices(
+                ctrl_ffs, equil, intr_ckm, metric_ckm, nothing;
+                kf_ctrl=c_def, kinetic_profiles=kprof, species=[sp_ion], psis=[0.35, 0.65])
+            kw_fus, kt_fus = KF.compute_calculated_kinetic_matrices(
+                ctrl_ffs, equil, intr_ckm, metric_ckm, nothing;
+                kf_ctrl=c_fus, kinetic_profiles=kprof, species=[sp_ion], psis=[0.35, 0.65])
+            @test isapprox(kw_fus, kw_def; rtol=1e-6)
+            @test isapprox(kt_fus, kt_def; rtol=1e-6)
+            @test kw_fus != kw_def || kt_fus != kt_def
+        end
     end
 end

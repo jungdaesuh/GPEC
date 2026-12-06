@@ -264,6 +264,7 @@ struct PitchGARParams{F}
     f0type_id::Int     # distribution function type code (see `_F0TYPE_IDS`)
     nufac::Float64     # collisionality scaling factor
     qt::Bool           # heat flux flag
+    fuse_passing_energy::Bool  # opt-in fused co+counter passing GK15 single-heap energy integral
     energy_atol::Float64
     energy_rtol::Float64
     rex::Float64       # real part multiplier for resonance operator
@@ -298,6 +299,9 @@ function _pitch_energy_integral(lambda::Float64, wb::Float64, wd::Float64,
     if is_circulating
         pk_co = EnergyKernelParams(p.wn, p.wt, p.we, wd, wb, nueff, leff, p.n,
             p.nufac, p.qt, p.nutype_id, p.f0type_id)
+        if p.fuse_passing_energy
+            return _integrate_energy_co_counter_fast(pk_co, p.energy_atol, p.energy_rtol, p.esegbuf, p.pts_buf)
+        end
         pk_counter = EnergyKernelParams(p.wn, p.wt, p.we, wd, -wb, nueff, leff, p.n,
             p.nufac, p.qt, p.nutype_id, p.f0type_id)
         return _integrate_energy_fast(pk_co, p.energy_atol, p.energy_rtol, p.esegbuf, p.pts_buf) +
@@ -365,14 +369,15 @@ function _integrate_pitch_gar_scalar(
     nutype::String="harmonic", f0type::String="maxwellian",
     nufac::Float64=1.0, qt::Bool=false,
     energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
-    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
+    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6,
+    fuse_passing_energy::Bool=false
 )::ComplexF64
     scr = _checkout_pitch_scalar_scratch!()
     ok = false
     try
         params = PitchGARParams(
             wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
-            _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
+            _nutype_id(nutype), _f0type_id(f0type), nufac, qt, fuse_passing_energy,
             energy_atol, energy_rtol,
             rex, imx, 1, fbnce, scr.fbnce_hint,
             scr.fvals, scr.esegbuf, scr.pts_buf)
@@ -419,12 +424,14 @@ function integrate_pitch_gar_quadgk(
     nutype::String="harmonic", f0type::String="maxwellian",
     nufac::Float64=1.0, qt::Bool=false,
     energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
-    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
+    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6,
+    fuse_passing_energy::Bool=false
 )
     if nqty == 1
         I = _integrate_pitch_gar_scalar(
             wn, wt, we, nuk, bobmax, epsr, q, fbnce, ell, n, rex, imx, psi, method;
-            nutype, f0type, nufac, qt, energy_atol, energy_rtol, pitch_atol, pitch_rtol)
+            nutype, f0type, nufac, qt, energy_atol, energy_rtol, pitch_atol, pitch_rtol,
+            fuse_passing_energy)
         return ComplexF64[I]
     end
 
@@ -434,7 +441,7 @@ function integrate_pitch_gar_quadgk(
     try
         params = PitchGARParams(
             wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
-            _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
+            _nutype_id(nutype), _f0type_id(f0type), nufac, qt, fuse_passing_energy,
             energy_atol, energy_rtol,
             rex, imx, nqty, fbnce, scr.fbnce_hint,
             scr.fvals, scr.esegbuf, scr.pts_buf)
@@ -488,7 +495,8 @@ function integrate_pitch_gar_quadgk_wt(
     nutype::String="harmonic", f0type::String="maxwellian",
     nufac::Float64=1.0, qt::Bool=false,
     energy_atol::Float64=1e-9, energy_rtol::Float64=1e-6,
-    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6
+    pitch_atol::Float64=1e-9, pitch_rtol::Float64=1e-6,
+    fuse_passing_energy::Bool=false
 )
     fvals_len = 2 + nqty
     out_len = 2 * nqty
@@ -498,7 +506,7 @@ function integrate_pitch_gar_quadgk_wt(
         # rex/imx unused in the dual kernel; carry 1.0 placeholders for the struct.
         params = PitchGARParams(
             wn, wt, we, nuk, bobmax, epsr, q, ell, n, psi, method,
-            _nutype_id(nutype), _f0type_id(f0type), nufac, qt,
+            _nutype_id(nutype), _f0type_id(f0type), nufac, qt, fuse_passing_energy,
             energy_atol, energy_rtol,
             1.0, 1.0, nqty, fbnce, scr.fbnce_hint,
             scr.fvals, scr.esegbuf, scr.pts_buf)

@@ -165,6 +165,8 @@ function validate_algorithm(ctrl::ForceFreeStatesControl)
         for (name, default) in ((:frobenius_psi_max, 0.0), (:truncate_at_dW_peak, false), (:dW_edge_scan_start, 0.99))
             getfield(ctrl, name) == default || throw(ArgumentError("Galerkin does not support non-default `$name`."))
         end
+    elseif ctrl.algorithm isa Forward
+        _validate_forward_ode_solver(ctrl.algorithm.ode_solver)
     end
     return ctrl
 end

@@ -438,6 +438,146 @@ end
         @test LS._try_fast_ballooning_cubic6(itp_np, 0.0, 1.0) === nothing
     end
 
+    @testset "opt-in Ballooning fast_eval (L2b) and fast_alpha_scan (L5)" begin
+        # Defaults and 5-arg positional constructor compatibility.
+        b_def = Ballooning()
+        @test b_def.fast_eval == false
+        @test b_def.fast_alpha_scan == false
+        b_pos = Ballooning(1e-7, 16, 6.0, 2e-3, (0.2, 0.8))
+        @test b_pos.ode_tol == 1e-7 && b_pos.n_scan == 16 && b_pos.max_alpha_scale == 6.0
+        @test b_pos.alpha_tol == 2e-3 && b_pos.psi_window == (0.2, 0.8)
+        @test b_pos.fast_eval == false && b_pos.fast_alpha_scan == false
+
+        # L2b padded evaluator differential parity vs FastInterpolations on unit & shifted domains.
+        edge_thetas = Float64[-1e-16, -0.0, 0.0, 1e-16, 1.0 - 1e-16, 1.0, 1.0 + 1e-16, -3.5, 42.3, -42.3]
+        fuzz_thetas = vcat(edge_thetas, [((k * 0.6180339887498949) % 1.0 - 0.5) * 40.0 for k in 1:80])
+        ref_buf = zeros(Float64, 7)
+        for (grid, tmin, tper, expected_unit) in (
+            (collect(range(0.0, 1.0; length=65)), 0.0, 1.0, true),
+            (range(0.0, 1.0; length=65), 0.0, 1.0, true),
+            (collect(range(-0.25, 1.25; length=49)), -0.25, 1.5, false),
+            (range(-0.25, 1.25; length=49), -0.25, 1.5, false)
+        )
+            bf = [sin(2pi * k * (th - tmin) / tper) + 0.2 * k * cos(4pi * (th - tmin) / tper) for th in grid, k in 1:7]
+            bf[:, 7] .= 0.37
+            bf[end, :] .= bf[1, :]
+            itp_g = LS.cubic_interp(grid, LS.Series(bf); bc=LS.PeriodicBC())
+            ctx_p = LS._try_fast_ballooning_cubic6_padded(itp_g, tmin, tper)
+            @test ctx_p isa LS._FastBallooningCubic6Padded{expected_unit}
+            h_g = Ref(1)
+            max_err = 0.0
+            for th in fuzz_thetas
+                tw = mod(th - tmin, tper) + tmin
+                itp_g(ref_buf, tw; hint=h_g)
+                got = LS._ballooning_eval_6ch_at(ctx_p, th)
+                for k in 1:6
+                    max_err = max(max_err, abs(got[k] - ref_buf[k]) / max(abs(ref_buf[k]), 1.0))
+                end
+            end
+            @test max_err < 1e-13
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_p, NaN))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_p, Inf))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_p, -Inf))
+        end
+
+        # L2b guard rejections: non-uniform grid, non-constant col 7, non-periodic BC, duck-typed callable.
+        u_grid = collect(range(0.0, 1.0; length=33))
+        nu_grid = @. u_grid^1.5; nu_grid[end] = 1.0
+        bf_g = [1.0 + 0.1 * sin(2pi * k * th) for th in u_grid, k in 1:7]
+        bf_g[:, 7] .= 0.2; bf_g[end, :] .= bf_g[1, :]
+        @test LS._try_fast_ballooning_cubic6_padded(LS.cubic_interp(nu_grid, LS.Series(copy(bf_g)); bc=LS.PeriodicBC()), 0.0, 1.0) === nothing
+        @test LS._try_fast_ballooning_cubic6_padded(LS.cubic_interp(u_grid, LS.Series(copy(bf_g)); bc=LS.CubicFit()), 0.0, 1.0) === nothing
+        @test LS._try_fast_ballooning_cubic6_padded((out, th; hint=nothing) -> out, 0.0, 1.0) === nothing
+
+        # Positive activation & parity on Solovev fixture (fast_eval, fast_alpha_scan, and both).
+        LS._reset_ballooning_fast_eval_hits!()
+        res_fe = solve(LocalStabilityProblem(equil), Ballooning(; fast_eval=true))
+        @test LS._BALLOONING_FAST_EVAL_HITS[] > 0
+        @test res_fe.D_I == res.D_I
+        @test res_fe.D_R == res.D_R
+        @test maximum(abs.(res_fe.ballooning_Delta_prime .- res.ballooning_Delta_prime) ./
+                      max.(abs.(res.ballooning_Delta_prime), 1e-12)) < 1e-6
+        LS.reset_caches!()
+        @test LS._BALLOONING_FAST_EVAL_HITS[] == 0
+
+        res_fa = solve(LocalStabilityProblem(equil), Ballooning(; fast_alpha_scan=true))
+        @test res_fa.ballooning_Delta_prime == res.ballooning_Delta_prime
+        @test isequal(res_fa.alpha_critical, res.alpha_critical)
+
+        LS._reset_ballooning_fast_eval_hits!()
+        res_both = solve(LocalStabilityProblem(equil), Ballooning(; fast_eval=true, fast_alpha_scan=true))
+        @test LS._BALLOONING_FAST_EVAL_HITS[] > 0
+        @test maximum(abs.(res_both.ballooning_Delta_prime .- res.ballooning_Delta_prime) ./
+                      max.(abs.(res.ballooning_Delta_prime), 1e-12)) < 1e-6
+
+        # Real-equilibrium α crossings parity (DIII-D-like EFIT coarsened to mpsi=24, mtheta=64).
+        d3_geq = joinpath(pkgdir(GPEC), "examples", "DIIID-like_ideal_example", "TkMkr_D3Dlike_Hmode.geqdsk")
+        if isfile(d3_geq)
+            eq_d3 = GPEC.Equilibrium.PlasmaEquilibrium(
+                GPEC.Equilibrium.EquilibriumConfig(; eq_filename=d3_geq, eq_type="efit",
+                    jac_type="hamada", grid_type="core_edge_packed", psilow=1e-4, psihigh=0.95,
+                    mpsi=24, mtheta=64, flux_surface_rtol=1e-8)
+            )
+            r_ref = solve(LocalStabilityProblem(eq_d3), Ballooning())
+            r_fe = solve(LocalStabilityProblem(eq_d3), Ballooning(; fast_eval=true))
+            r_fa = solve(LocalStabilityProblem(eq_d3), Ballooning(; fast_alpha_scan=true))
+            r_both = solve(LocalStabilityProblem(eq_d3), Ballooning(; fast_eval=true, fast_alpha_scan=true))
+            @test count(isfinite, r_ref.alpha_critical) > 0
+            for r_opt in (r_fe, r_fa, r_both)
+                @test findall(isfinite, r_opt.alpha_critical) == findall(isfinite, r_ref.alpha_critical)
+                idx_f = findall(isfinite, r_ref.alpha_critical)
+                @test maximum(abs.(r_opt.alpha_critical[idx_f] .- r_ref.alpha_critical[idx_f]) ./
+                              max.(abs.(r_ref.alpha_critical[idx_f]), 1e-12)) < 5e-3
+                @test maximum(abs.(r_opt.ballooning_Delta_prime .- r_ref.ballooning_Delta_prime) ./
+                              max.(abs.(r_ref.ballooning_Delta_prime), 1e-12)) < 1e-5
+            end
+        end
+
+        # L5 _ballooning_marginal_crossings unit checks: pole_cap preservation, max_crossings early exit,
+        # reversed monotonicity, NaN interior fallback, and strictly fewer evaluations than bisection.
+        samples = collect(range(0.0, 6.0; length=25))
+        # Smooth function with two roots (1.7, 4.9) and a pole jump at x=2.875 between samples 2.75 and 3.0.
+        f_pole(x) = (2.6 <= x <= 3.1) ? (x < 2.875 ? 10.0 : -10.0) : -cos(pi * (x - 0.1) / 3.2)
+        evals_bis = Ref(0)
+        evals_fast = Ref(0)
+        r_bis = LS._ballooning_marginal_crossings(x -> (evals_bis[] += 1; f_pole(x)), samples, 1e-4; pole_cap=3.0)
+        r_fast = LS._ballooning_marginal_crossings(x -> (evals_fast[] += 1; f_pole(x)), samples, 1e-4; pole_cap=3.0, fast_root=true)
+        @test length(r_fast) == length(r_bis) == 2
+        @test issorted(r_fast)
+        @test all(abs.(r_fast .- r_bis) .<= 2e-4)
+        @test evals_fast[] < evals_bis[]
+        # max_crossings=1 early exit
+        r_one = LS._ballooning_marginal_crossings(f_pole, samples, 1e-4; pole_cap=3.0, max_crossings=1, fast_root=true)
+        @test length(r_one) == 1 && abs(r_one[1] - r_bis[1]) <= 2e-4
+        # Reversed sample order (like q'-scan) and NaN interior fallback inside Brent bracket [1.5, 1.25].
+        # First Brent secant step from (1.5, 1.25) lands near 1.4116 on the hi-side of the root 1.42.
+        nan_hits = Ref(0)
+        f_nan_mid(x) = if abs(x - 1.4116) < 0.002
+            nan_hits[] += 1
+            NaN
+        else
+            (x - 1.42) * exp(0.6 * (x - 1.42))
+        end
+        rev_samples = reverse(collect(range(0.0, 3.0; length=13)))
+        r_rev_bis = LS._ballooning_marginal_crossings(f_nan_mid, rev_samples, 1e-4; fast_root=false)
+        nan_hits[] = 0
+        r_rev_fast = LS._ballooning_marginal_crossings(f_nan_mid, rev_samples, 1e-4; fast_root=true)
+        @test nan_hits[] >= 1
+        @test length(r_rev_fast) == 1 && abs(r_rev_fast[1] - 1.42) <= 2e-4 && abs(r_rev_fast[1] - r_rev_bis[1]) <= 2e-4
+
+        # Coarse-only sign change must not emit a phantom root when reeval_bracket=true fine endpoints
+        # fail to bracket zero (same sign, NaN, or pole jump).
+        let f_coarse(x) = x < 0.75 ? -1e-7 : 1e-7,
+            f_fine_pos(x) = 0.5,
+            f_fine_nan(x) = NaN,
+            xs_r = collect(range(0.0, 1.5; length=4))
+            @test isempty(LS._ballooning_marginal_crossings(f_coarse, xs_r, 1e-5;
+                fast_root=true, refine_delta_at=f_fine_pos, reeval_bracket=true))
+            @test isempty(LS._ballooning_marginal_crossings(f_coarse, xs_r, 1e-5;
+                fast_root=true, refine_delta_at=f_fine_nan, reeval_bracket=true))
+        end
+    end
+
     @testset "fresh-process precompiled FFTW cache safety (mtheta=64)" begin
         # Precompile.jl runs LocalStability at mtheta=64; FFTW plans must never survive
         # pkgimage serialization as C_NULL pointers, and diagnostic counters must start at 0.

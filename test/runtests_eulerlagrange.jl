@@ -1303,4 +1303,181 @@ end
         @test FFS._FORWARD_REINIT_HITS[] >= intr.msing
         @test odet.step > 0 && isfinite(odet.crit_store[end])
     end
+
+    @testset "Forward opt-in ode_solver (:vern9/:vern8/:vern7) and decouple_toroidal_modes" begin
+        # Defaults and 5-arg positional constructor compatibility.
+        f_def = Forward()
+        @test f_def.decouple_toroidal_modes == false
+        @test f_def.ode_solver == :vern9
+        f_pos = Forward(1e-9, 5e2, 2000, 50, 2)
+        @test f_pos.eulerlagrange_tolerance == 1e-9 && f_pos.renorm_threshold == 5e2
+        @test f_pos.numsteps_init == 2000 && f_pos.numunorms_init == 50 && f_pos.save_interval == 2
+        @test f_pos.decouple_toroidal_modes == false && f_pos.ode_solver == :vern9
+
+        # Validation rejects unknown ode_solver symbols with ArgumentError.
+        @test_throws ArgumentError Forward(; ode_solver=:invalid)
+        @test_throws ArgumentError FFS._validate_forward_ode_solver(:rk4)
+        @test_throws ArgumentError FFS._forward_ode_solver(:rk4)
+        @test FFS._forward_ode_solver(:vern9) isa FFS.Vern9
+        @test FFS._forward_ode_solver(:vern8) isa FFS.Vern8
+        @test FFS._forward_ode_solver(:vern7) isa FFS.Vern7
+
+        # Single-n Verner solver parity (:vern8 and :vern7 vs :vern9) with reinit! pooling active.
+        prob_s = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            equil; GeneralizedPerturbedEquilibrium.force_balance_keywords(inputs, ex)...)
+        alg_v9 = Forward(; eulerlagrange_tolerance=1e-9, ode_solver=:vern9)
+        res_v9 = solve(prob_s, alg_v9; verbose=false)
+        for sym in (:vern8, :vern7)
+            FFS._reset_forward_reinit_hits!()
+            res_s = solve(prob_s, Forward(; eulerlagrange_tolerance=1e-9, ode_solver=sym); verbose=false)
+            @test FFS._FORWARD_REINIT_HITS[] >= length(res_s.surfaces)
+            @test abs(res_s.free_boundary.et[1] - res_v9.free_boundary.et[1]) /
+                  abs(res_v9.free_boundary.et[1]) < 1e-6
+            @test norm(res_s.wp - res_v9.wp) / norm(res_v9.wp) < 1e-6
+            @test (res_s.diagnostics.nzero > 0) == (res_v9.diagnostics.nzero > 0)
+        end
+
+        # Direct solve_el supports :vern8/:vern7 and rejects invalid symbols.
+        let prob_dummy = FFS.ODEProblem((du, u, p, t) -> (du .= -u), ones(ComplexF64, 1, 1, 2), (0.0, 0.2))
+            s9 = FFS.solve_el(prob_dummy, 1e-9; ode_solver=:vern9)
+            s8 = FFS.solve_el(prob_dummy, 1e-9; ode_solver=:vern8)
+            s7 = FFS.solve_el(prob_dummy, 1e-9; ode_solver=:vern7)
+            @test abs(s8.u[end][1] - s9.u[end][1]) < 1e-8
+            @test abs(s7.u[end][1] - s9.u[end][1]) < 1e-8
+            @test_throws ArgumentError FFS.solve_el(prob_dummy, 1e-9; ode_solver=:invalid)
+        end
+
+        # Direct el_derivatives! opt-in decouple_toroidal_modes=true parity (block-diagonal & dense u)
+        # and off-block coupling fallback guard.
+        u_blk = zeros(ComplexF64, N, N, 2)
+        for ib in 1:2
+            r = ((ib - 1) * M + 1):(ib * M)
+            u_blk[r, r, 1] .= randn(rng, ComplexF64, M, M)
+            u_blk[r, r, 2] .= randn(rng, ComplexF64, M, M)
+        end
+        du_ref = zeros(ComplexF64, N, N, 2)
+        du_dec = zeros(ComplexF64, N, N, 2)
+        q_ref = FFS.el_derivatives!(du_ref, u_blk, false, equil, mats2, intr2, psi, Ref(1), Ref(1))
+        FFS._reset_forward_decoupled_hits!()
+        q_dec = FFS.el_derivatives!(du_dec, u_blk, false, equil, mats2, intr2, psi, Ref(1), Ref(1);
+            decouple_toroidal_modes=true)
+        @test FFS._FORWARD_DECOUPLED_HITS[] == 1
+        @test q_dec == q_ref
+        @test norm(du_dec - du_ref) / norm(du_ref) < 1e-13
+        @test iszero(du_dec[1:M, (M+1):N, :]) && iszero(du_dec[(M+1):N, 1:M, :])
+
+        # Dense u (nonzero off-blocks) with block-diagonal mats still matches full solve to < 1e-13.
+        u_dense = randn(rng, ComplexF64, N, N, 2)
+        FFS.el_derivatives!(du_ref, u_dense, false, equil, mats2, intr2, psi, Ref(1), Ref(1))
+        FFS._reset_forward_decoupled_hits!()
+        FFS.el_derivatives!(du_dec, u_dense, false, equil, mats2, intr2, psi, Ref(1), Ref(1);
+            decouple_toroidal_modes=true)
+        @test FFS._FORWARD_DECOUPLED_HITS[] == 1
+        @test norm(du_dec - du_ref) / norm(du_ref) < 1e-13
+
+        # Multi-n end-to-end Forward(; decouple_toroidal_modes=true) parity (< 1e-9) & positive activation.
+        ex_mn = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example_multi_n")
+        in_mn = TOML.parsefile(joinpath(ex_mn, "gpec.toml"))
+        in_mn64 = deepcopy(in_mn)
+        in_mn64["Equilibrium"]["mpsi"] = 64
+        eq_mn64 = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+            GeneralizedPerturbedEquilibrium.equilibrium_config(in_mn64, ex_mn),
+            GeneralizedPerturbedEquilibrium.analytic_config(in_mn64))
+        prob_mn64 = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            eq_mn64; GeneralizedPerturbedEquilibrium.force_balance_keywords(in_mn64, ex_mn)...)
+        res_mn_def = solve(prob_mn64, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=false); verbose=false)
+        FFS._reset_forward_decoupled_hits!()
+        res_mn_dec = solve(prob_mn64, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=true); verbose=false)
+        @test FFS._FORWARD_DECOUPLED_HITS[] == 2
+        @test norm(res_mn_dec.free_boundary.et - res_mn_def.free_boundary.et) /
+              norm(res_mn_def.free_boundary.et) < 1e-9
+        @test norm(res_mn_dec.wp - res_mn_def.wp) / norm(res_mn_def.wp) < 1e-8
+        @test res_mn_dec.diagnostics.nzero == res_mn_def.diagnostics.nzero
+        @test isfinite(res_mn_dec.diagnostics.crit_store[end])
+
+        # Downstream interior-solution parity: materialized derivatives (du_store, xi_s_store),
+        # singular-surface coupling (C_delta_prime, C_resonant_current, C_island_width_sq), and
+        # perturbed_equilibrium must have zero crossing-gap spikes and match coupled Forward.
+        let PE = GeneralizedPerturbedEquilibrium.PerturbedEquilibrium,
+            FT = GeneralizedPerturbedEquilibrium.ForcingTerms
+            kw_nw = merge(Dict(GeneralizedPerturbedEquilibrium.force_balance_keywords(in_mn64, ex_mn)),
+                Dict{Symbol,Any}(:wall => nothing))
+            prob_nw = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(eq_mn64; kw_nw...)
+            res_nw_def = solve(prob_nw, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=false); verbose=false)
+            res_nw_dec = solve(prob_nw, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=true); verbose=false)
+            @test all(isfinite, abs.(res_nw_dec.solution.du_store))
+            @test all(isfinite, abs.(res_nw_dec.solution.xi_s_store))
+            @test isapprox(maximum(abs, res_nw_dec.solution.du_store), maximum(abs, res_nw_def.solution.du_store); rtol=1e-6)
+            @test isapprox(maximum(abs, res_nw_dec.solution.xi_s_store), maximum(abs, res_nw_def.solution.xi_s_store); rtol=1e-6)
+
+            # Singular-surface coupling and perturbed_equilibrium under unit RMP forcing (matching
+            # both default singfac_min=5e-4 and deck singfac_min=1e-4).
+            resp_def = PE.plasma_response(res_nw_def; compute_singular_coupling=true, verbose=false)
+            resp_dec = PE.plasma_response(res_nw_dec; compute_singular_coupling=true, verbose=false)
+            for row in 1:size(resp_def.C_delta_prime, 1)
+                @test norm(resp_dec.C_delta_prime[row, :] - resp_def.C_delta_prime[row, :]) /
+                      max(norm(resp_def.C_delta_prime[row, :]), 1e-30) < 5e-3
+                @test norm(resp_dec.C_resonant_current[row, :] - resp_def.C_resonant_current[row, :]) /
+                      max(norm(resp_def.C_resonant_current[row, :]), 1e-30) < 5e-3
+                @test norm(resp_dec.C_resonant_area_weighted_field[row, :] - resp_def.C_resonant_area_weighted_field[row, :]) /
+                      max(norm(resp_def.C_resonant_area_weighted_field[row, :]), 1e-30) < 5e-3
+                @test norm(resp_dec.C_island_width_sq[row, :] - resp_def.C_island_width_sq[row, :]) /
+                      max(norm(resp_def.C_island_width_sq[row, :]), 1e-30) < 5e-3
+            end
+            modes_u = [FT.ForcingMode(m, n, 1.0 + 0.0im) for (m, n) in zip(resp_def.m_modes, resp_def.n_modes)]
+            rmp = FT.RMPField(modes_u)
+            pe_def = PE.perturbed_equilibrium(resp_def, rmp; verbose=false)
+            pe_dec = PE.perturbed_equilibrium(resp_dec, rmp; verbose=false)
+            @test norm(abs.(pe_dec.dominant_forcing_overlap) .- abs.(pe_def.dominant_forcing_overlap)) /
+                  max(norm(abs.(pe_def.dominant_forcing_overlap)), 1e-30) < 5e-3
+            @test isapprox(maximum(abs, pe_dec.xi_modes.clebsch_psi1), maximum(abs, pe_def.xi_modes.clebsch_psi1); rtol=1e-4)
+            @test isapprox(maximum(abs, pe_dec.xi_modes.zeta), maximum(abs, pe_def.xi_modes.zeta); rtol=1e-4)
+            @test isapprox(maximum(abs, pe_dec.xi_modes.R), maximum(abs, pe_def.xi_modes.R); rtol=1e-4)
+            @test isapprox(maximum(abs, pe_dec.b_modes.Z), maximum(abs, pe_def.b_modes.Z); rtol=1e-4)
+        end
+
+        # Non-block-diagonal synthetic fallback guard: mutating an off-block entry of K_spline
+        # must reject decoupling and fall back cleanly to the full Npert×Npert solve.
+        eq_mn = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+            GeneralizedPerturbedEquilibrium.equilibrium_config(in_mn, ex_mn),
+            GeneralizedPerturbedEquilibrium.analytic_config(in_mn))
+        prob_mn = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            eq_mn; GeneralizedPerturbedEquilibrium.force_balance_keywords(in_mn, ex_mn)...)
+        ctrl_m, intr_m, eq_m, _, mats_m = GeneralizedPerturbedEquilibrium._prepare_solve(
+            prob_mn, Forward(; eulerlagrange_tolerance=1e-8, decouple_toroidal_modes=true))
+        Nm = intr_m.numpert_total
+        Mm = intr_m.mpert
+        @test FFS._ideal_mats_block_diagonal(mats_m, Mm, 2)
+        off_col = 1 + Mm * Nm  # matrix entry (1, Mm + 1): strictly off-block
+        k_saved = copy(mats_m.ideal.K_spline.y[:, off_col])
+        kz_saved = copy(mats_m.ideal.K_spline.z[:, off_col])
+        try
+            mats_m.ideal.K_spline.y[:, off_col] .= 1e-3 + 2e-3im
+            @test !FFS._ideal_mats_block_diagonal(mats_m, Mm, 2)
+            # Direct el_derivatives! fallback must match full solve bit-for-bit with 0 decoupled hits.
+            u_t = randn(rng, ComplexF64, Nm, Nm, 2)
+            d_full = zeros(ComplexF64, Nm, Nm, 2)
+            d_guard = zeros(ComplexF64, Nm, Nm, 2)
+            FFS.el_derivatives!(d_full, u_t, false, eq_m, mats_m, intr_m, 0.5, Ref(1), Ref(1);
+                decouple_toroidal_modes=false)
+            FFS._reset_forward_decoupled_hits!()
+            FFS.el_derivatives!(d_guard, u_t, false, eq_m, mats_m, intr_m, 0.5, Ref(1), Ref(1);
+                decouple_toroidal_modes=true)
+            @test FFS._FORWARD_DECOUPLED_HITS[] == 0
+            @test d_guard == d_full
+            # Full forward_eulerlagrange_integration also falls back cleanly (0 decoupled hits).
+            ctrl_f = FFS.ForceFreeStatesControl(;
+                algorithm=Forward(; eulerlagrange_tolerance=1e-8, decouple_toroidal_modes=false),
+                nn_low=1, nn_high=2, qlow=ctrl_m.qlow, qhigh=ctrl_m.qhigh,
+                singfac_min=ctrl_m.singfac_min, truncate_at_rational_offset=false)
+            odet_f, _ = FFS.forward_eulerlagrange_integration(ctrl_f, eq_m, mats_m, intr_m)
+            FFS._reset_forward_decoupled_hits!()
+            odet_g, _ = FFS.forward_eulerlagrange_integration(ctrl_m, eq_m, mats_m, intr_m)
+            @test FFS._FORWARD_DECOUPLED_HITS[] == 0
+            @test odet_g.u == odet_f.u
+        finally
+            mats_m.ideal.K_spline.y[:, off_col] .= k_saved
+            mats_m.ideal.K_spline.z[:, off_col] .= kz_saved
+        end
+    end
 end
