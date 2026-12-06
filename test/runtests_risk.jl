@@ -72,6 +72,94 @@ using Statistics
         @test abs(log10(median(t)) - log10(EF.fitted_threshold(wls, scen_ip))) < 0.01
     end
 
+    @testset "log-linear threshold_samples parity, NaN I_p guard, RNG equivalence, and extreme exponents" begin
+        # Reference power-law implementation drawing in the exact original order.
+        function ref_threshold_samples(rng, sc, scen; nsample, dist)
+            draw = if dist == "normal"
+                () -> randn(rng)
+            elseif dist == "flat"
+                () -> 2 * rand(rng) - 1
+            else
+                () -> begin
+                    x = randn(rng)
+                    while abs(x) > 1.5
+                        x = randn(rng)
+                    end
+                    x
+                end
+            end
+            with_ip = sc.alpha_ip != (0.0, 0.0)
+            out = Vector{Float64}(undef, nsample)
+            for i in 1:nsample
+                ac = sc.alpha_c[1] + sc.alpha_c[2] * draw()
+                an = sc.alpha_n[1] + sc.alpha_n[2] * draw()
+                ab = sc.alpha_b[1] + sc.alpha_b[2] * draw()
+                ar = sc.alpha_r[1] + sc.alpha_r[2] * draw()
+                abeta = sc.alpha_beta[1] + sc.alpha_beta[2] * draw()
+                aip = with_ip ? sc.alpha_ip[1] + sc.alpha_ip[2] * draw() : 0.0
+                out[i] = EF._threshold(sc, scen, ac, an, ab, ar, abeta, aip)
+            end
+            return out
+        end
+
+        scen_nan_ip = EF.ScenarioParameters(; n_e=2.0, b_t0=2.0, r_0=1.7, beta_n=1.8, l_i=1.0)
+        @test isnan(scen_nan_ip.i_p)
+        scen_with_ip = EF.ScenarioParameters(; n_e=2.0, b_t0=2.0, r_0=1.7, beta_n=1.8, l_i=1.0, i_p=1.2)
+        sc20 = EF.threshold_scaling(; n=1, year=2020, dataset="O,L", fit="WLS")
+        sc26 = EF.threshold_scaling(; n=1, year=2026, dataset="O,L", fit="WLS")
+
+        # !with_ip (i_p = NaN) and with_ip across all 3 distributions: < 1e-13 parity and identical post-call RNG state.
+        for dist in ("normal", "flat", "normal_truncated")
+            rng_fast = Xoshiro(42)
+            rng_ref = Xoshiro(42)
+            got20 = EF.threshold_samples(rng_fast, sc20, scen_nan_ip; nsample=2000, dist=dist)
+            ref20 = ref_threshold_samples(rng_ref, sc20, scen_nan_ip; nsample=2000, dist=dist)
+            @test all(isfinite, got20) && all(>(0), got20)
+            @test maximum(abs.(got20 .- ref20) ./ ref20) < 1e-13
+            @test rand(rng_fast) === rand(rng_ref)
+
+            rng_fast2 = Xoshiro(99)
+            rng_ref2 = Xoshiro(99)
+            got26 = EF.threshold_samples(rng_fast2, sc26, scen_with_ip; nsample=2000, dist=dist)
+            ref26 = ref_threshold_samples(rng_ref2, sc26, scen_with_ip; nsample=2000, dist=dist)
+            @test all(isfinite, got26) && all(>(0), got26)
+            @test maximum(abs.(got26 .- ref26) ./ ref26) < 1e-13
+            @test rand(rng_fast2) === rand(rng_ref2)
+        end
+
+        # Every 2020 scaling with NaN i_p stays finite and positive.
+        for (_, sc_item) in EF.ITPA_THRESHOLD_SCALINGS
+            sc_item.year == 2020 || continue
+            vals = EF.threshold_samples(Xoshiro(7), sc_item, scen_nan_ip; nsample=128)
+            @test all(isfinite, vals) && all(>(0), vals)
+        end
+
+        # Zero-sample boundary and zero-exponent exact unity.
+        @test isempty(EF.threshold_samples(Xoshiro(1), sc20, scen_nan_ip; nsample=0))
+        unity = EF.ThresholdScaling(1, 0, "test", "unity", (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
+        @test all(==(1.0), EF.threshold_samples(Xoshiro(1), unity, scen_nan_ip; nsample=16))
+
+        # Extreme exponents: deep underflow -> 0.0, large finite -> ~1e-300, overflow -> Inf, compensating exponents -> finite 1.0.
+        sc_small = EF.ThresholdScaling(1, 0, "test", "small", (-300.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
+        v_small = EF.threshold_samples(Xoshiro(1), sc_small, scen_nan_ip; nsample=4)
+        @test all(x -> isfinite(x) && isapprox(x, 1e-300; rtol=1e-12), v_small)
+
+        sc_under = EF.ThresholdScaling(1, 0, "test", "under", (-500.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
+        @test all(==(0.0), EF.threshold_samples(Xoshiro(1), sc_under, scen_nan_ip; nsample=4))
+
+        sc_over = EF.ThresholdScaling(1, 0, "test", "over", (400.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
+        @test all(isinf, EF.threshold_samples(Xoshiro(1), sc_over, scen_nan_ip; nsample=4))
+
+        scen_ten = EF.ScenarioParameters(; n_e=10.0, b_t0=1.0, r_0=1.0, beta_n=1.0, l_i=1.0)
+        sc_cancel = EF.ThresholdScaling(1, 0, "test", "cancel", (-350.0, 0.0), (350.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0))
+        @test all(x -> isapprox(x, 1.0; rtol=1e-12), EF.threshold_samples(Xoshiro(1), sc_cancel, scen_ten; nsample=4))
+
+        # Extreme beta_n / l_i underflow still stays finite in log-space.
+        scen_ext_bl = EF.ScenarioParameters(; n_e=1.0, b_t0=1.0, r_0=1.0, beta_n=1e-200, l_i=1e200)
+        sc_bl = EF.ThresholdScaling(1, 0, "test", "bl", (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.25, 0.0))
+        @test all(x -> isfinite(x) && isapprox(x, 1e-100; rtol=1e-12), EF.threshold_samples(Xoshiro(1), sc_bl, scen_ext_bl; nsample=4))
+    end
+
     # A Monte Carlo result with a known |δ| density: uniform on [a, b].
     function uniform_mc(a, b; nbins=200, nbatch=2, edge_max=2b)
         edges = collect(range(0.0, edge_max; length=nbins + 1))

@@ -86,14 +86,26 @@ Mercier `D_I` at `psi`, interpolated through the smooth `D_I·ψ` profile rather
 """
 mercier_D_I(result::LocalStabilityResult, psi::Real) = result.di_psi(psi)[1] / psi
 
+# The α-boundary scan integrates at ode_tol = 1e-8; reuse the stability pass's scale = 1 Δ' only when it ran
+# at that same tolerance, and only on ψ ≤ 1 surfaces (the scan's domain).
+function _alpha_scan_delta_prime_at_1(locstab_fs::AbstractMatrix{Float64}, xs::AbstractVector{<:Real}, ode_tol::Real)
+    ode_tol == 1e-8 || return nothing
+    return Union{Nothing,Float64}[xs[i] <= 1.0 ? locstab_fs[i, 4] : nothing for i in eachindex(xs)]
+end
+
 function CommonSolve.solve(prob::LocalStabilityProblem, alg::Ballooning; verbose::Bool=false)
     equil = prob.equil
     xs = equil.profiles.xs
     locstab_fs = zeros(Float64, length(xs), 5)
-    compute_ballooning_stability!(locstab_fs, equil; theta_k=prob.theta_k, ode_tol=alg.ode_tol, verbose=verbose)
+    surface_bases = prob.alpha_boundary_scan ? Vector{Union{Nothing,BallooningSurfaceBase}}(nothing, length(xs)) : nothing
+    perturb_window = prob.alpha_boundary_scan ? alg.psi_window : nothing
+    compute_ballooning_stability!(locstab_fs, equil; theta_k=prob.theta_k, ode_tol=alg.ode_tol, verbose=verbose,
+        _surface_bases=surface_bases, _perturb_psi_window=perturb_window)
     boundary = if prob.alpha_boundary_scan
+        dp1 = _alpha_scan_delta_prime_at_1(locstab_fs, xs, alg.ode_tol)
         ballooning_alpha_boundary(equil; theta_k=prob.theta_k, n_scan=alg.n_scan, max_alpha_scale=alg.max_alpha_scale,
-            tol=alg.alpha_tol, psi_window=alg.psi_window, verbose=verbose)
+            tol=alg.alpha_tol, psi_window=alg.psi_window, verbose=verbose,
+            _surface_bases=surface_bases, _delta_prime_at_1=dp1)
     else
         (psi=Float64[], alpha=Float64[], alpha_critical=Float64[])
     end

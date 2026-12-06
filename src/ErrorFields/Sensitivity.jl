@@ -35,7 +35,7 @@ function compute_coil_sensitivities(
     N = length(rc.m_modes)
     nset = length(coil_sets)
     grids = forcing_grids(rc, equil, cfg; psi)
-    spectrum(cs::CoilSet) = applied_spectrum(cs, rc, grids)
+    m_low, m_high = extrema(rc.m_modes)
 
     nominal = zeros(ComplexF64, N, nset)
     shift = zeros(ComplexF64, N, 3, nset)
@@ -45,21 +45,60 @@ function compute_coil_sensitivities(
     h_shift = ctrl.fd_step_shift_m
     h_tilt = ctrl.fd_step_tilt_deg
 
+    # Evaluate the 13 independent Biot-Savart + 2D Fourier taps (1 nominal + 6 shift + 6 tilt)
+    # per coil set using checked-out task-local scratch buffers and serial inner Biot-Savart
+    # (`threaded=false`) so outer `:greedy` threading avoids nested `T²` oversubscription.
+    pivots = [ctrl.rotation_center == "set" ? _set_center(cs) : nothing for cs in coil_sets]
+    tap_modes = Matrix{Vector{ForcingMode}}(undef, 13, nset)
+    ntasks = 13 * nset
+    t_sweep_start = time()
+
+    if Threads.nthreads() > 1
+        n_slots = min(ntasks, Threads.nthreads())
+        pool = Channel{Vector{ForcingTerms._CoilForcingScratch}}(n_slots)
+        for _ in 1:n_slots
+            put!(pool, [ForcingTerms._CoilForcingScratch(g) for (_, g) in grids])
+        end
+        Threads.@threads :greedy for task_id in 1:ntasks
+            j = (task_id - 1) ÷ 13 + 1
+            tap = (task_id - 1) % 13 + 1
+            local tap_scratches = take!(pool)
+            try
+                tap_modes[tap, j] = _eval_sensitivity_tap(
+                    coil_sets, grids, pivots, m_low, m_high, h_shift, h_tilt, j, tap, tap_scratches
+                )
+            finally
+                put!(pool, tap_scratches)
+            end
+        end
+    else
+        serial_scratches = [ForcingTerms._CoilForcingScratch(g) for (_, g) in grids]
+        for j in 1:nset, tap in 1:13
+            tap_modes[tap, j] = _eval_sensitivity_tap(
+                coil_sets, grids, pivots, m_low, m_high, h_shift, h_tilt, j, tap, serial_scratches
+            )
+        end
+    end
+
+    sweep_elapsed = time() - t_sweep_start
     for (j, cs) in enumerate(coil_sets)
-        t_start = time()
-        b0 = spectrum(cs)
+        b0 = rootarea_field(rc, tap_modes[1, j])
         nominal[:, j] = b0
-        pivot = ctrl.rotation_center == "set" ? _set_center(cs) : nothing
 
         first_norm = zeros(3, 2)
         second_norm = zeros(3, 2)
-        for axis in 1:3, (kind, h, out) in ((:shift, h_shift, shift), (:tilt, h_tilt, tilt))
-            plus = spectrum(_rigidly_perturbed(cs, kind, axis, h, pivot))
-            minus = spectrum(_rigidly_perturbed(cs, kind, axis, -h, pivot))
-            out[:, axis, j] = (plus .- minus) ./ (2h)
-            col = kind === :shift ? 1 : 2
-            first_norm[axis, col] = norm(plus .- minus)
-            second_norm[axis, col] = norm(plus .+ minus .- 2 .* b0)
+        for axis in 1:3
+            plus_s = rootarea_field(rc, tap_modes[2*axis, j])
+            minus_s = rootarea_field(rc, tap_modes[2*axis+1, j])
+            shift[:, axis, j] = (plus_s .- minus_s) ./ (2 * h_shift)
+            first_norm[axis, 1] = norm(plus_s .- minus_s)
+            second_norm[axis, 1] = norm(plus_s .+ minus_s .- 2 .* b0)
+
+            plus_t = rootarea_field(rc, tap_modes[6+2*axis, j])
+            minus_t = rootarea_field(rc, tap_modes[6+2*axis+1, j])
+            tilt[:, axis, j] = (plus_t .- minus_t) ./ (2 * h_tilt)
+            first_norm[axis, 2] = norm(plus_t .- minus_t)
+            second_norm[axis, 2] = norm(plus_t .+ minus_t .- 2 .* b0)
         end
 
         # Curvature relative to the set's largest linear response, so a tap vanishing by symmetry is not judged against itself.
@@ -74,7 +113,8 @@ function compute_coil_sensitivities(
         verbose &&
             @info "  $(cs.name): |b̃| = $(@sprintf("%.3e", norm(b0))) T, " *
                   "max |∂b̃/∂x| = $(@sprintf("%.3e", maximum(norm, eachslice(shift[:, :, j]; dims=2)))) T/m, " *
-                  "max |∂b̃/∂θ| = $(@sprintf("%.3e", maximum(norm, eachslice(tilt[:, :, j]; dims=2)))) T/deg, curvature $(@sprintf("%.1e", worst)) ($(@sprintf("%.2f", time() - t_start)) s)"
+                  "max |∂b̃/∂θ| = $(@sprintf("%.3e", maximum(norm, eachslice(tilt[:, :, j]; dims=2)))) T/deg, " *
+                  "curvature $(@sprintf("%.1e", worst)) ($(@sprintf("%.2f", sweep_elapsed)) s)"
     end
 
     return CoilSensitivities(
@@ -93,6 +133,37 @@ Equivalent to the five-argument method and the way to apply a grid or ψ-window 
 """
 function compute_coil_sensitivities(ctx::ResonantDriveContext, coil_sets::Vector{CoilSet}, ctrl::ErrorFieldsControl=ErrorFieldsControl(); verbose::Bool=false)
     return compute_coil_sensitivities(coil_sets, ctx.rc, ctx.equil, ctx.cfg, ctrl; psi=ctx.psilim, b_t0=ctx.b_t0, verbose)
+end
+
+function _eval_sensitivity_tap(
+    coil_sets::Vector{CoilSet},
+    grids::Vector{Tuple{Int,CoilForcingGrid}},
+    pivots::Vector,
+    m_low::Int,
+    m_high::Int,
+    h_shift::Float64,
+    h_tilt::Float64,
+    j::Int,
+    tap::Int,
+    scratches::Vector{ForcingTerms._CoilForcingScratch}
+)
+    cs = coil_sets[j]
+    cs_tap = if tap == 1
+        cs
+    elseif tap <= 7
+        axis = (tap - 2) ÷ 2 + 1
+        h = iseven(tap) ? h_shift : -h_shift
+        _rigidly_perturbed(cs, :shift, axis, h, pivots[j])
+    else
+        axis = (tap - 8) ÷ 2 + 1
+        h = iseven(tap) ? h_tilt : -h_tilt
+        _rigidly_perturbed(cs, :tilt, axis, h, pivots[j])
+    end
+    modes = ForcingMode[]
+    for (k, (n, grid)) in enumerate(grids)
+        append!(modes, coil_forcing_modes(cs_tap, grid, n, m_low, m_high; threaded=false, _scratch=scratches[k]))
+    end
+    return modes
 end
 
 """

@@ -470,6 +470,20 @@ include("error_fields_fixture.jl")
                 EF.ErrorFieldsControl(; rotation_center="set"); psi=ffs.psilim, b_t0=sens.b_t0)
             @test set_pivot.tilt_sensitivity_per_deg ≈ sens.tilt_sensitivity_per_deg[:, :, 1:1] rtol = 1e-10
 
+            # Threaded multi-tap compute_coil_sensitivities matches direct serial per-tap applied_spectrum.
+            grids_ref = EF.forcing_grids(rc, ffs.equil, cfg; psi=ffs.psilim)
+            ctrl_def = EF.ErrorFieldsControl()
+            b0_ref = EF.applied_spectrum(sets[1], rc, grids_ref)
+            @test sens.field_as_designed[:, 1] == b0_ref
+            for axis in 1:3
+                p_s = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :shift, axis, ctrl_def.fd_step_shift_m, nothing), rc, grids_ref)
+                m_s = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :shift, axis, -ctrl_def.fd_step_shift_m, nothing), rc, grids_ref)
+                @test sens.shift_sensitivity_per_m[:, axis, 1] == (p_s .- m_s) ./ (2 * ctrl_def.fd_step_shift_m)
+                p_t = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :tilt, axis, ctrl_def.fd_step_tilt_deg, nothing), rc, grids_ref)
+                m_t = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :tilt, axis, -ctrl_def.fd_step_tilt_deg, nothing), rc, grids_ref)
+                @test sens.tilt_sensitivity_per_deg[:, axis, 1] == (p_t .- m_t) ./ (2 * ctrl_def.fd_step_tilt_deg)
+            end
+
             # The one-call overlap path. Built in memory from the same coupling the table used, so
             # the comparison is exact rather than up to an SVD phase.
             ctx = EF.ResonantDriveContext(ffs.equil, rc, cfg; psilim=ffs.psilim, b_t0=sens.b_t0)

@@ -170,36 +170,7 @@ Sum the exact segment fields of one `PrecomputedSegments` strand at `(ox, oy, oz
     return bx_acc * pf, by_acc * pf, bz_acc * pf
 end
 
-"""
-    compute_biot_savart_boundary!(B_R, B_phi, B_Z, obs_R, obs_phi, obs_Z, coil_sets)
-
-Compute the total Biot-Savart field from all coil sets at every observation point.
-
-Observation points are specified in cylindrical coordinates `(R, φ, Z)` and the
-returned field components are also cylindrical.
-
-Threaded over observation points; strands with zero current are skipped.
-
-## Arguments
-
-  - `B_R`, `B_phi`, `B_Z`: output field arrays [Tesla], length `nobs`; overwritten
-  - `obs_R`, `obs_phi`, `obs_Z`: observation point cylindrical coordinates [m, rad, m]
-  - `coil_sets`: conductor geometry and current data
-"""
-function compute_biot_savart_boundary!(
-    B_R::AbstractVector{Float64},
-    B_phi::AbstractVector{Float64},
-    B_Z::AbstractVector{Float64},
-    obs_R::AbstractVector{Float64},
-    obs_phi::AbstractVector{Float64},
-    obs_Z::AbstractVector{Float64},
-    coil_sets::Vector{CoilSet}
-)
-    nobs = length(obs_R)
-    @assert length(obs_phi) == nobs && length(obs_Z) == nobs
-    @assert length(B_R) == nobs && length(B_phi) == nobs && length(B_Z) == nobs
-
-    # Segment geometry for all strands carrying current
+function _collect_active_segments(coil_sets::Vector{CoilSet})
     all_segments = PrecomputedSegments[]
     for cs in coil_sets
         for j in 1:cs.ncoil
@@ -210,6 +181,120 @@ function compute_biot_savart_boundary!(
             end
         end
     end
+    return all_segments
+end
+
+@inline function _eval_biot_savart_point!(
+    B_R::AbstractVector{Float64},
+    B_phi::Union{Nothing,AbstractVector{Float64}},
+    B_Z::AbstractVector{Float64},
+    i::Int,
+    ox::Float64,
+    oy::Float64,
+    oz::Float64,
+    cp::Float64,
+    sp::Float64,
+    all_segments::Vector{PrecomputedSegments}
+)
+    bx_total = 0.0
+    by_total = 0.0
+    bz_total = 0.0
+
+    for seg in all_segments
+        dbx, dby, dbz = _accumulate_precomputed(ox, oy, oz, seg)
+        bx_total += dbx
+        by_total += dby
+        bz_total += dbz
+    end
+
+    # Cartesian → cylindrical
+    @inbounds begin
+        B_R[i] = bx_total * cp + by_total * sp
+        if B_phi !== nothing
+            B_phi[i] = -bx_total * sp + by_total * cp
+        end
+        B_Z[i] = bz_total
+    end
+    return nothing
+end
+
+# Biot-Savart evaluation using precomputed Cartesian observation coordinates and `(cos φ, sin φ)`.
+# Passing `B_phi=nothing` skips computing/storing the unused toroidal component; passing
+# `threaded=false` runs serially so outer perturbation loops avoid nested `T²` oversubscription.
+function _compute_biot_savart_precomputed!(
+    B_R::AbstractVector{Float64},
+    B_phi::Union{Nothing,AbstractVector{Float64}},
+    B_Z::AbstractVector{Float64},
+    obs_x::AbstractVector{Float64},
+    obs_y::AbstractVector{Float64},
+    obs_Z::AbstractVector{Float64},
+    cos_phi::AbstractVector{Float64},
+    sin_phi::AbstractVector{Float64},
+    coil_sets::Vector{CoilSet};
+    threaded::Bool=true
+)
+    nobs = length(obs_x)
+    @assert length(obs_y) == nobs && length(obs_Z) == nobs
+    @assert length(cos_phi) == nobs && length(sin_phi) == nobs
+    @assert length(B_R) == nobs && length(B_Z) == nobs
+    @assert B_phi === nothing || length(B_phi) == nobs
+
+    all_segments = _collect_active_segments(coil_sets)
+
+    if threaded && Threads.nthreads() > 1
+        Threads.@threads for i in 1:nobs
+            @inbounds _eval_biot_savart_point!(
+                B_R, B_phi, B_Z, i,
+                obs_x[i], obs_y[i], obs_Z[i],
+                cos_phi[i], sin_phi[i],
+                all_segments
+            )
+        end
+    else
+        @inbounds for i in 1:nobs
+            _eval_biot_savart_point!(
+                B_R, B_phi, B_Z, i,
+                obs_x[i], obs_y[i], obs_Z[i],
+                cos_phi[i], sin_phi[i],
+                all_segments
+            )
+        end
+    end
+    return nothing
+end
+
+"""
+    compute_biot_savart_boundary!(B_R, B_phi, B_Z, obs_R, obs_phi, obs_Z, coil_sets; threaded=true)
+
+Compute the total Biot-Savart field from all coil sets at every observation point.
+
+Observation points are specified in cylindrical coordinates `(R, φ, Z)` and the
+returned field components are also cylindrical. Pass `B_phi=nothing` when only
+`(B_R, B_Z)` are needed, and `threaded=false` when threading over perturbations externally.
+
+Strands with zero current are skipped.
+
+## Arguments
+
+  - `B_R`, `B_phi`, `B_Z`: output field arrays [Tesla], length `nobs`; overwritten (`B_phi` may be `nothing`)
+  - `obs_R`, `obs_phi`, `obs_Z`: observation point cylindrical coordinates [m, rad, m]
+  - `coil_sets`: conductor geometry and current data
+  - `threaded`: parallelize over observation points (default `true`)
+"""
+function compute_biot_savart_boundary!(
+    B_R::AbstractVector{Float64},
+    B_phi::Union{Nothing,AbstractVector{Float64}},
+    B_Z::AbstractVector{Float64},
+    obs_R::AbstractVector{Float64},
+    obs_phi::AbstractVector{Float64},
+    obs_Z::AbstractVector{Float64},
+    coil_sets::Vector{CoilSet};
+    threaded::Bool=true
+)
+    nobs = length(obs_R)
+    @assert length(obs_phi) == nobs && length(obs_Z) == nobs
+    @assert length(B_R) == nobs && length(B_Z) == nobs
+    @assert B_phi === nothing || length(B_phi) == nobs
 
     # sincos for the cylindrical ↔ Cartesian conversion
     cos_phi = Vector{Float64}(undef, nobs)
@@ -225,30 +310,11 @@ function compute_biot_savart_boundary!(
         obs_y[i] = obs_R[i] * sp
     end
 
-    Threads.@threads for i in 1:nobs
-        @inbounds begin
-            ox = obs_x[i]
-            oy = obs_y[i]
-            oz = obs_Z[i]
-            bx_total = 0.0
-            by_total = 0.0
-            bz_total = 0.0
-
-            for seg in all_segments
-                dbx, dby, dbz = _accumulate_precomputed(ox, oy, oz, seg)
-                bx_total += dbx
-                by_total += dby
-                bz_total += dbz
-            end
-
-            # Cartesian → cylindrical
-            cp = cos_phi[i]
-            sp = sin_phi[i]
-            B_R[i] = bx_total * cp + by_total * sp
-            B_phi[i] = -bx_total * sp + by_total * cp
-            B_Z[i] = bz_total
-        end
-    end
+    _compute_biot_savart_precomputed!(
+        B_R, B_phi, B_Z, obs_x, obs_y, obs_Z, cos_phi, sin_phi, coil_sets;
+        threaded=threaded
+    )
+    return nothing
 end
 
 export accumulate_strand_field!, compute_biot_savart_boundary!

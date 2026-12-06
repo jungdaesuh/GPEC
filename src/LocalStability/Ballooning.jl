@@ -3,9 +3,12 @@
 const BALLOONING_THETA_MAX_CAP = 16.5
 const BALLOONING_THETA_SCALE_MULTIPLIER = 10.0
 const MATCHING_POINT = 1e-3
-# Positive fast-path activation counter: number of Δ' trials reusing a pre-built basis spline.
+# Positive fast-path activation counters: number of Δ' trials reusing a pre-built spline
+# (in-place refit or 10-basis Δp' combination) and the dedicated 10-basis Δp' subset.
 const _BALLOONING_SPLINE_HITS = Threads.Atomic{Int}(0)
 _reset_ballooning_spline_hits!() = (_BALLOONING_SPLINE_HITS[] = 0)
+const _BALLOONING_PPRIME_BASIS_HITS = Threads.Atomic{Int}(0)
+_reset_ballooning_pprime_basis_hits!() = (_BALLOONING_PPRIME_BASIS_HITS[] = 0)
 # Default ψ_N window of the α-boundary scans: mid-radius and pedestal, skipping the costly packed axis and far edge.
 const BALLOONING_SCAN_PSI_WINDOW = (0.1, 0.99)
 
@@ -30,32 +33,69 @@ function compute_ballooning_stability!(
     theta_k::Float64=0.0,
     compute_delta_prime::Bool=true,
     ode_tol::Float64=1e-8,
-    verbose::Bool=false
+    verbose::Bool=false,
+    _surface_bases=nothing,
+    _perturb_psi_window::Union{Nothing,Tuple{Float64,Float64}}=nothing
 )
 
     if verbose
         println("Evaluating local high-n ballooning stability...")
     end
 
-    num_psi = length(plasma_eq.profiles.xs)
+    xs = plasma_eq.profiles.xs
+    num_psi = length(xs)
+    psi_edge = xs[end]
+    # Shared read-only poloidal grid across all surfaces so task-local spline workspaces
+    # reuse their periodic LU cache and transpose buffers with zero per-surface rebuilds.
+    shared_theta_grid = Vector{Float64}(plasma_eq.rzphi_ys)
+    n_theta = length(shared_theta_grid)
+
+    # Checked-out per-task scratch pool (safe under `:greedy` task migration).
+    n_slots = max(1, min(num_psi, Threads.nthreads()))
+    ws_pool = Channel{Tuple{Matrix{Float64},Matrix{Float64},_BallooningSplineWorkspace}}(n_slots)
+    for _ in 1:n_slots
+        put!(ws_pool, (Matrix{Float64}(undef, n_theta, 7), Matrix{Float64}(undef, n_theta, 4), _BallooningSplineWorkspace()))
+    end
 
     # All data is thread-local; `:greedy` scheduling measured fastest for this workload.
     Threads.@threads :greedy for flux_surface_index in 1:num_psi
-
-        psi = plasma_eq.profiles.xs[flux_surface_index]
-        coeff_data = prepare_ballooning_coefficients(flux_surface_index, plasma_eq; theta_k=theta_k)
-        h = resistive_interchange_h(flux_surface_index, plasma_eq)
-        locstab_fs[flux_surface_index, 1] = coeff_data.di * psi
-        # D_R uses the reported D_I; only H comes from surface averages.
-        locstab_fs[flux_surface_index, 2] = (coeff_data.di + (h - 0.5)^2) * psi
-
-        if compute_delta_prime && plasma_eq.profiles.xs[flux_surface_index] <= 1.0
-            result = integrate_ballooning_ode(
-                coeff_data.ode_coefficient_spline;
-                theta_k=theta_k,
-                tol=ode_tol
+        bf_fs_buf, n0_fs_buf, spline_ws = take!(ws_pool)
+        try
+            psi = xs[flux_surface_index]
+            in_win = _surface_bases !== nothing && _perturb_psi_window !== nothing &&
+                     _in_ballooning_scan_window(psi, psi_edge, _perturb_psi_window)
+            base = _build_ballooning_surface_base(
+                flux_surface_index, plasma_eq, theta_k;
+                need_perturb_basis=in_win,
+                need_q_basis=false,
+                theta_grid=shared_theta_grid
             )
-            locstab_fs[flux_surface_index, 4] = result.value
+            in_win && (_surface_bases[flux_surface_index] = base)
+            coeff_data = _prepare_ballooning_coefficients(
+                base;
+                corr_qprime=0.0,
+                corr_pprime=0.0,
+                compute_di=true,
+                bf_fs_buf=bf_fs_buf,
+                n0_fs_buf=n0_fs_buf,
+                spline_ws=spline_ws,
+                count_hit=false
+            )
+            h = resistive_interchange_h(flux_surface_index, plasma_eq)
+            locstab_fs[flux_surface_index, 1] = coeff_data.di * psi
+            # D_R uses the reported D_I; only H comes from surface averages.
+            locstab_fs[flux_surface_index, 2] = (coeff_data.di + (h - 0.5)^2) * psi
+
+            if compute_delta_prime && psi <= 1.0
+                result = integrate_ballooning_ode(
+                    coeff_data.ode_coefficient_spline;
+                    theta_k=theta_k,
+                    tol=ode_tol
+                )
+                locstab_fs[flux_surface_index, 4] = result.value
+            end
+        finally
+            put!(ws_pool, (bf_fs_buf, n0_fs_buf, spline_ws))
         end
     end
 
@@ -527,9 +567,10 @@ function _build_ballooning_surface_base(
     flux_surface_index::Int,
     plasma_eq::Equilibrium.PlasmaEquilibrium,
     theta_k::Float64;
-    need_perturb_basis::Bool=true
+    need_perturb_basis::Bool=true,
+    need_q_basis::Bool=need_perturb_basis,
+    theta_grid::Vector{Float64}=Vector{Float64}(plasma_eq.rzphi_ys)
 )
-    theta_grid = Vector{Float64}(plasma_eq.rzphi_ys)
     bg = _collect_surface_response_background(flux_surface_index, plasma_eq, theta_grid)
 
     theta_min = theta_grid[1]
@@ -596,7 +637,7 @@ function _build_ballooning_surface_base(
 
     if need_perturb_basis
         i_per_P_shifted = _calculate_i_per_perturbed(bg, theta_grid, 0.0, 1.0; theta_k=theta_k_wrapped)
-        i_per_q_shifted = _calculate_i_per_perturbed(bg, theta_grid, 1.0, 0.0; theta_k=theta_k_wrapped)
+        i_per_q_shifted = need_q_basis ? _calculate_i_per_perturbed(bg, theta_grid, 1.0, 0.0; theta_k=theta_k_wrapped) : Float64[]
     else
         i_per_P_shifted = Float64[]
         i_per_q_shifted = Float64[]
@@ -628,16 +669,39 @@ function _build_ballooning_surface_base(
     )
 end
 
+# Reusable 10-column periodic cubic spline basis for fixed-shear (`corr_qprime == 0`)
+# pressure-gradient scans: columns 3, 5, 6 are constant in Δp', columns 2 and 4 are affine,
+# column 1 is quadratic, and column 7 is a constant scalar with zero second-derivative moments.
+# Both the 10-column `basis_itp` and 7-column `itp` are reused across surfaces sharing the
+# same `theta_grid`, avoiding per-surface `CubicSeriesInterpolant` allocations and redundant
+# tridiagonal solves while combining nodal values & spline moments linearly per Δp' trial.
+mutable struct _BallooningPPrimeBasis{IB,IW}
+    base::BallooningSurfaceBase
+    theta_grid::Vector{Float64}
+    basis_itp::IB
+    by::Matrix{Float64}
+    bz::Matrix{Float64}
+    itp::IW
+    yp::Matrix{Float64}
+    zp::Matrix{Float64}
+    coeffs::Vector{Float64}
+    hint::Base.RefValue{Int}
+end
+
 # Reusable periodic cubic spline workspace bound to one surface's `theta_grid` and `(n_theta, 7)`
 # layout: preserves the exact nodal `bf_fs` evaluation and tridiagonal solve order (bit-exact with
 # fresh `cubic_interp`) while reusing `y`, `z`, the LU cache, and point-contiguous transpose buffers
-# with zero per-trial heap allocations. If a caller passes a different `theta_grid` object or shape,
-# the workspace safely rebuilds.
+# with zero per-trial heap allocations. When `use_pprime_basis=true` and `corr_qprime == 0`,
+# caches and reuses a 10-column `_BallooningPPrimeBasis` across surfaces sharing `theta_grid`.
+# If a caller passes a different `theta_grid` object or shape, the workspace safely rebuilds.
 mutable struct _BallooningSplineWorkspace
     itp::Any
     theta_grid::Any
+    use_pprime_basis::Bool
+    pprime_basis::Any
 end
-_BallooningSplineWorkspace() = _BallooningSplineWorkspace(nothing, nothing)
+_BallooningSplineWorkspace(use_pprime_basis::Bool=false) =
+    _BallooningSplineWorkspace(nothing, nothing, use_pprime_basis, nothing)
 
 function _can_refit_series_spline(itp)
     return itp isa FastInterpolations.CubicSeriesInterpolant &&
@@ -652,7 +716,179 @@ function _can_refit_series_spline(itp)
            hasmethod(FastInterpolations.precompute_transpose!, Tuple{typeof(itp)})
 end
 
-function _fit_or_refit_ballooning_spline!(ws::_BallooningSplineWorkspace, theta_grid, bf_fs::Matrix{Float64})
+function _fill_pprime_basis_nodes!(B_y::Matrix{Float64}, base::BallooningSurfaceBase)
+    n_pts = size(B_y, 1)
+    chi_prime = base.chi_prime0
+    q_deriv = base.q0prime
+    q_deriv2 = q_deriv * q_deriv
+    tk = base.theta_k_reference
+    tk_q = tk * q_deriv
+    tk_q2 = tk_q * tk_q
+    tk_q_shift = tk_q + base.i_per0_thetak_shift
+
+    bsq = base.bsq
+    gradpsi_sq0 = base.gradpsi_sq0
+    jac_chiprime = base.jac_chiprime
+    kappas = base.kappas
+    i_per0_shifted = base.i_per0_shifted
+    kappaw_base = base.kappaw_periodic_base
+    i_per_P = base.i_per_P_shifted
+
+    @inbounds for idx in 1:n_pts
+        grad_psi_sq = gradpsi_sq0[idx]
+        t1 = 1.0 / (chi_prime^2 * grad_psi_sq)
+        t2 = grad_psi_sq / bsq[idx]
+        i0 = i_per0_shifted[idx]
+        ip = i_per_P[idx]
+        ks = kappas[idx]
+
+        # Col 1 = B_y[:, 1] + Δp' * B_y[:, 2] + (Δp')^2 * B_y[:, 3]
+        B_y[idx, 1] = t1 + t2 * (i0^2 - 2.0 * tk_q * i0 + tk_q2)
+        B_y[idx, 2] = t2 * (2.0 * ip * (i0 - tk_q))
+        B_y[idx, 3] = t2 * (ip^2)
+        # Col 2 = B_y[:, 4] + Δp' * B_y[:, 5]
+        B_y[idx, 4] = t2 * (2.0 * q_deriv * i0 - 2.0 * tk * q_deriv2)
+        B_y[idx, 5] = t2 * (2.0 * q_deriv * ip)
+        # Col 3 (constant in Δp')
+        B_y[idx, 6] = t2 * q_deriv2
+        # Col 4 = B_y[:, 7] + Δp' * B_y[:, 8]
+        B_y[idx, 7] = kappaw_base[idx] + tk_q_shift * ks
+        B_y[idx, 8] = -ks * ip
+        # Col 5, Col 6 (constant in Δp')
+        B_y[idx, 9] = q_deriv * ks
+        B_y[idx, 10] = jac_chiprime[idx]
+    end
+    @views B_y[n_pts, :] .= B_y[1, :]
+    return nothing
+end
+
+function _sync_pprime_constant_cols!(pb::_BallooningPPrimeBasis)
+    by = pb.by
+    bz = pb.bz
+    y = pb.itp.y
+    z = pb.itp.z
+    yp = pb.yp
+    zp = pb.zp
+    n_pts = size(by, 1)
+    @inbounds for idx in 1:n_pts
+        y[idx, 3] = by[idx, 6];  yp[3, idx] = by[idx, 6]
+        z[idx, 3] = bz[idx, 6];  zp[3, idx] = bz[idx, 6]
+        y[idx, 5] = by[idx, 9];  yp[5, idx] = by[idx, 9]
+        z[idx, 5] = bz[idx, 9];  zp[5, idx] = bz[idx, 9]
+        y[idx, 6] = by[idx, 10]; yp[6, idx] = by[idx, 10]
+        z[idx, 6] = bz[idx, 10]; zp[6, idx] = bz[idx, 10]
+        z[idx, 7] = 0.0;         zp[7, idx] = 0.0
+    end
+    return nothing
+end
+
+function _build_ballooning_pprime_basis(base::BallooningSurfaceBase)
+    isempty(base.i_per_P_shifted) && return nothing
+    theta_grid = base.theta_grid
+    n_pts = length(theta_grid)
+
+    B_y = Matrix{Float64}(undef, n_pts, 10)
+    _fill_pprime_basis_nodes!(B_y, base)
+
+    basis_itp = cubic_interp(theta_grid, Series(B_y); bc=PeriodicBC())
+    _can_refit_series_spline(basis_itp) || return nothing
+
+    # Build a reusable 7-column interpolant once; constant columns (3, 5, 6) and zero moments
+    # on column 7 are synchronized from `basis_itp` without re-solving them per Δp' trial.
+    y_work = Matrix{Float64}(undef, n_pts, 7)
+    p0_chiprime = base.p0prime / base.chi_prime0
+    @inbounds for idx in 1:n_pts
+        y_work[idx, 1] = B_y[idx, 1]
+        y_work[idx, 2] = B_y[idx, 4]
+        y_work[idx, 3] = B_y[idx, 6]
+        y_work[idx, 4] = B_y[idx, 7]
+        y_work[idx, 5] = B_y[idx, 9]
+        y_work[idx, 6] = B_y[idx, 10]
+        y_work[idx, 7] = p0_chiprime
+    end
+    work_itp = cubic_interp(theta_grid, Series(y_work); bc=PeriodicBC())
+    _can_refit_series_spline(work_itp) || return nothing
+    FastInterpolations.precompute_transpose!(work_itp)
+    yp, zp = FastInterpolations._ensure_point_layout!(work_itp)
+
+    pb = _BallooningPPrimeBasis(
+        base, theta_grid, basis_itp, basis_itp.y, basis_itp.z,
+        work_itp, yp, zp, Vector{Float64}(undef, 7), Ref(1)
+    )
+    _sync_pprime_constant_cols!(pb)
+    return pb
+end
+
+function _refit_ballooning_pprime_basis!(pb::_BallooningPPrimeBasis, base::BallooningSurfaceBase)
+    _fill_pprime_basis_nodes!(pb.by, base)
+    FastInterpolations._solve_series_coefficients!(pb.bz, pb.by, pb.basis_itp.cache, pb.basis_itp.bc_for_solve)
+    pb.base = base
+    _sync_pprime_constant_cols!(pb)
+    return pb
+end
+
+function _ensure_ballooning_pprime_basis!(ws::_BallooningSplineWorkspace, base::BallooningSurfaceBase)
+    pb = ws.pprime_basis
+    if pb isa _BallooningPPrimeBasis
+        pb.base === base && return pb
+        if pb.theta_grid === base.theta_grid && size(pb.by, 1) == length(base.theta_grid)
+            return _refit_ballooning_pprime_basis!(pb, base)
+        end
+    end
+    pb_new = _build_ballooning_pprime_basis(base)
+    ws.pprime_basis = pb_new
+    return pb_new
+end
+
+function _combine_ballooning_pprime_basis!(
+    pb::_BallooningPPrimeBasis,
+    corr_pprime::Float64;
+    count_hit::Bool=true
+)
+    by = pb.by
+    bz = pb.bz
+    y = pb.itp.y
+    z = pb.itp.z
+    yp = pb.yp
+    zp = pb.zp
+    n_pts = size(by, 1)
+    dp = corr_pprime
+    dp2 = dp * dp
+    pprime_chiprime = (pb.base.p0prime + dp) / pb.base.chi_prime0
+
+    @inbounds for idx in 1:n_pts
+        y1 = muladd(dp2, by[idx, 3], muladd(dp, by[idx, 2], by[idx, 1]))
+        z1 = muladd(dp2, bz[idx, 3], muladd(dp, bz[idx, 2], bz[idx, 1]))
+        y2 = muladd(dp, by[idx, 5], by[idx, 4])
+        z2 = muladd(dp, bz[idx, 5], bz[idx, 4])
+        y4 = muladd(dp, by[idx, 8], by[idx, 7])
+        z4 = muladd(dp, bz[idx, 8], bz[idx, 7])
+
+        y[idx, 1] = y1; yp[1, idx] = y1
+        z[idx, 1] = z1; zp[1, idx] = z1
+        y[idx, 2] = y2; yp[2, idx] = y2
+        z[idx, 2] = z2; zp[2, idx] = z2
+        y[idx, 4] = y4; yp[4, idx] = y4
+        z[idx, 4] = z4; zp[4, idx] = z4
+        y[idx, 7] = pprime_chiprime; yp[7, idx] = pprime_chiprime
+    end
+    @inbounds for k in (1, 2, 4)
+        y[n_pts, k] = y[1, k]; yp[k, n_pts] = y[1, k]
+        z[n_pts, k] = z[1, k]; zp[k, n_pts] = z[1, k]
+    end
+    if count_hit
+        Threads.atomic_add!(_BALLOONING_PPRIME_BASIS_HITS, 1)
+        Threads.atomic_add!(_BALLOONING_SPLINE_HITS, 1)
+    end
+    return pb.itp
+end
+
+function _fit_or_refit_ballooning_spline!(
+    ws::_BallooningSplineWorkspace,
+    theta_grid,
+    bf_fs::Matrix{Float64};
+    count_hit::Bool=true
+)
     itp = ws.itp
     if itp === nothing || ws.theta_grid !== theta_grid || size(itp.y) != size(bf_fs)
         itp = cubic_interp(theta_grid, Series(bf_fs); bc=PeriodicBC())
@@ -668,8 +904,40 @@ function _fit_or_refit_ballooning_spline!(ws::_BallooningSplineWorkspace, theta_
     yp, zp = FastInterpolations._ensure_point_layout!(itp)
     transpose!(yp, itp.y)
     transpose!(zp, itp.z)
-    Threads.atomic_add!(_BALLOONING_SPLINE_HITS, 1)
+    count_hit && Threads.atomic_add!(_BALLOONING_SPLINE_HITS, 1)
     return itp
+end
+
+function _compute_ballooning_di(
+    bf_fs::Matrix{Float64},
+    theta_grid::Vector{Float64},
+    bsq::Vector{Float64},
+    two_pi_f::Float64,
+    pressure_gradient::Float64,
+    q_derivative::Float64,
+    chi_prime::Float64,
+    n0_fs_buf
+)
+    mtheta = length(theta_grid) - 1
+    n0_fs = n0_fs_buf === nothing ? Matrix{Float64}(undef, mtheta + 1, 4) : n0_fs_buf
+    @inbounds for itheta in 0:mtheta
+        idx = itheta + 1
+        nb2 = bf_fs[idx, 3]
+        jc = bf_fs[idx, 6]
+        pp = bf_fs[idx, 7]
+        kp = bf_fs[idx, 4]
+        sigma = -(two_pi_f * pressure_gradient * q_derivative) / (chi_prime^2 * bsq[idx])
+        m0_12 = jc / nb2
+        m0_21 = -2.0 * jc * pp * kp
+        n0_fs[idx, 1] = 0.5 + m0_12 * sigma
+        n0_fs[idx, 2] = m0_12
+        n0_fs[idx, 3] = m0_21 - sigma - m0_12 * sigma^2
+        n0_fs[idx, 4] = -0.5 - m0_12 * sigma
+    end
+
+    @views n0_fs[end, :] .= n0_fs[1, :]
+    n0_int = FastInterpolations.integrate(cubic_interp(theta_grid, Series(n0_fs); bc=PeriodicBC()))
+    return _ballooning_det2x2(n0_int[1], n0_int[2], n0_int[3], n0_int[4])
 end
 
 function _prepare_ballooning_coefficients(
@@ -679,7 +947,8 @@ function _prepare_ballooning_coefficients(
     compute_di::Bool=true,
     bf_fs_buf=nothing,
     n0_fs_buf=nothing,
-    spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing
+    spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing,
+    count_hit::Bool=true
 )
     theta_grid = base.theta_grid
     mtheta = length(theta_grid) - 1
@@ -697,7 +966,32 @@ function _prepare_ballooning_coefficients(
     kappaw_base = base.kappaw_periodic_base
     i_per_P = base.i_per_P_shifted
     i_per_q = base.i_per_q_shifted
-    use_perturb_basis = !isempty(i_per_P)
+
+    # Fixed-shear Δp' scan fast path: precompute 10 linear/quadratic basis splines once per surface
+    # and combine nodal values & spline moments linearly without re-running the tridiagonal solver.
+    if spline_ws !== nothing && spline_ws.use_pprime_basis && corr_qprime == 0.0 && !isempty(i_per_P)
+        pb = _ensure_ballooning_pprime_basis!(spline_ws, base)
+        if pb isa _BallooningPPrimeBasis
+            itp = _combine_ballooning_pprime_basis!(pb, corr_pprime; count_hit=count_hit)
+            y_mat = itp.y
+            theta_scale = _ballooning_theta_scale(
+                @view(y_mat[:, 1]),
+                @view(y_mat[:, 2]),
+                @view(y_mat[:, 3])
+            )
+            theta_max = min(BALLOONING_THETA_MAX_CAP, BALLOONING_THETA_SCALE_MULTIPLIER * theta_scale)
+            di = compute_di ?
+                _compute_ballooning_di(y_mat, theta_grid, bsq, two_pi_f, pressure_gradient, q_derivative, chi_prime, n0_fs_buf) :
+                NaN
+            return (
+                ode_coefficient_spline=(xs=theta_grid, itp=itp, theta_max=theta_max),
+                di=di,
+                theta_grid=theta_grid
+            )
+        end
+    end
+
+    use_perturb_basis = (!isempty(i_per_P) && corr_pprime != 0.0) || (!isempty(i_per_q) && corr_qprime != 0.0)
     pprime_chiprime = pressure_gradient / chi_prime
 
     bf_fs = bf_fs_buf === nothing ? Matrix{Float64}(undef, mtheta + 1, 7) : bf_fs_buf
@@ -706,7 +1000,13 @@ function _prepare_ballooning_coefficients(
         idx = itheta + 1
         grad_psi_sq = base.gradpsi_sq0[idx]
         i_per_val = i_per0_shifted[idx]
-        i_per_perturbed = use_perturb_basis ? corr_pprime * i_per_P[idx] + corr_qprime * i_per_q[idx] : 0.0
+        i_per_perturbed = if use_perturb_basis
+            p_term = (corr_pprime != 0.0 && !isempty(i_per_P)) ? corr_pprime * i_per_P[idx] : 0.0
+            q_term = (corr_qprime != 0.0 && !isempty(i_per_q)) ? corr_qprime * i_per_q[idx] : 0.0
+            p_term + q_term
+        else
+            0.0
+        end
         i_per_total = i_per_val + i_per_perturbed
 
         term1 = 1.0 / (chi_prime^2 * grad_psi_sq)
@@ -728,33 +1028,14 @@ function _prepare_ballooning_coefficients(
     )
     theta_max = min(BALLOONING_THETA_MAX_CAP, BALLOONING_THETA_SCALE_MULTIPLIER * theta_scale)
 
-    di = NaN
-    if compute_di
-        n0_fs = n0_fs_buf === nothing ? Matrix{Float64}(undef, mtheta + 1, 4) : n0_fs_buf
-        @inbounds for itheta in 0:mtheta
-            idx = itheta + 1
-            nb2 = bf_fs[idx, 3]
-            jc = bf_fs[idx, 6]
-            pp = bf_fs[idx, 7]
-            kp = bf_fs[idx, 4]
-            sigma = -(two_pi_f * pressure_gradient * q_derivative) / (chi_prime^2 * bsq[idx])
-            m0_12 = jc / nb2
-            m0_21 = -2.0 * jc * pp * kp
-            n0_fs[idx, 1] = 0.5 + m0_12 * sigma
-            n0_fs[idx, 2] = m0_12
-            n0_fs[idx, 3] = m0_21 - sigma - m0_12 * sigma^2
-            n0_fs[idx, 4] = -0.5 - m0_12 * sigma
-        end
-
-        @views n0_fs[end, :] .= n0_fs[1, :]
-        n0_int = FastInterpolations.integrate(cubic_interp(theta_grid, Series(n0_fs); bc=PeriodicBC()))
-        di = _ballooning_det2x2(n0_int[1], n0_int[2], n0_int[3], n0_int[4])
-    end
+    di = compute_di ?
+        _compute_ballooning_di(bf_fs, theta_grid, bsq, two_pi_f, pressure_gradient, q_derivative, chi_prime, n0_fs_buf) :
+        NaN
 
     @views bf_fs[end, :] .= bf_fs[1, :]
     itp = spline_ws === nothing ?
         cubic_interp(theta_grid, Series(bf_fs); bc=PeriodicBC()) :
-        _fit_or_refit_ballooning_spline!(spline_ws, theta_grid, bf_fs)
+        _fit_or_refit_ballooning_spline!(spline_ws, theta_grid, bf_fs; count_hit=count_hit)
     ode_coefficient_spline = (
         xs=theta_grid,
         itp=itp,
@@ -768,6 +1049,39 @@ function _prepare_ballooning_coefficients(
     )
 end
 
+# Typed barrier for fixed-shear Δp' trials: zero dynamic dispatch and zero per-trial allocations.
+function _ballooning_delta_prime_from_basis(
+    pb::_BallooningPPrimeBasis,
+    corr_pprime::Float64;
+    tol::Float64=1e-8
+)::Float64
+    itp = _combine_ballooning_pprime_basis!(pb, corr_pprime; count_hit=true)
+    y_mat = itp.y
+    theta_scale = _ballooning_theta_scale(
+        @view(y_mat[:, 1]),
+        @view(y_mat[:, 2]),
+        @view(y_mat[:, 3])
+    )
+    theta_max = max(min(BALLOONING_THETA_MAX_CAP, BALLOONING_THETA_SCALE_MULTIPLIER * theta_scale), 10.0 * MATCHING_POINT)
+    theta_min = first(pb.theta_grid)
+    theta_period = last(pb.theta_grid) - theta_min
+    coeffs = pb.coeffs
+    hint = pb.hint
+    hint[] = 1
+
+    ok_left, y_left = _dp5_integrate_ballooning(
+        itp, theta_min, theta_period, SVector(0.0, 1.0),
+        -theta_max, -MATCHING_POINT, tol, coeffs, hint
+    )
+    ok_left || return NaN
+    ok_right, y_right = _dp5_integrate_ballooning(
+        itp, theta_min, theta_period, SVector(0.0, -1.0),
+        theta_max, MATCHING_POINT, tol, coeffs, hint
+    )
+    ok_right || return NaN
+    return (y_right[2] / y_right[1]) - (y_left[2] / y_left[1])
+end
+
 function _ballooning_delta_prime(
     base::BallooningSurfaceBase;
     corr_qprime::Float64=0.0,
@@ -778,6 +1092,12 @@ function _ballooning_delta_prime(
     n0_fs_buf=nothing,
     spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing
 )
+    if !compute_di && spline_ws !== nothing && spline_ws.use_pprime_basis && corr_qprime == 0.0 && !isempty(base.i_per_P_shifted)
+        pb = _ensure_ballooning_pprime_basis!(spline_ws, base)
+        if pb isa _BallooningPPrimeBasis
+            return (delta_prime=_ballooning_delta_prime_from_basis(pb, corr_pprime), di=NaN)
+        end
+    end
     coeff_data = _prepare_ballooning_coefficients(
         base;
         corr_qprime=corr_qprime,
@@ -824,7 +1144,8 @@ Compute local s-alpha reference values and physical profile derivatives at one f
 """
 function salpha_reference(
     psi_idx::Int,
-    plasma_eq::Equilibrium.PlasmaEquilibrium
+    plasma_eq::Equilibrium.PlasmaEquilibrium;
+    _dVdpsi_int=nothing
 )
     profiles = plasma_eq.profiles
     psio = plasma_eq.psio
@@ -838,7 +1159,7 @@ function salpha_reference(
         throw(ArgumentError("plasma_eq.psio is too small to compute physical derivatives"))
     end
 
-    dVdpsi_int = FastInterpolations.cumulative_integrate(profiles.dVdpsi_spline)
+    dVdpsi_int = _dVdpsi_int === nothing ? FastInterpolations.cumulative_integrate(profiles.dVdpsi_spline) : _dVdpsi_int
     volume = max(Float64(dVdpsi_int[psi_idx]), 0.0)
     psi = profiles.xs[psi_idx]
     vprime_phys = profiles.dVdpsi_spline.y[psi_idx] / psio
@@ -929,7 +1250,7 @@ function scan_delta_prime_map(
     end
     bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
     n0_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 4)
-    spline_ws = base === nothing ? nothing : _BallooningSplineWorkspace()
+    spline_ws = base === nothing ? nothing : _BallooningSplineWorkspace(length(alpha_scales_f) > 1)
 
     for is in eachindex(s_scales_f), ia in eachindex(alpha_scales_f)
         corr_qprime = ref.qprime_norm_ref * (s_scales_f[is] - 1.0)
@@ -982,6 +1303,11 @@ function scan_delta_prime_map(
     )
 end
 
+# A caller-supplied surface base is reused only when it carries the Δp' basis and was built at the
+# requested θ_k; otherwise the scan rebuilds its own.
+_reusable_alpha_base(base, theta_k::Real) =
+    (base !== nothing && !isempty(base.i_per_P_shifted) && base.theta_k_reference == Float64(theta_k)) ? base : nothing
+
 """
     ballooning_alpha_crossings(psi_idx, plasma_eq; theta_k=0.0, max_alpha_scale=8.0, n_scan=24, tol=1e-3, max_crossings=0)
 
@@ -1003,22 +1329,53 @@ function ballooning_alpha_crossings(
     max_alpha_scale::Float64=8.0,
     n_scan::Int=24,
     tol::Float64=1e-3,
-    max_crossings::Int=0
+    max_crossings::Int=0,
+    _base::Union{Nothing,BallooningSurfaceBase}=nothing,
+    _delta_prime_at_1::Union{Nothing,Float64}=nothing,
+    _spline_ws::Union{Nothing,_BallooningSplineWorkspace}=nothing,
+    _dVdpsi_int=nothing,
+    _theta_grid::Union{Nothing,Vector{Float64}}=nothing
 )
-    ref = salpha_reference(psi_idx, plasma_eq)
+    ref = salpha_reference(psi_idx, plasma_eq; _dVdpsi_int=_dVdpsi_int)
 
-    base = try
-        _build_ballooning_surface_base(psi_idx, plasma_eq, theta_k; need_perturb_basis=true)
-    catch
-        nothing
+    reusable = _reusable_alpha_base(_base, theta_k)
+    base = if reusable !== nothing
+        reusable
+    else
+        try
+            if _theta_grid === nothing
+                _build_ballooning_surface_base(psi_idx, plasma_eq, theta_k; need_perturb_basis=true, need_q_basis=false)
+            else
+                _build_ballooning_surface_base(psi_idx, plasma_eq, theta_k; need_perturb_basis=true, need_q_basis=false, theta_grid=_theta_grid)
+            end
+        catch
+            nothing
+        end
     end
-    bf_fs_buf = base === nothing ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
-    spline_ws = base === nothing ? nothing : _BallooningSplineWorkspace()
+    spline_ws = if base === nothing
+        nothing
+    elseif _spline_ws !== nothing
+        _spline_ws
+    else
+        _BallooningSplineWorkspace(true)
+    end
+    # Pre-bind the 10-column Δp' basis once per surface so the hot closure dispatches concretely.
+    pprime_basis = (base !== nothing && spline_ws !== nothing && spline_ws.use_pprime_basis && !isempty(base.i_per_P_shifted)) ?
+        _ensure_ballooning_pprime_basis!(spline_ws, base) : nothing
+    bf_fs_buf = (base === nothing || pprime_basis isa _BallooningPPrimeBasis) ? nothing : Matrix{Float64}(undef, length(base.theta_grid), 7)
 
     # Δ' vs α scaling at fixed shear; a failed evaluation (extreme corrections) returns NaN and is not a crossing.
     delta_at(scale) =
         if base === nothing
             NaN
+        elseif _delta_prime_at_1 !== nothing && scale == 1.0 && isfinite(ref.pprime_norm_ref)
+            _delta_prime_at_1
+        elseif pprime_basis isa _BallooningPPrimeBasis
+            try
+                _ballooning_delta_prime_from_basis(pprime_basis, ref.pprime_norm_ref * (scale - 1.0))
+            catch
+                NaN
+            end
         else
             try
                 _ballooning_delta_prime(
@@ -1122,7 +1479,9 @@ function ballooning_alpha_boundary(
     max_alpha_scale::Float64=8.0,
     tol::Float64=1e-3,
     psi_window::Tuple{Float64,Float64}=BALLOONING_SCAN_PSI_WINDOW,
-    verbose::Bool=false
+    verbose::Bool=false,
+    _surface_bases::Union{Nothing,Vector{Union{Nothing,BallooningSurfaceBase}}}=nothing,
+    _delta_prime_at_1::Union{Nothing,Vector{Union{Nothing,Float64}}}=nothing
 )
     xs = plasma_eq.profiles.xs
     npsi = length(xs)
@@ -1130,18 +1489,35 @@ function ballooning_alpha_boundary(
     alpha = fill(NaN, npsi)
     alpha_critical = fill(NaN, npsi)
 
+    # Compute cumulative volume once and pool one 10-basis Δp' workspace per worker task
+    # (safe under `:greedy` task migration) so surfaces sharing `theta_grid` reuse their
+    # 10-column and 7-column periodic cubic spline buffers with zero per-surface rebuilds.
+    dVdpsi_int = FastInterpolations.cumulative_integrate(plasma_eq.profiles.dVdpsi_spline)
+    shared_theta_grid = Vector{Float64}(plasma_eq.rzphi_ys)
+    n_slots = max(1, min(npsi, Threads.nthreads()))
+    ws_pool = Channel{_BallooningSplineWorkspace}(n_slots)
+    for _ in 1:n_slots
+        put!(ws_pool, _BallooningSplineWorkspace(true))
+    end
+
     Threads.@threads :greedy for i in 1:npsi
         _in_ballooning_scan_window(xs[i], xs[end], psi_window) || continue
+        spline_ws = take!(ws_pool)
         try
+            cached_base = _surface_bases === nothing ? nothing : _surface_bases[i]
+            cached_dp1 = _delta_prime_at_1 === nothing ? nothing : _delta_prime_at_1[i]
             cr = ballooning_alpha_crossings(i, plasma_eq;
                 theta_k=theta_k, n_scan=n_scan, max_alpha_scale=max_alpha_scale, tol=tol,
-                max_crossings=1)
+                max_crossings=1, _base=cached_base, _delta_prime_at_1=cached_dp1,
+                _spline_ws=spline_ws, _dVdpsi_int=dVdpsi_int, _theta_grid=shared_theta_grid)
             alpha[i] = cr.reference.alpha_ref
             isempty(cr.alphas) || (alpha_critical[i] = cr.alphas[1])
         catch err
             if verbose
                 @warn "ballooning alpha boundary failed" psi_idx = i exception = err
             end
+        finally
+            put!(ws_pool, spline_ws)
         end
     end
 
@@ -1457,11 +1833,10 @@ end
 # the caller-provided `coeffs` scratch vector and search `hint`, so the loop is safe
 # to run from `Threads.@threads`.
 
-# Out-of-place RHS `dy/dθ` of the ideal ballooning equation, mirroring
-# `compute_ballooning_ode`. Interpolation pieces are passed separately so the hot
-# stage loop never builds a parameter NamedTuple.
-@inline function _ballooning_rhs(
-    y::SVector{2,Float64},
+# Evaluate ballooning ODE coefficients `(f(θ), g(θ))` for `d/dθ(f·dy/dθ) = g·y`.
+# Because the equation is linear in `y`, stages sharing the same `θ` (notably DP5 `k6` and
+# FSAL `k7` at `t + h`) reuse `(f, g)` bit-for-bit without re-evaluating the spline.
+@inline function _ballooning_fg(
     itp,
     coeffs,
     theta_min::Float64,
@@ -1484,6 +1859,22 @@ end
     kappaw = kappaw_periodic - poloidal_angle * kappaw_secular
     g = -2.0 * jac_chiprime * pprime_chiprime * kappaw
 
+    return f, g
+end
+
+# Out-of-place RHS `dy/dθ` of the ideal ballooning equation, mirroring
+# `compute_ballooning_ode`. Interpolation pieces are passed separately so the hot
+# stage loop never builds a parameter NamedTuple.
+@inline function _ballooning_rhs(
+    y::SVector{2,Float64},
+    itp,
+    coeffs,
+    theta_min::Float64,
+    theta_period::Float64,
+    hint::Base.RefValue{Int},
+    poloidal_angle::Float64
+)
+    f, g = _ballooning_fg(itp, coeffs, theta_min, theta_period, hint, poloidal_angle)
     return SVector(y[2] / f, g * y[1])
 end
 
@@ -1647,14 +2038,16 @@ function _dp5_integrate_ballooning(
             muladd(-0.2735313036020583, k5[2], muladd(0.2784090909090909, k4[2], muladd(8.906422717743473, k3[2], muladd(-10.757575757575758, k2[2], 2.8462752525252526 * k1[2]))))
         )
         g6 = SVector(muladd(h, u61[1], y[1]), muladd(h, u61[2], y[2]))
-        k6 = _ballooning_rhs(g6, itp, coeffs, theta_min, theta_period, hint, t + h)
+        f6, g6_coeff = _ballooning_fg(itp, coeffs, theta_min, theta_period, hint, t + h)
+        k6 = SVector(g6[2] / f6, g6_coeff * g6[1])
 
         update = SVector(
             muladd(0.13095238095238096, k6[1], muladd(-0.322376179245283, k5[1], muladd(0.6510416666666666, k4[1], muladd(0.44923629829290207, k3[1], 0.09114583333333333 * k1[1])))),
             muladd(0.13095238095238096, k6[2], muladd(-0.322376179245283, k5[2], muladd(0.6510416666666666, k4[2], muladd(0.44923629829290207, k3[2], 0.09114583333333333 * k1[2]))))
         )
         y_new = SVector(muladd(h, update[1], y[1]), muladd(h, update[2], y[2]))
-        k7 = _ballooning_rhs(y_new, itp, coeffs, theta_min, theta_period, hint, t + h)
+        # Stage 7 (FSAL) evaluates at the exact same `t + h` as stage 6; reuse `(f6, g6_coeff)`.
+        k7 = SVector(y_new[2] / f6, g6_coeff * y_new[1])
 
         etmp = SVector(
             muladd(0.025, k7[1], muladd(-0.0419047619047619, k6[1], muladd(0.05086379716981132, k5[1], muladd(-0.03697916666666667, k4[1], muladd(0.0042527702905061394, k3[1], -0.0012326388888888888 * k1[1]))))),

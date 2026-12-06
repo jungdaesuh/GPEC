@@ -150,12 +150,80 @@ using TOML
     end
 
     @testset "ballooning parity primitives and spline fast-path activation" begin
-        # Positive fast-path activation check: spline refit workspace must fire on α-boundary scans.
+        # Positive fast-path activation check: 10-basis Δp' spline path must fire on α-boundary scans.
         LS._reset_ballooning_spline_hits!()
+        LS._reset_ballooning_pprime_basis_hits!()
         res_fp = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true), Ballooning())
         @test LS._BALLOONING_SPLINE_HITS[] > 0
+        @test LS._BALLOONING_PPRIME_BASIS_HITS[] > 0
         @test isequal(res_fp.D_I, res.D_I)
         @test isequal(res_fp.alpha_critical, res.alpha_critical)
+
+        # L4: 10-basis Δp' combination matches fresh `_prepare_ballooning_coefficients` across Δp' and θ_k.
+        for tk in (0.0, 0.25)
+            base_l4 = LS._build_ballooning_surface_base(8, equil, tk; need_perturb_basis=true)
+            ws_l4 = LS._BallooningSplineWorkspace(true)
+            for dp in (0.0, -0.35, 0.42, 2.5)
+                cd_fast = LS._prepare_ballooning_coefficients(base_l4; corr_qprime=0.0, corr_pprime=dp, compute_di=true, spline_ws=ws_l4)
+                cd_ref = LS._prepare_ballooning_coefficients(base_l4; corr_qprime=0.0, corr_pprime=dp, compute_di=true, spline_ws=nothing)
+                @test isapprox(cd_fast.ode_coefficient_spline.itp.y, cd_ref.ode_coefficient_spline.itp.y; rtol=1e-14, atol=1e-14)
+                # Second-derivative moments z scale as O(1/h²), so 1-ULP nodal differences amplify by ~1/h² before
+                # multiplying back by h²/6 in spline evaluation (verified to 1e-14 below).
+                @test isapprox(cd_fast.ode_coefficient_spline.itp.z, cd_ref.ode_coefficient_spline.itp.z; rtol=1e-11, atol=1e-11)
+                for th_q in (0.13, 0.37, 0.71, 0.94)
+                    @test isapprox(cd_fast.ode_coefficient_spline.itp(th_q), cd_ref.ode_coefficient_spline.itp(th_q); rtol=1e-14, atol=1e-14)
+                end
+                # `_ballooning_theta_scale` computes `a0 - a1^2/(4*a2)`, canceling O(1e4) dp^2 terms
+                # down to O(1) at dp=2.5 (amplifying ~2 ULP in a0 to ~1e-13..4e-13 across LLVM versions).
+                @test isapprox(cd_fast.ode_coefficient_spline.theta_max, cd_ref.ode_coefficient_spline.theta_max; rtol=1e-12)
+                @test isapprox(cd_fast.di, cd_ref.di; rtol=1e-13, atol=1e-13)
+            end
+        end
+
+        # L3: zero mutation/aliasing of shared BallooningSurfaceBase, θ_k mismatch guard, and ode_tol guard.
+        base_l3 = LS._build_ballooning_surface_base(8, equil, 0.0; need_perturb_basis=true)
+        base_snap = deepcopy(base_l3)
+        cr_cached = LS.ballooning_alpha_crossings(8, equil; theta_k=0.0, max_crossings=1, _base=base_l3)
+        cr_fresh = LS.ballooning_alpha_crossings(8, equil; theta_k=0.0, max_crossings=1)
+        @test isequal(cr_cached.scales, cr_fresh.scales)
+        for fname in fieldnames(LS.BallooningSurfaceBase)
+            @test isequal(getfield(base_l3, fname), getfield(base_snap, fname))
+        end
+        # Mismatched θ_k cached base must be ignored rather than silently reused.
+        cr_tk_mismatch = LS.ballooning_alpha_crossings(8, equil; theta_k=0.25, max_crossings=1, _base=base_l3)
+        cr_tk_ref = LS.ballooning_alpha_crossings(8, equil; theta_k=0.25, max_crossings=1)
+        @test isequal(cr_tk_mismatch.scales, cr_tk_ref.scales)
+        # Non-default ode_tol must not leak a coarse Δ'(1.0) into the 1e-8 α-boundary scan.
+        res_coarse_scan = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true), Ballooning(; ode_tol=1e-6))
+        @test isequal(res_coarse_scan.alpha_critical, res.alpha_critical)
+        fs_probe = reshape(collect(1.0:20.0), 4, 5)
+        xs_probe = [0.25, 0.5, 1.0, 1.1]
+        @test LS._alpha_scan_delta_prime_at_1(fs_probe, xs_probe, 1e-6) === nothing
+        @test LS._alpha_scan_delta_prime_at_1(fs_probe, xs_probe, 1e-10) === nothing
+        dp1_probe = LS._alpha_scan_delta_prime_at_1(fs_probe, xs_probe, 1e-8)
+        @test isequal(dp1_probe, Union{Nothing,Float64}[13.0, 14.0, 15.0, nothing])
+        # Cached-base reuse requires the Δp' basis and the requested θ_k.
+        @test LS._reusable_alpha_base(base_l3, 0.0) === base_l3
+        @test LS._reusable_alpha_base(base_l3, 0.25) === nothing
+        @test LS._reusable_alpha_base(nothing, 0.0) === nothing
+        base_no_p = LS._build_ballooning_surface_base(8, equil, 0.0; need_perturb_basis=false)
+        @test isempty(base_no_p.i_per_P_shifted)
+        @test LS._reusable_alpha_base(base_no_p, 0.0) === nothing
+
+        # L1: 5-eval DP5 reuses (f6, g6) for FSAL k7 at t + h (no duplicate consecutive eval at same θ).
+        last_th = Ref(NaN)
+        dup_evals = Ref(0)
+        counting_itp = (out, th; hint=nothing) -> begin
+            if th === last_th[]
+                dup_evals[] += 1
+            end
+            last_th[] = th
+            out[1] = 1.0; out[2] = 0.0; out[3] = 0.0
+            out[4] = 0.05; out[5] = 0.0; out[6] = 1.0; out[7] = 0.1
+            out
+        end
+        ok_cnt, _ = LS._dp5_integrate_ballooning(counting_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -0.8, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test ok_cnt && dup_evals[] == 0
 
         # Bit-exact spline refit check against fresh `cubic_interp`, plus grid-change rebuild safety.
         theta_grid = collect(range(0.0, 1.0; length=65))
