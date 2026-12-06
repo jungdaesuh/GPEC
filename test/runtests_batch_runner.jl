@@ -211,4 +211,119 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
             @test !isfile(joinpath(dir, "gpec_n3.h5"))
         end
     end
+
+    @testset "LPT static scheduling, fallback safety and determinism" begin
+        BR = GeneralizedPerturbedEquilibrium.BatchRunner
+        mktempdir() do dir
+            function _write_deck(name, text)
+                d = joinpath(dir, name)
+                mkpath(d)
+                write(joinpath(d, "gpec.toml"), text)
+                return d
+            end
+
+            d_sol_n1 = _write_deck("sol_n1", "[Equilibrium]\ngrid_type = \"core_edge_packed\"\n[ForceFreeStates]\nnn = 1\n")
+            d_sol_n2 = _write_deck("sol_n2", "[Equilibrium]\ngrid_type = \"core_edge_packed\"\n[ForceFreeStates]\nnn = 2\n")
+            d_sol_auto_vec = _write_deck("sol_auto_vec", "[Equilibrium]\ngrid_type = \"auto\"\n[ForceFreeStates]\nnn = [1, 2]\n")
+            d_efit_fixed = _write_deck("efit_fixed", "[Equilibrium]\neq_type = \"efit\"\ngrid_type = \"core_edge_packed\"\n[ForceFreeStates]\nnn = 1\n")
+            d_efit_auto = _write_deck("efit_auto", "[Equilibrium]\neq_type = \"efit_by_inversion\"\ngrid_type = \"auto\"\n[ForceFreeStates]\nnn = 1\n")
+            d_missing = joinpath(dir, "does_not_exist")
+            d_bad_toml = _write_deck("bad_toml", "[[[ not valid toml")
+            d_empty_nn = _write_deck("empty_nn", "[ForceFreeStates]\nnn = []\n")
+            d_bool_nn = _write_deck("bool_nn", "[ForceFreeStates]\nnn = true\n")
+            d_bad_ffs = _write_deck("bad_ffs", "ForceFreeStates = 42\n")
+
+            @test BR._task_cost(BatchTask(d_sol_n1; nn_modes=Int[])) == 1.0
+            @test BR._task_cost(BatchTask(d_sol_n2; nn_modes=Int[])) == 4.0
+            @test BR._task_cost(BatchTask(d_sol_auto_vec; nn_modes=Int[])) == 12.0
+            @test BR._task_cost(BatchTask(d_efit_fixed; nn_modes=Int[])) == 2.5
+            @test BR._task_cost(BatchTask(d_efit_auto; nn_modes=Int[])) == 3.75
+            @test BR._task_cost(BatchTask(d_efit_auto; nn_modes=[1, 2, 3])) == 3.0 * 9.0 * 2.5 * 1.5
+            for d_fallback in (d_missing, d_bad_toml, d_empty_nn, d_bool_nn, d_bad_ffs)
+                @test BR._task_cost(BatchTask(d_fallback; nn_modes=Int[])) == 1.0
+            end
+
+            tasks = [
+                BatchTask(d_sol_n1; id="t1_sol_n1"),
+                BatchTask(d_missing; id="t2_missing"),
+                BatchTask(d_efit_auto; id="t3_efit_auto_m3", nn_modes=[1, 2, 3]),
+                BatchTask(d_bad_toml; id="t4_bad_toml"),
+                BatchTask(d_sol_auto_vec; id="t5_sol_auto_vec"),
+                BatchTask(d_efit_fixed; id="t6_efit_fixed"),
+                BatchTask(d_sol_n2; id="t7_sol_n2"),
+                BatchTask(d_sol_n1; id="t8_sol_n1_tie")
+            ]
+            # Single active worker preserves strict FIFO ordering.
+            @test BR._schedule_order(tasks, 1) == collect(1:length(tasks))
+
+            # Multiple active workers dispatch in descending cost order with deterministic index tie-breaking.
+            ord = BR._schedule_order(tasks, 2)
+            @test ord == [3, 5, 7, 6, 1, 2, 4, 8]
+            @test ord == BR._schedule_order(tasks, 4)
+
+            # Live multi-worker batch with mixed valid + invalid TOML decks returns results in original input order.
+            live_tasks = [
+                BatchTask(_BATCH_SOLOVEV; id="light_first"),
+                BatchTask(d_bad_toml; id="malformed_toml"),
+                BatchTask(_BATCH_SOLOVEV; id="heavier_multi", nn_modes=[1, 2]),
+                BatchTask(d_missing; id="missing_last")
+            ]
+            results = run_batch(live_tasks; nworkers=2, task_timeout_s=900.0,
+                worker_startup_timeout_s=300.0)
+            @test [r.id for r in results] == [t.id for t in live_tasks]
+            @test results[1].ok && isfinite(Float64(results[1].metrics["et1"]))
+            @test !results[2].ok && results[2].error !== nothing && !isempty(results[2].error)
+            @test results[3].ok && haskey(results[3].metrics, "n_1") && haskey(results[3].metrics, "n_2")
+            @test !results[4].ok && results[4].error !== nothing && !isempty(results[4].error)
+            @test Float64(results[3].metrics["n_1"]["et1"]) == Float64(results[1].metrics["et1"])
+        end
+    end
+
+    @testset "heap_size_hint defaults, overrides, opt-out and allocator env hygiene" begin
+        BR = GeneralizedPerturbedEquilibrium.BatchRunner
+        @test BR._resolve_heap_size_hint(nothing) == "2.0G"
+        @test BR._resolve_heap_size_hint("4G") == "4G"
+        @test BR._resolve_heap_size_hint(" 1.5G ") == "1.5G"
+        @test BR._resolve_heap_size_hint("") === nothing
+        @test BR._resolve_heap_size_hint("   ") === nothing
+        @test BR._resolve_heap_size_hint("none") === nothing
+        @test BR._resolve_heap_size_hint("NONE") === nothing
+        @test BR._resolve_heap_size_hint(:none) === nothing
+        @test_throws ArgumentError BR._resolve_heap_size_hint(:invalid_hint)
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_hint")]; heap_size_hint=:invalid_hint)
+
+        cmd_default = BR._worker_cmd(1, "julia", ".", 1, 1, nothing, nothing, String[],
+            BR._resolve_heap_size_hint(nothing), "worker.jl", "TOK")
+        @test "--heap-size-hint=2.0G" in cmd_default
+        cmd_override = BR._worker_cmd(1, "julia", ".", 1, 1, nothing, nothing, String[],
+            BR._resolve_heap_size_hint("3G"), "worker.jl", "TOK")
+        @test "--heap-size-hint=3G" in cmd_override
+        for opt_out in ("", "none", :none)
+            cmd_none = BR._worker_cmd(1, "julia", ".", 1, 1, nothing, nothing, String[],
+                BR._resolve_heap_size_hint(opt_out), "worker.jl", "TOK")
+            @test !any(arg -> startswith(arg, "--heap-size-hint"), cmd_none)
+        end
+
+        env_default = BR._worker_env(Dict{String,String}(), 1, 1, String[])
+        @test env_default["MALLOC_MMAP_THRESHOLD_"] == "131072"
+        @test env_default["MALLOC_ARENA_MAX"] == "2"
+        env_custom = BR._worker_env(Dict("MALLOC_MMAP_THRESHOLD_" => "262144", "MALLOC_ARENA_MAX" => "4"), 1, 1, String[])
+        @test env_custom["MALLOC_MMAP_THRESHOLD_"] == "262144"
+        @test env_custom["MALLOC_ARENA_MAX"] == "4"
+
+        # Live worker runs cleanly with heap_size_hint opt-out (:none).
+        results = run_batch([BatchTask(_BATCH_SOLOVEV; id="opt_out_hint")];
+            nworkers=1, heap_size_hint=:none, task_timeout_s=900.0, worker_startup_timeout_s=300.0)
+        @test length(results) == 1 && results[1].ok
+        @test isfinite(Float64(results[1].metrics["et1"]))
+    end
+
+    @testset "malloc_trim probe portability and safety" begin
+        BR = GeneralizedPerturbedEquilibrium.BatchRunner
+        @test BR._probe_c_symbol(:__gpec_nonexistent_malloc_trim_sym__) == C_NULL
+        @test BR._malloc_trim(C_NULL) == Cint(0)
+        ptr = BR._probe_c_symbol(:malloc_trim)
+        @test ptr isa Ptr{Cvoid}
+        @test BR._malloc_trim(ptr) in (Cint(0), Cint(1))
+    end
 end

@@ -96,7 +96,8 @@ function CommonSolve.solve(prob::ForceBalanceProblem, alg::AbstractIntegrator; v
     total_start = time()
     ctrl, intr, equil, metric, mats, layer_overlap = _prepare_solve(prob, alg; verbose)
     result = run_force_free_states(ctrl, equil, mats, intr, metric; cut_solution=alg isa Galerkin && alg.cut_solution)
-    result = _with(result; problem=prob, algorithm=alg, layer_overlap=layer_overlap)
+    solved_prob = equil === prob.equil ? prob : _with(prob; equil=equil)
+    result = _with(result; problem=solved_prob, algorithm=alg, layer_overlap=layer_overlap)
 
     @info "Force-Free States completed in $(@sprintf("%.3f", time() - total_start)) s"
 

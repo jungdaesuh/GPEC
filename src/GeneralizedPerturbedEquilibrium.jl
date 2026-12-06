@@ -228,87 +228,113 @@ function main_from_inputs(
     deck.kinetic_forces !== nothing && equil.kinetic !== nothing && !Equilibrium.has_ntv_fields(equil.kinetic) &&
         error("[KineticForces] needs n_e, T_i, T_e and omega_E in the kinetic profiles; the kinetic file lacks at least one")
 
-    if deck.force_balance !== nothing
-        ffs = _timed_stage(runtimes, "force_free_states", "Force-Free States") do
-            solve(ForceBalanceProblem(equil; deck.force_balance.keywords...), deck.force_balance.algorithm; verbose)
-        end
-        # Every later stage, local stability included, sees the equilibrium the solve formed (re-formed on the two-pass grid).
-        # A supplied local stability is only valid if it was solved on this exact equilibrium with this deck's settings.
-        kept_equil = ffs.equil === equil
-        equil = ffs.equil
-        if deck.local_stability !== nothing
-            expected_ls_prob = LocalStabilityProblem(equil; deck.local_stability.problem...)
-            reuse_local_stability = local_stability !== nothing && kept_equil &&
-                local_stability.problem.equil === equil &&
-                isequal(local_stability.problem.theta_k, expected_ls_prob.theta_k) &&
-                local_stability.problem.alpha_boundary_scan == expected_ls_prob.alpha_boundary_scan &&
-                isequal(local_stability.algorithm, deck.local_stability.algorithm)
-            if reuse_local_stability
-                push!(runtimes, "local_stability" => 0.0)
-            else
-                local_stability = _timed_stage(runtimes, "local_stability", "Local Stability") do
-                    solve(expected_ls_prob, deck.local_stability.algorithm; verbose)
+    h5_target = nothing
+    tmp_output_file = nothing
+    total_dt = 0.0
+    try
+        if deck.force_balance !== nothing
+            ffs = _timed_stage(runtimes, "force_free_states", "Force-Free States") do
+                solve(ForceBalanceProblem(equil; deck.force_balance.keywords...), deck.force_balance.algorithm; verbose)
+            end
+            # Every later stage, local stability included, sees the equilibrium the solve formed (re-formed on the two-pass grid).
+            # A supplied local stability is only valid if it was solved on this exact equilibrium with this deck's settings.
+            kept_equil = ffs.equil === equil
+            equil = ffs.equil
+            if deck.local_stability !== nothing
+                expected_ls_prob = LocalStabilityProblem(equil; deck.local_stability.problem...)
+                reuse_local_stability = local_stability !== nothing && kept_equil &&
+                    local_stability.problem.equil === equil &&
+                    isequal(local_stability.problem.theta_k, expected_ls_prob.theta_k) &&
+                    local_stability.problem.alpha_boundary_scan == expected_ls_prob.alpha_boundary_scan &&
+                    isequal(local_stability.algorithm, deck.local_stability.algorithm)
+                if reuse_local_stability
+                    push!(runtimes, "local_stability" => 0.0)
+                else
+                    local_stability = _timed_stage(runtimes, "local_stability", "Local Stability") do
+                        solve(expected_ls_prob, deck.local_stability.algorithm; verbose)
+                    end
                 end
+            else
+                local_stability = nothing
+            end
+            if deck.match !== nothing
+                ffs = _timed_stage(runtimes, "match", "Match") do
+                    solve(MatchProblem(ffs; deck.match.problem...), deck.match.model)
+                end
+                match = ffs.match
+            end
+            if write_output
+                # Stage all stages into one open sibling HDF5 handle and publish atomically on completion.
+                tmp_output_file = "$(output_file).tmp.$(getpid()).$(time_ns())"
+                h5_target = h5open(tmp_output_file, "w")
+                save_to_hdf5(h5_target, ffs; git_version, local_stability)
             end
         else
+            # No solve means no valid local-stability result for this deck; never leak a supplied one.
             local_stability = nothing
         end
-        if deck.match !== nothing
-            ffs = _timed_stage(runtimes, "match", "Match") do
-                solve(MatchProblem(ffs; deck.match.problem...), deck.match.model)
+
+        if deck.perturbed_equilibrium !== nothing
+            pe = _timed_stage(runtimes, "perturbed_equilibrium", "Perturbed Equilibrium") do
+                # A replay from stored coil geometry skips the source checks: the geometry files they read may be gone.
+                rmp = preloaded_coil_sets === nothing ? RMPField(deck.forcing) : ForcingTerms.RMPSource(deck.forcing, 1)
+                perturbed_equilibrium(plasma_response(ffs; verbose, deck.perturbed_equilibrium.response...), rmp;
+                    coil_sets=preloaded_coil_sets, verbose, deck.perturbed_equilibrium.drive...)
             end
-            match = ffs.match
+            resp = pe.response
+            h5_target !== nothing && save_to_hdf5(h5_target, pe)
         end
-        if write_output
-            h5open(output_file, "w") do target
-                save_to_hdf5(target, ffs; git_version, local_stability)
+
+        # Without [PerturbedEquilibrium], [KineticForces] only sets the kinetic source of the force-free-states solve.
+        if deck.kinetic_forces !== nothing && pe !== nothing
+            kinetic = _timed_stage(runtimes, "kinetic_forces", "KineticForces") do
+                kinetic_torque(pe, deck.kinetic_forces; verbose)
             end
+            h5_target !== nothing && save_to_hdf5(h5_target, kinetic)
+        end
+
+        if deck.error_fields !== nothing
+            ef = deck.error_fields
+            error_fields = _timed_stage(runtimes, "error_fields", "ErrorFields") do
+                scenario = ef.scenario === nothing ? nothing : ErrorFields.ScenarioParameters(equil; ef.scenario...)
+                ErrorFields.error_fields(resp, pe.coil_sets, ForcingTerms.CoilConfig(deck.forcing); ef.ctrl, ef.tolerances, ef.monte_carlo,
+                    scenario, ef.risk, ef.ntv, kinetic=something(deck.kinetic_forces, KineticForcesControl()), pe.regularization_width, verbose)
+            end
+            h5_target !== nothing && save_to_hdf5(h5_target, error_fields)
+        end
+
+        if deck.tearing !== nothing
+            tearing = _timed_stage(runtimes, "tearing", "Tearing") do
+                solve(TearingProblem(ffs; deck.tearing.problem...), deck.tearing.model; config=deck.tearing.config)
+            end
+            h5_target !== nothing && save_to_hdf5(h5_target, tearing)
+        end
+
+        total_dt = time() - total_start
+        push!(runtimes, "total" => total_dt)
+        if h5_target !== nothing
+            _write_runtimes!(h5_target, runtimes)
+            close(h5_target)
+            h5_target = nothing
+            mv(tmp_output_file, output_file; force=true)
+            tmp_output_file = nothing
             @info "Results written to $output_file"
         end
-    else
-        # No solve means no valid local-stability result for this deck; never leak a supplied one.
-        local_stability = nothing
-    end
-
-    if deck.perturbed_equilibrium !== nothing
-        pe = _timed_stage(runtimes, "perturbed_equilibrium", "Perturbed Equilibrium") do
-            # A replay from stored coil geometry skips the source checks: the geometry files they read may be gone.
-            rmp = preloaded_coil_sets === nothing ? RMPField(deck.forcing) : ForcingTerms.RMPSource(deck.forcing, 1)
-            perturbed_equilibrium(plasma_response(ffs; verbose, deck.perturbed_equilibrium.response...), rmp;
-                coil_sets=preloaded_coil_sets, verbose, deck.perturbed_equilibrium.drive...)
+    catch
+        if h5_target !== nothing
+            try
+                isopen(h5_target) && close(h5_target)
+            catch
+            end
         end
-        resp = pe.response
-        write_output && save_to_hdf5(output_file, pe)
-    end
-
-    # Without [PerturbedEquilibrium], [KineticForces] only sets the kinetic source of the force-free-states solve.
-    if deck.kinetic_forces !== nothing && pe !== nothing
-        kinetic = _timed_stage(runtimes, "kinetic_forces", "KineticForces") do
-            kinetic_torque(pe, deck.kinetic_forces; verbose)
+        if tmp_output_file !== nothing
+            try
+                rm(tmp_output_file; force=true)
+            catch
+            end
         end
-        write_output && save_to_hdf5(output_file, kinetic)
+        rethrow()
     end
-
-    if deck.error_fields !== nothing
-        ef = deck.error_fields
-        error_fields = _timed_stage(runtimes, "error_fields", "ErrorFields") do
-            scenario = ef.scenario === nothing ? nothing : ErrorFields.ScenarioParameters(equil; ef.scenario...)
-            ErrorFields.error_fields(resp, pe.coil_sets, ForcingTerms.CoilConfig(deck.forcing); ef.ctrl, ef.tolerances, ef.monte_carlo,
-                scenario, ef.risk, ef.ntv, kinetic=something(deck.kinetic_forces, KineticForcesControl()), pe.regularization_width, verbose)
-        end
-        write_output && save_to_hdf5(output_file, error_fields)
-    end
-
-    if deck.tearing !== nothing
-        tearing = _timed_stage(runtimes, "tearing", "Tearing") do
-            solve(TearingProblem(ffs; deck.tearing.problem...), deck.tearing.model; config=deck.tearing.config)
-        end
-        write_output && save_to_hdf5(output_file, tearing)
-    end
-
-    total_dt = time() - total_start
-    push!(runtimes, "total" => total_dt)
-    write_output && ffs !== nothing && _write_runtimes!(output_file, runtimes)
     @info "\n$_BANNER\n  GPEC completed successfully in $(@sprintf("%.3f", total_dt)) s\n$_BANNER"
 
     return (; equil, local_stability, ffs, match, resp, pe, kinetic, error_fields, tearing)
@@ -331,20 +357,26 @@ function _timed_stage(f, runtimes::Vector{Pair{String,Float64}}, key::String, la
 end
 
 """
-    _write_runtimes!(h5_path::String, runtimes)
+    _write_runtimes!(target, runtimes)
 
-Write the `stage => seconds` pairs of `runtimes` into `Info/Runtimes/` of an existing gpec.h5. The
-timings are informational, never a regression quantity. Call it only when this run produced the file:
-the `isfile` guard alone would also stamp a stale gpec.h5.
+Write the `stage => seconds` pairs of `runtimes` into `Info/Runtimes/` of an open HDF5 handle or an
+existing `gpec.h5` path. The timings are informational, never a regression quantity. Call the path
+method only when this run produced the file: the `isfile` guard alone would also stamp a stale
+`gpec.h5`.
 """
-function _write_runtimes!(h5_path::String, runtimes)
+function _write_runtimes!(out_h5::Union{HDF5.File,HDF5.Group}, runtimes)
+    haskey(out_h5, "Info/Runtimes") && HDF5.delete_object(out_h5, "Info/Runtimes")
+    for (stage, dt) in runtimes
+        out_h5["Info/Runtimes/$stage"] = dt
+    end
+    Utilities.HDF5Annotations.annotate!(out_h5, Utilities.RUNTIME_H5_ANNOTATIONS)
+    return nothing
+end
+
+function _write_runtimes!(h5_path::AbstractString, runtimes)
     isfile(h5_path) || return nothing
     h5open(h5_path, "r+") do out_h5
-        haskey(out_h5, "Info/Runtimes") && HDF5.delete_object(out_h5, "Info/Runtimes")
-        for (stage, dt) in runtimes
-            out_h5["Info/Runtimes/$stage"] = dt
-        end
-        Utilities.HDF5Annotations.annotate!(out_h5, Utilities.RUNTIME_H5_ANNOTATIONS)
+        _write_runtimes!(out_h5, runtimes)
     end
     return nothing
 end

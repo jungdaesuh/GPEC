@@ -6,7 +6,6 @@ using TOML
 using FFTW
 using OrdinaryDiffEqVerner
 using HDF5
-using JLD2
 using FastInterpolations
 using AdaptiveArrayPools
 using Roots
@@ -79,7 +78,7 @@ include("Run.jl")
 include("ForceBalance.jl")
 
 # Small tolerance and root-finder iteration cap used throughout ForceFreeStates
-global eps = 1e-10
-global itmax = 50
+const eps = 1e-10
+const itmax = 50
 
 end

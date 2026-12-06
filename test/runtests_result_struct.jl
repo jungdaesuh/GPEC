@@ -1,5 +1,6 @@
 using TOML
 using HDF5
+using Logging
 include("h5_metadata_check.jl")
 include("display_check.jl")
 
@@ -311,6 +312,141 @@ include("display_check.jl")
         let ffs = forward_result[]
             @test ffs.free_boundary !== nothing
             @test ffs.wp === ffs.free_boundary.wp
+        end
+    end
+
+    @testset "auto-grid solve attaches reformed equilibrium to result.problem" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+        inputs = TOML.parsefile(joinpath(template, "gpec.toml"))
+        inputs["Equilibrium"]["grid_type"] = "auto"
+        inputs["Equilibrium"]["mpsi"] = 0
+        inputs["Equilibrium"]["psi_accuracy"] = 0.01
+        eq_cfg = GPEC.equilibrium_config(inputs, template)
+        sol_cfg = GPEC.analytic_config(inputs)
+        eq_pass1 = PlasmaEquilibrium(eq_cfg, sol_cfg)
+        ffs_kw = GPEC.force_balance_keywords(inputs, template)
+        alg = GPEC.force_balance_algorithm(inputs)
+
+        prob = ForceBalanceProblem(eq_pass1; ffs_kw...)
+        ffs_auto = solve(prob, alg)
+        @test ffs_auto.equil !== eq_pass1
+        @test ffs_auto.problem.equil === ffs_auto.equil
+        @test ffs_auto.problem.equil !== eq_pass1
+        @test ffs_auto.problem.wall === prob.wall
+        @test ffs_auto.problem.ctrl_kwargs == prob.ctrl_kwargs
+
+        # Fixed-grid solve does not re-form the equilibrium and retains the original problem object.
+        inputs_fixed = TOML.parsefile(joinpath(template, "gpec.toml"))
+        eq_fixed = PlasmaEquilibrium(GPEC.equilibrium_config(inputs_fixed, template), GPEC.analytic_config(inputs_fixed))
+        prob_fixed = ForceBalanceProblem(eq_fixed; GPEC.force_balance_keywords(inputs_fixed, template)...)
+        ffs_fixed = solve(prob_fixed, GPEC.force_balance_algorithm(inputs_fixed))
+        @test ffs_fixed.equil === eq_fixed
+        @test ffs_fixed.problem === prob_fixed
+    end
+
+    @testset "atomic single-handle HDF5 output in main_from_inputs" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+
+        @testset "ffs === nothing writes no file and preserves existing output" begin
+            mktempdir() do dir
+                inputs = TOML.parsefile(joinpath(template, "gpec.toml"))
+                for sec in ("ForceFreeStates", "Wall", "LocalStability", "Ballooning", "Forward")
+                    delete!(inputs, sec)
+                end
+                open(io -> TOML.print(io, inputs), joinpath(dir, "gpec.toml"), "w")
+
+                out_path = joinpath(dir, "gpec.h5")
+                ret = GPEC.main([dir])
+                @test ret.equil !== nothing
+                @test ret.ffs === nothing
+                @test !isfile(out_path)
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+
+                # Pre-existing output_file must remain untouched when no force-balance solve runs.
+                sentinel = "PRIOR_EQUIL_ONLY_SENTINEL"
+                write(out_path, sentinel)
+                ret2 = GPEC.main([dir])
+                @test ret2.ffs === nothing
+                @test read(out_path, String) == sentinel
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+            end
+        end
+
+        @testset "mid-pipeline exception leaves prior output_file intact and cleans temp file" begin
+            mktempdir() do dir
+                _stage_deck(dir, joinpath(@__DIR__, "test_data", "regression_tj_ideal_example");
+                    extra_sections=Dict{String,Any}(
+                        "ForcingTerms" => Dict{String,Any}(
+                            "forcing_data_file" => "missing_forcing.dat",
+                            "forcing_data_format" => "ascii"),
+                        "PerturbedEquilibrium" => Dict{String,Any}(
+                            "compute_singular_coupling" => false)))
+                out_path = joinpath(dir, "gpec.h5")
+                sentinel = "PRIOR_GPEC_H5_SENTINEL_BYTES"
+                write(out_path, sentinel)
+
+                logger = Test.TestLogger()
+                caught_err = nothing
+                Logging.with_logger(logger) do
+                    try
+                        GPEC.main([dir])
+                    catch err
+                        caught_err = err
+                    end
+                end
+                @test caught_err !== nothing
+                @test isfile(out_path)
+                @test read(out_path, String) == sentinel
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+                @test !any(rec -> occursin("Results written to", string(rec.message)), logger.logs)
+            end
+        end
+
+        @testset "normal multi-stage run publishes complete HDF5 schema atomically" begin
+            mktempdir() do dir
+                _stage_deck(dir, joinpath(@__DIR__, "test_data", "regression_tj_ideal_example");
+                    extra_sections=Dict{String,Any}(
+                        "ForcingTerms" => Dict{String,Any}(
+                            "forcing_data_file" => "forcing.dat",
+                            "forcing_data_format" => "ascii"),
+                        "PerturbedEquilibrium" => Dict{String,Any}(
+                            "compute_singular_coupling" => true)))
+                cp(joinpath(@__DIR__, "..", "examples", "TJ_ideal_example", "forcing.dat"),
+                    joinpath(dir, "forcing.dat"))
+
+                out_path = joinpath(dir, "gpec.h5")
+                logger = Test.TestLogger()
+                ret = Logging.with_logger(logger) do
+                    GPEC.main([dir])
+                end
+                @test isfile(out_path)
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+                @test any(rec -> occursin("Results written to", string(rec.message)), logger.logs)
+
+                HDF5.h5open(out_path, "r") do f
+                    @test haskey(f, "Equilibrium")
+                    @test haskey(f, "ForceFreeStates/FreeBoundaryStability/eigenmode_energies")
+                    @test haskey(f, "PerturbedEquilibrium/forcing_b")
+                    @test haskey(f, "PerturbedEquilibrium/response_b")
+                    @test read(f["ForceFreeStates/FreeBoundaryStability/eigenmode_energies"]) == ret.ffs.free_boundary.et
+                    @test read(f["PerturbedEquilibrium/forcing_b"]) == ret.pe.forcing_b
+                    @test read(f["PerturbedEquilibrium/response_b"]) == ret.pe.response_b
+                    for stage in ("equilibrium", "force_free_states", "local_stability", "perturbed_equilibrium", "total")
+                        @test haskey(f, "Info/Runtimes/$stage")
+                        @test isfinite(read(f["Info/Runtimes/$stage"]))
+                    end
+                    @test isempty(_collect_metadata_violations(f["Info/Runtimes"]))
+                end
+
+                # String-path overload of _write_runtimes! continues to update an existing file.
+                GPEC._write_runtimes!(out_path, ["equilibrium" => 0.25, "total" => 0.5])
+                HDF5.h5open(out_path, "r") do f
+                    @test read(f["Info/Runtimes/equilibrium"]) == 0.25
+                    @test read(f["Info/Runtimes/total"]) == 0.5
+                    @test !haskey(f, "Info/Runtimes/perturbed_equilibrium")
+                    @test isempty(_collect_metadata_violations(f["Info/Runtimes"]))
+                end
+            end
         end
     end
 end

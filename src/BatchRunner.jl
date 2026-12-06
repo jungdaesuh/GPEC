@@ -99,6 +99,94 @@ mutable struct _Worker
     log_io::IO
 end
 
+const _DEFAULT_HEAP_SIZE_HINT = "2.0G"
+const _FULL_GC_RSS_THRESHOLD_MIB = 1536.0
+
+function _probe_c_symbol(sym::Symbol)::Ptr{Cvoid}
+    try
+        h = Base.Libc.Libdl.dlopen_e("")
+        h == C_NULL && return C_NULL
+        try
+            return Base.Libc.Libdl.dlsym_e(h, sym)
+        finally
+            Base.Libc.Libdl.dlclose(h)
+        end
+    catch
+        return C_NULL
+    end
+end
+
+function _malloc_trim(ptr::Ptr{Cvoid})::Cint
+    ptr == C_NULL && return Cint(0)
+    return ccall(ptr, Cint, (Csize_t,), Csize_t(0))
+end
+
+# Extract (n_count, max_n) from task.nn_modes or parsed [ForceFreeStates] nn; falls back to (1, 1).
+function _task_nn_stats(task::BatchTask, parsed)::Tuple{Int,Int}
+    if !isempty(task.nn_modes)
+        return length(task.nn_modes), maximum(task.nn_modes)
+    end
+    if parsed isa AbstractDict
+        ffs = get(parsed, "ForceFreeStates", nothing)
+        if ffs isa AbstractDict && haskey(ffs, "nn")
+            nn = ffs["nn"]
+            if nn isa Integer && !(nn isa Bool) && nn > 0
+                return 1, Int(nn)
+            elseif nn isa AbstractVector
+                vals = Int[Int(x) for x in nn if x isa Integer && !(x isa Bool) && x > 0]
+                isempty(vals) || return length(vals), maximum(vals)
+            end
+        end
+    end
+    return 1, 1
+end
+
+# Static solve-cost estimate for LPT ordering; tolerates missing or malformed gpec.toml without throwing.
+function _task_cost(task::BatchTask)::Float64
+    parsed = try
+        TOML.parsefile(joinpath(task.deck_dir, "gpec.toml"))
+    catch
+        nothing
+    end
+    eq_type = ""
+    grid_type = ""
+    if parsed isa AbstractDict
+        eq_sec = get(parsed, "Equilibrium", nothing)
+        if eq_sec isa AbstractDict
+            raw_eq = get(eq_sec, "eq_type", "")
+            raw_eq isa AbstractString && (eq_type = lowercase(strip(String(raw_eq))))
+            raw_grid = get(eq_sec, "grid_type", "")
+            raw_grid isa AbstractString && (grid_type = lowercase(strip(String(raw_grid))))
+        end
+    end
+    n_count, max_n = _task_nn_stats(task, parsed)
+    eq_weight = startswith(eq_type, "efit") ? 2.5 : 1.0
+    grid_weight = grid_type == "auto" ? 1.5 : 1.0
+    return Float64(n_count) * Float64(max_n)^2 * eq_weight * grid_weight
+end
+
+# Order task indices by descending estimated cost when multiple workers run; keep FIFO for one worker.
+function _schedule_order(tasks::AbstractVector{BatchTask}, n_active::Int)::Vector{Int}
+    n = length(tasks)
+    order = collect(1:n)
+    n_active > 1 || return order
+    costs = Float64[_task_cost(tasks[i]) for i in 1:n]
+    sort!(order; by=i -> (-costs[i], i))
+    return order
+end
+
+# Resolve heap_size_hint: nothing -> default ("2.0G"), "" / "none" / :none -> no flag.
+function _resolve_heap_size_hint(heap_size_hint::Union{Nothing,Symbol,AbstractString})::Union{Nothing,String}
+    heap_size_hint === nothing && return _DEFAULT_HEAP_SIZE_HINT
+    if heap_size_hint isa Symbol
+        heap_size_hint === :none && return nothing
+        throw(ArgumentError("heap_size_hint symbol must be :none, got $(repr(heap_size_hint))"))
+    end
+    s = strip(String(heap_size_hint))
+    (isempty(s) || lowercase(s) == "none") && return nothing
+    return s
+end
+
 # The worker driver is generated once per run. Keeping it in a file avoids all shell quoting
 # and lets the worker read task payloads from per-request TOML files.
 const _WORKER_SCRIPT = raw"""
@@ -298,6 +386,20 @@ catch err
     exit(1)
 end
 const GPEC = Main.GeneralizedPerturbedEquilibrium
+const _MALLOC_TRIM_PTR = GPEC.BatchRunner._probe_c_symbol(:malloc_trim)
+
+function _reclaim_between_tasks!()::Float64
+    GC.gc(false)
+    GPEC.BatchRunner._malloc_trim(_MALLOC_TRIM_PTR)
+    rss = _rss_mib()
+    if isfinite(rss) && rss > GPEC.BatchRunner._FULL_GC_RSS_THRESHOLD_MIB
+        GC.gc(true)
+        GPEC.BatchRunner._malloc_trim(_MALLOC_TRIM_PTR)
+        rss = _rss_mib()
+    end
+    return rss
+end
+
 try
     redirect_stdio(; stdout=stderr) do
         if !isempty(_BLAS_PKG)
@@ -340,6 +442,7 @@ while !eof(stdin)
         errmsg = string(typeof(err), ": ", sprint(showerror, err))
     end
     wall = time() - t0
+    rss = _reclaim_between_tasks!()
     out = Dict{String,Any}(
         "id" => String(get(req, "id", "")),
         "deck_dir" => String(get(req, "deck_dir", "")),
@@ -347,7 +450,7 @@ while !eof(stdin)
         "wall_s" => wall,
         "worker_id" => _WID,
         "worker_pid" => Int(getpid()),
-        "rss_mib" => _rss_mib(),
+        "rss_mib" => rss,
         "metrics" => metrics,
         "error" => errmsg,
     )
@@ -519,6 +622,50 @@ function _build_load_path(env::AbstractDict{String,String}, load_paths::Abstract
     return join(entries, sep)
 end
 
+function _worker_cmd(
+    wid::Int,
+    julia_exe::AbstractString,
+    project::AbstractString,
+    threads_per_worker::Int,
+    blas_threads::Int,
+    blas_pkg::Union{Nothing,AbstractString},
+    blas_lib::Union{Nothing,AbstractString},
+    extra_pkgs::AbstractVector{<:AbstractString},
+    heap_size_hint::Union{Nothing,AbstractString},
+    script_path::AbstractString,
+    token::String
+)::Vector{String}
+    cmd = String[julia_exe, "--startup-file=no", "--project=$(project)",
+        "-t", string(threads_per_worker)]
+    heap_size_hint === nothing || push!(cmd, "--heap-size-hint=$(heap_size_hint)")
+    append!(cmd, String[script_path, string(wid),
+        blas_pkg === nothing ? "" : String(blas_pkg),
+        blas_lib === nothing ? "" : String(blas_lib),
+        string(blas_threads), token, join(String.(extra_pkgs), ",")])
+    return cmd
+end
+
+function _worker_env(
+    base_env::AbstractDict,
+    threads_per_worker::Int,
+    blas_threads::Int,
+    load_paths::AbstractVector{<:AbstractString}
+)::Dict{String,String}
+    env = Dict{String,String}(String(k) => String(v) for (k, v) in base_env)
+    env["OPENBLAS_NUM_THREADS"] = string(blas_threads)
+    env["OMP_NUM_THREADS"] = string(blas_threads)
+    env["MKL_NUM_THREADS"] = string(blas_threads)
+    env["BLIS_NUM_THREADS"] = string(blas_threads)
+    env["JULIA_NUM_THREADS"] = string(threads_per_worker)
+    env["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
+    get!(env, "MALLOC_MMAP_THRESHOLD_", "131072")
+    get!(env, "MALLOC_ARENA_MAX", "2")
+    if !isempty(load_paths)
+        env["JULIA_LOAD_PATH"] = _build_load_path(env, load_paths)
+    end
+    return env
+end
+
 function _start_worker(
     wid::Int,
     julia_exe::AbstractString,
@@ -546,24 +693,9 @@ function _start_worker(
     end
     log_io = open(log_path, "w")
 
-    cmd = String[julia_exe, "--startup-file=no", "--project=$(project)",
-        "-t", string(threads_per_worker)]
-    heap_size_hint === nothing || push!(cmd, "--heap-size-hint=$(heap_size_hint)")
-    append!(cmd, String[script_path, string(wid),
-        blas_pkg === nothing ? "" : String(blas_pkg),
-        blas_lib === nothing ? "" : String(blas_lib),
-        string(blas_threads), token, join(String.(extra_pkgs), ",")])
-
-    env = copy(ENV)
-    env["OPENBLAS_NUM_THREADS"] = string(blas_threads)
-    env["OMP_NUM_THREADS"] = string(blas_threads)
-    env["MKL_NUM_THREADS"] = string(blas_threads)
-    env["BLIS_NUM_THREADS"] = string(blas_threads)
-    env["JULIA_NUM_THREADS"] = string(threads_per_worker)
-    env["JULIA_PKG_PRECOMPILE_AUTO"] = "0"
-    if !isempty(load_paths)
-        env["JULIA_LOAD_PATH"] = _build_load_path(env, load_paths)
-    end
+    cmd = _worker_cmd(wid, julia_exe, project, threads_per_worker, blas_threads,
+        blas_pkg, blas_lib, extra_pkgs, heap_size_hint, script_path, token)
+    env = _worker_env(ENV, threads_per_worker, blas_threads, load_paths)
 
     local proc
     try
@@ -654,11 +786,17 @@ Run `tasks` through a pool of persistent worker processes and return the results
 order as `tasks`.
 
 Each worker is launched with `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`,
-`MKL_NUM_THREADS` and `BLIS_NUM_THREADS` set to `blas_threads`, and with `-t
-threads_per_worker`. `task_timeout_s` bounds one task, `worker_startup_timeout_s` bounds
-loading GPEC. A timed-out or crashed worker only fails the task it was running: the pool
-respawns a fresh worker while tasks remain. All children (including any still starting up)
-are killed and reaped before the function returns.
+`MKL_NUM_THREADS` and `BLIS_NUM_THREADS` set to `blas_threads`, with `-t
+threads_per_worker`, and with default glibc allocator bounds (`MALLOC_MMAP_THRESHOLD_=131072`
+and `MALLOC_ARENA_MAX=2`, preserving any caller environment overrides). `heap_size_hint` sets
+Julia's `--heap-size-hint` flag on each worker: `nothing` (the default) applies `"2.0G"`, a
+non-empty size string overrides it, and `""`, `"none"`, or `:none` omits the flag. When more
+than one worker is active, tasks are dispatched in static longest-processing-time (LPT) order
+with deterministic index tie-breaking while results are always returned in the original input
+order; a single active worker runs strictly FIFO. `task_timeout_s` bounds one task,
+`worker_startup_timeout_s` bounds loading GPEC. A timed-out or crashed worker only fails the
+task it was running: the pool respawns a fresh worker while tasks remain. All children
+(including any still starting up) are killed and reaped before the function returns.
 
 `blas_pkg` (for example `"AOCL"` or `"MKL"`) is loaded before GPEC in each worker and
 verified with `Utilities.verify_blas_abi`; `blas_lib` is forwarded via
@@ -676,7 +814,7 @@ function run_batch(
     blas_pkg::Union{Nothing,AbstractString}=nothing,
     blas_lib::Union{Nothing,AbstractString}=nothing,
     extra_pkgs::AbstractVector{<:AbstractString}=String[],
-    heap_size_hint::Union{Nothing,AbstractString}=nothing,
+    heap_size_hint::Union{Nothing,Symbol,AbstractString}=nothing,
     project::AbstractString=Base.active_project(),
     load_paths::AbstractVector{<:AbstractString}=String[],
     task_timeout_s::Real=600.0,
@@ -703,6 +841,7 @@ function run_batch(
         occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", pkg) ||
             throw(ArgumentError("extra_pkgs entries must be Julia identifiers, got $(repr(pkg))"))
     end
+    resolved_heap_hint = _resolve_heap_size_hint(heap_size_hint)
 
     seen_outputs = Set{String}()
     resolved_output_dirs = Vector{Union{Nothing,String}}(nothing, length(tasks))
@@ -724,6 +863,7 @@ function run_batch(
     end
 
     n_active = min(nworkers, length(tasks))
+    task_order = _schedule_order(tasks, n_active)
     ipc_dir = mktempdir()
     script_path = joinpath(ipc_dir, "worker.jl")
     open(script_path, "w") do io
@@ -741,10 +881,10 @@ function run_batch(
     function take_task()
         return lock(state_lock) do
             shutdown[] && return nothing
-            i = next_task[]
-            i > length(tasks) && return nothing
-            next_task[] = i + 1
-            return i
+            pos = next_task[]
+            pos > length(task_order) && return nothing
+            next_task[] = pos + 1
+            return task_order[pos]
         end
     end
 
@@ -776,7 +916,7 @@ function run_batch(
         end && return nothing
         return try
             _start_worker(slot, julia_exe, project, threads_per_worker, blas_threads,
-                blas_pkg, blas_lib, extra_pkgs, heap_size_hint, load_paths, script_path,
+                blas_pkg, blas_lib, extra_pkgs, resolved_heap_hint, load_paths, script_path,
                 ipc_dir, log_dir, token, worker_startup_timeout_s,
                 register_worker!, unregister_worker!)
         catch err
