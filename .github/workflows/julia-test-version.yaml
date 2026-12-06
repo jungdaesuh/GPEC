@@ -293,6 +293,21 @@ jobs:
         env:
           CACHE_KEY: ${{ needs.precompile.outputs.gpec-key }}
 
+      - name: Pin the CI test dependency set
+        if: matrix.group != 'plots'
+        run: |
+          set -euo pipefail
+
+          minor=$(julia -e 'print(VERSION.major, ".", VERSION.minor)')
+          test_pin="ci/manifests/Manifest-test-v${minor}.toml"
+          if [ -f "$test_pin" ]; then
+            cp "$test_pin" Manifest.toml
+            echo "Pinned test dependency set: ${test_pin}"
+            JULIA_PKG_PRECOMPILE_AUTO=0 julia --project=. -e 'using Pkg; Pkg.instantiate()'
+          else
+            echo "::warning::No pinned test dependency set for Julia ${minor}; test extras will resolve from the registry."
+          fi
+
       - name: Update the package registry
         if: matrix.group != 'plots'
         run: julia -e 'using Pkg; Pkg.Registry.update()'

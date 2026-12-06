@@ -69,11 +69,14 @@ and depot. Unset the variable to return to GitHub storage.
 
 | File | Purpose |
 | --- | --- |
-| `Manifest-v1.11.toml` | Dependency set for the `1.11` matrix job |
-| `Manifest-v1.12.toml` | Dependency set for local Julia 1.12 runs |
-| `Manifest-v1.13.toml` | Dependency set for the `1.x` matrix job |
+| `Manifest-v1.11.toml` | Runtime dependency set for the `1.11` matrix job |
+| `Manifest-v1.12.toml` | Runtime dependency set for local Julia 1.12 runs |
+| `Manifest-v1.13.toml` | Runtime dependency set for the `1.x` matrix job |
+| `Manifest-test-v1.11.toml` | Test dependency set (runtime + `[targets].test` extras) for `1.11` |
+| `Manifest-test-v1.12.toml` | Test dependency set (runtime + `[targets].test` extras) for `1.12` |
+| `Manifest-test-v1.13.toml` | Test dependency set (runtime + `[targets].test` extras) for `1.x` |
 | `project.sha256` | `Project.toml` checksum when the pins were generated |
-| `update.jl` | Regenerates the above |
+| `update.jl` | Regenerates all of the above |
 
 ## Regenerating
 
