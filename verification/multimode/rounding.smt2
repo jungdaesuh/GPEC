@@ -1,0 +1,13 @@
+; A concrete binary64 cancellation in the two branches of transform_u!.
+(set-logic QF_FP)
+(define-sort D () (_ FloatingPoint 11 53))
+(define-fun c () D ((_ to_fp 11 53) #x3ff0000002000000))
+(define-fun x () D ((_ to_fp 11 53) #x3feffffffc000000))
+(define-fun a () D ((_ to_fp 11 53) #xbff0000000000000))
+(define-fun fused () D (fp.fma RNE c x a))
+(define-fun split () D (fp.add RNE a (fp.mul RNE c x)))
+(assert (and (fp.isNormal c) (fp.isNormal x) (not (fp.eq fused split))))
+(check-sat)
+(get-value (c x fused split))
+(assert (not (and (fp.isZero split) (fp.eq fused ((_ to_fp 11 53) #xbc90000000000000)))))
+(check-sat)
