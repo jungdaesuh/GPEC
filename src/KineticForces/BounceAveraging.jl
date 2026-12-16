@@ -150,30 +150,24 @@ function powspace(xmin::Float64, xmax::Float64, pow::Int, num::Int, endpoints::S
         error("powspace: invalid endpoints '$endpoints' — use lower, upper, or both")
     end
 
-    # The unit-interval grid depends only on (pow, num, endpoints); map it onto the request.
-    u_pts, u_wts = _powspace_unit(pow, num, endpoints)
-    span = xmax - xmin
     points = Vector{Float64}(undef, num)
     weights = Vector{Float64}(undef, num)
-    @inbounds for i in 1:num
-        points[i] = xmin + span * u_pts[i]
-        weights[i] = span * u_wts[i]
-    end
+    _fill_powspace!(points, weights, xmin, xmax, pow, endpoints)
     return points, weights
 end
 
-# Unit-interval [0,1] grids, immutable once built and shared read-only by every caller.
-const _POWSPACE_UNIT_CACHE = Dict{Tuple{Int,Int,String},Tuple{Vector{Float64},Vector{Float64}}}()
+# Unscaled templates, immutable once built and shared read-only by every caller.
+const _POWSPACE_TEMPLATE_CACHE = Dict{Tuple{Int,Int,String},Tuple{Vector{Float64},Vector{Float64}}}()
 const _POWSPACE_CACHE_LOCK = ReentrantLock()
 
 """
-    _powspace_unit(pow, num, endpoints) → (u_pts, u_wts)
+    _powspace_template(pow, num, endpoints) → (u_pts, u_wts)
 
-Cached `powspace(0, 1, pow, num, endpoints)`. The returned arrays must never be mutated.
+Cached unscaled antiderivative and weights. The returned arrays must never be mutated.
 """
-function _powspace_unit(pow::Int, num::Int, endpoints::String)
+function _powspace_template(pow::Int, num::Int, endpoints::String)
     lock(_POWSPACE_CACHE_LOCK) do
-        get!(_POWSPACE_UNIT_CACHE, (pow, num, endpoints)) do
+        get!(_POWSPACE_TEMPLATE_CACHE, (pow, num, endpoints)) do
             # Linear base grid in [-1,1], [0,1], or [-1,0]
             x = if endpoints == "lower"
                 collect(range(-1.0, 0.0; length=num))
@@ -191,13 +185,6 @@ function _powspace_unit(pow::Int, num::Int, endpoints::String)
             # Antiderivative of |(1-x²)|^pow — analytic for pow ≤ 9
             points = _powspace_antideriv(x, pow)
 
-            # Stretch to the unit range [0, 1].
-            deltay = points[end] - points[1]
-            scale = 1.0 / deltay
-            points .= points .* scale
-            weights .= weights .* scale
-            points .= points .- points[1]
-            weights .= weights .* (x[end] - x[1])
             (points, weights)
         end
     end
@@ -206,15 +193,19 @@ end
 """
     _fill_powspace!(points, weights, xmin, xmax, pow, endpoints)
 
-Fill pre-allocated grid buffers from the cached unit grid, avoiding per-λ allocation.
+Fill pre-allocated grid buffers from the cached template, avoiding per-λ allocation.
 """
 function _fill_powspace!(points::Vector{Float64}, weights::Vector{Float64},
     xmin::Float64, xmax::Float64, pow::Int, endpoints::String)
-    u_pts, u_wts = _powspace_unit(pow, length(points), endpoints)
-    span = xmax - xmin
+    raw, density = _powspace_template(pow, length(points), endpoints)
+    # Scale the antiderivative before translating it. Mapping a pre-normalized
+    # grid changes the last bits of θ where the parallel velocity approaches zero.
+    scale = (xmax - xmin) / (raw[end] - raw[1])
+    offset = raw[1] * scale
+    span = endpoints == "both" ? 2.0 : 1.0
     @inbounds for i in eachindex(points)
-        points[i] = xmin + span * u_pts[i]
-        weights[i] = span * u_wts[i]
+        points[i] = raw[i] * scale - offset + xmin
+        weights[i] = (density[i] * scale) * span
     end
     return nothing
 end
@@ -405,7 +396,6 @@ function _compute_bounce_geometry_into!(
     has_perturbation = any(!iszero, dbob_m_f) || any(!iszero, divx_m_f)
     is_contig_mfac = !isempty(mfac) &&
                      all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
-    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
     tspl_fast = _prepare_tspl_4ch!(scr, tspl)
 
     bf = surface_field === nothing ? _surface_b_field(B_vpar) : surface_field
@@ -444,7 +434,7 @@ function _compute_bounce_geometry_into!(
             if !passing_cached
                 _fill_powspace!(scr.pass_tdt_pts, scr.pass_tdt_wts, theta_bmax, theta_bmax + 1.0, 2, "both")
                 _prepare_passing_cache!(scr, n, q, tspl, mfac, dbob_m_f, divx_m_f, divxfac,
-                    has_perturbation, is_contig_mfac, mpert, do_matrices, vpar_source, tspl_fast)
+                    has_perturbation, is_contig_mfac, mpert, do_matrices, B_vpar, tspl_fast)
                 passing_cached = true
             end
             if orbit_t1_out !== nothing
@@ -470,7 +460,7 @@ function _compute_bounce_geometry_into!(
                 do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
                 scr.tdt_pts, scr.tdt_wts, lmda, n, q, bo,
                 tspl, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
-                has_perturbation, is_contig_mfac, mpert, scr, vpar_source, tspl_fast)
+                has_perturbation, is_contig_mfac, mpert, scr, B_vpar, tspl_fast)
         end
 
         total_wb ≈ 0.0 && continue
@@ -1522,13 +1512,13 @@ const _QUAD_WEIGHTS_LOCK = ReentrantLock()
     reset_caches!()
 
 Empty KineticForces' run-filled module-level caches (the θ-quadrature weights by ntheta,
-unit-interval powspace grids, bounce scratch pool, and pitch scratch pools) and reset
+powspace templates, bounce scratch pool, and pitch scratch pools) and reset
 internal fast-path counters. Called after the precompile workload so no run state is
 serialized into the package image.
 """
 function reset_caches!()
     @lock _QUAD_WEIGHTS_LOCK empty!(_QUAD_WEIGHTS)
-    @lock _POWSPACE_CACHE_LOCK empty!(_POWSPACE_UNIT_CACHE)
+    @lock _POWSPACE_CACHE_LOCK empty!(_POWSPACE_TEMPLATE_CACHE)
     @lock _BOUNCE_SCRATCH_LOCK empty!(_BOUNCE_SCRATCH_POOL)
     _reset_bounce_scratch_hits!()
     _reset_tspl_4ch_hits!()
@@ -2090,23 +2080,44 @@ function _prepare_tspl_4ch_axis!(
     return _Tspl4ChFastRange(y4, z4, cx.h, cx.inv_h, n_pts - 1)
 end
 
+# FastInterpolations 0.4.20 uses muladd for the cubic weights and the three
+# accumulations. Its short Float64 series loop contracts different products
+# when Julia retains array bounds checks. Keep the same rounding in the packed
+# field and selected-harmonic paths without expanding either to a full series.
+@inline function _series_weights(h::Float64, inv_h::Float64, dL::Float64)
+    t = dL * inv_h
+    scale = h * h * (1.0 / 6.0)
+    @static if VERSION < v"1.12" && Base.JLOptions().check_bounds == 1
+        c = scale * fma(-t, t, t)
+        return 1.0 - t, t, fma(c, t, -2.0 * c), fma(-c, t, -c)
+    else
+        c = scale * ((-t) * t + t)
+        return 1.0 - t, t, fma(c, t, -2.0 * c), (-c) * t + (-c)
+    end
+end
+
+@inline function _series_value(weights, yL, yR, zL, zR)
+    wyL, wyR, wzL, wzR = weights
+    @static if Base.JLOptions().check_bounds == 1
+        return fma(wyR, yR, fma(wyL, yL, fma(wzR, zR, wzL * zL)))
+    elseif VERSION < v"1.12"
+        return fma(wyR, yR, wyL * yL + fma(wzL, zL, wzR * zR))
+    else
+        return fma(wyR, yR, wyL * yL + (wzR * zR + wzL * zL))
+    end
+end
+
 @inline function _eval_cubic_4ch(
     y4::Matrix{Float64}, z4::Matrix{Float64},
     idxL::Int, h::Float64, inv_h::Float64, dL::Float64
 )
     idxR = idxL + 1
-    t = dL * inv_h
-    # Exact contraction order matching FastInterpolations' compiled CubicSeriesInterpolant kernel.
-    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
-    wyL = 1.0 - t
-    wyR = t
-    wzL = fma(c, t, -2.0 * c)
-    wzR = (-c) * t + (-c)
+    weights = _series_weights(h, inv_h, dL)
     @inbounds begin
-        b_val = fma(wyR, y4[1, idxR], wyL * y4[1, idxL] + (wzR * z4[1, idxR] + wzL * z4[1, idxL]))
-        db_dp = fma(wyR, y4[2, idxR], wyL * y4[2, idxL] + (wzR * z4[2, idxR] + wzL * z4[2, idxL]))
-        jac = fma(wyR, y4[3, idxR], wyL * y4[3, idxL] + (wzR * z4[3, idxR] + wzL * z4[3, idxL]))
-        dj_dp = fma(wyR, y4[4, idxR], wyL * y4[4, idxL] + (wzR * z4[4, idxR] + wzL * z4[4, idxL]))
+        b_val = _series_value(weights, y4[1, idxL], y4[1, idxR], z4[1, idxL], z4[1, idxR])
+        db_dp = _series_value(weights, y4[2, idxL], y4[2, idxR], z4[2, idxL], z4[2, idxR])
+        jac = _series_value(weights, y4[3, idxL], y4[3, idxR], z4[3, idxL], z4[3, idxR])
+        dj_dp = _series_value(weights, y4[4, idxL], y4[4, idxR], z4[4, idxL], z4[4, idxR])
     end
     return b_val, db_dp, jac, dj_dp
 end
@@ -2159,15 +2170,10 @@ end
     idxL::Int, h::Float64, inv_h::Float64, dL::Float64
 )
     idxR = idxL + 1
-    t = dL * inv_h
-    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
-    wyL = 1.0 - t
-    wyR = t
-    wzL = fma(c, t, -2.0 * c)
-    wzR = (-c) * t + (-c)
+    weights = _series_weights(h, inv_h, dL)
     @inbounds begin
-        b_val = fma(wyR, y4[1, idxR], wyL * y4[1, idxL] + (wzR * z4[1, idxR] + wzL * z4[1, idxL]))
-        jac = fma(wyR, y4[3, idxR], wyL * y4[3, idxL] + (wzR * z4[3, idxR] + wzL * z4[3, idxL]))
+        b_val = _series_value(weights, y4[1, idxL], y4[1, idxR], z4[1, idxL], z4[1, idxR])
+        jac = _series_value(weights, y4[3, idxL], y4[3, idxR], z4[3, idxL], z4[3, idxR])
     end
     return b_val, jac
 end
@@ -2407,26 +2413,11 @@ function _eval_fourier_batch!(
 end
 
 """
-`B(θ)` used for the parallel-velocity factor: `nothing` reuses the already-sampled `B_val`
-(the native fast path, where `tspl` column 1 is the `B_vpar` spline), otherwise evaluate
-the supplied callback/spline.
+Evaluate the bounce-point field for the parallel-velocity factor. Only callers
+without a separate field use the value from the multi-channel interpolant.
 """
 @inline _vpar_B(::Nothing, B_val::Float64, ::Float64) = B_val
 @inline _vpar_B(B_vpar, ::Float64, θmod::Float64) = B_vpar(θmod)
-
-"""
-Whether `tspl` column 1 is exactly the native `B_vpar` spline, so `v_par` can reuse the
-already-evaluated `B_val` instead of evaluating a duplicate spline.
-"""
-function _tspl_matches_bvpar(tspl, B_vpar)
-    tspl isa FastInterpolations.CubicSeriesInterpolant || return false
-    B_vpar isa FastInterpolations.CubicInterpolant || return false
-    tspl.cache.x == B_vpar.cache.x || return false
-    tspl.bc_for_solve == B_vpar.bc || return false
-    size(tspl.y, 1) == length(B_vpar.y) || return false
-    return @view(tspl.y[:, 1]) == B_vpar.y
-end
-
 
 """
     _bounce_samples!(...old signature with B_vpar and do_matrices...)
@@ -2446,11 +2437,10 @@ function _bounce_samples!(
     contig_mfac = !isempty(mfac) &&
                   all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
     # The numerator B_val stays tspl_f[1]; only v_par may come from B_vpar.
-    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
     return _bounce_samples!(fsi_wb, jvtheta, wmu_mt, wen_mt,
         tdt_pts, tdt_wts, lmda, n, q, bo, tspl, chi1,
         mfac, dbob_m_f, divx_m_f, divxfac, has_perturbation, contig_mfac, mpert, scr,
-        vpar_source)
+        B_vpar)
 end
 
 """
@@ -2508,8 +2498,8 @@ function _bounce_samples!(
 
         B_val, dBdpsi, jac, djdpsi = _eval_tspl_4ch_or_fallback(tspl_fast, tspl, tspl_f, θmod, tspl_hint)
 
-        # v_par from B_vpar (the bounce-point spline), unless this tspl is that same spline,
-        # in which case the sampled B_val already is B_vpar(θmod). B_val itself is untouched.
+        # Use the bounce-point spline in the denominator even when the field knots agree.
+        # A different cubic evaluation order can perturb a nearly zero parallel velocity.
         vpar = 1.0 - lmda_over_bo * _vpar_B(vpar_source, B_val, θmod)
 
         if vpar <= 0
@@ -2608,10 +2598,9 @@ function _compute_jvtheta_from_orbit!(
     has_perturbation || return nothing
     is_contig_mfac = !isempty(mfac) &&
                      all(i -> mfac[i] == mfac[1] + i - 1, eachindex(mfac))
-    vpar_source = _tspl_matches_bvpar(tspl, B_vpar) ? nothing : B_vpar
     tspl_fast = _prepare_tspl_4ch!(scr, tspl)
     return _compute_jvtheta_from_orbit_core!(
-        jvtheta, orbit, n, q, bo, tspl, vpar_source, tspl_fast,
+        jvtheta, orbit, n, q, bo, tspl, B_vpar, tspl_fast,
         mfac, dbob_m_f, divx_m_f, divxfac, is_contig_mfac, mpert, scr)
 end
 
@@ -2800,8 +2789,8 @@ function _bounce_samples!(
 
         B_val, dBdpsi, jac, djdpsi = _eval_tspl_4ch_or_fallback(tspl_fast, tspl, tspl_f, θmod, tspl_hint)
 
-        # v_par from B_vpar (the bounce-point spline), unless this tspl is that same spline,
-        # in which case the sampled B_val already is B_vpar(θmod). B_val itself is untouched.
+        # Use the bounce-point spline in the denominator even when the field knots agree.
+        # A different cubic evaluation order can perturb a nearly zero parallel velocity.
         vpar = 1.0 - lmda_over_bo * _vpar_B(vpar_source, B_val, θmod)
 
         if vpar <= 0

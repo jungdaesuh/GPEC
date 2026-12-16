@@ -347,6 +347,29 @@ include("display_check.jl")
     @testset "atomic single-handle HDF5 output in main_from_inputs" begin
         GPEC = GeneralizedPerturbedEquilibrium
 
+        @testset "directory destinations and failed renames preserve existing data" begin
+            mktempdir() do dir
+                _stage_deck(dir, template; extra_sections=Dict("Run" => Dict("output_file" => "results")))
+                destination = mkdir(joinpath(dir, "results"))
+                marker = joinpath(destination, "marker")
+                write(marker, "preserve me")
+                @test_throws ArgumentError GPEC.main([dir])
+                @test read(marker, String) == "preserve me"
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+
+                # A directory could appear after validation, while the calculation is running.
+                staged = joinpath(dir, "staged")
+                write(staged, "new output")
+                @test_throws Base.IOError GPEC._publish_file(staged, destination)
+                @test read(marker, String) == "preserve me"
+                @test_throws Base.IOError GPEC._publish_file(joinpath(dir, "missing"), marker)
+                @test read(marker, String) == "preserve me"
+                GPEC._publish_file(staged, marker)
+                @test read(marker, String) == "new output"
+                @test !ispath(staged)
+            end
+        end
+
         @testset "ffs === nothing writes no file and preserves existing output" begin
             mktempdir() do dir
                 inputs = TOML.parsefile(joinpath(template, "gpec.toml"))
@@ -415,6 +438,7 @@ include("display_check.jl")
                     joinpath(dir, "forcing.dat"))
 
                 out_path = joinpath(dir, "gpec.h5")
+                write(out_path, "old output")
                 logger = Test.TestLogger()
                 ret = Logging.with_logger(logger) do
                     GPEC.main([dir])

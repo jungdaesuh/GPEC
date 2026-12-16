@@ -21,7 +21,11 @@ function build_response_operators!(resp::PlasmaResponse; verbose::Bool=false)
         # Surface inductance L from vacuum surface-current matrix at psilim, block-diagonal in n.
         surface_inductance = calc_surface_inductance(equil, ffs.psilim, ffs.control.mtheta_vacuum, ffs.mlow:ffs.mhigh, ffs.nlow:ffs.nhigh)
         L_lu = lu(surface_inductance)
-        permeability = plasma_inductance / L_lu
+        # Canonical right solve Λ·L⁻¹ via `calc_permeability` (`Λ / L`, Fortran gpresp_permeab).
+        # `Λ / L` pivots on `L'` rather than reusing `lu(L)`; on ill-conditioned multi-n decks the
+        # two paths differ near 1e-10 on `Jxi_zeta`, whereas `reluctance` is insensitive to that
+        # rounding difference and reuses `L_lu` directly.
+        permeability = calc_permeability(plasma_inductance, surface_inductance)
 
         # Reluctance ϱ = L⁻¹·(Λ† − L)·L⁻¹ (Fortran gpresp_reluct); Λ is not Hermitian (its anti-Hermitian part is the torque response).
         reluctance = L_lu \ ((plasma_inductance' - surface_inductance) / L_lu)

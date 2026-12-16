@@ -231,7 +231,7 @@ function _r23_initdt(
 end
 
 """
-    _lar_rosenbrock23_solve(rhs, u0, tspan, p; reltol, abstol, dt=nothing, dtmin=0.0, maxiters=100_000)
+    _lar_rosenbrock23_solve(rhs, u0, tspan, p; reltol, abstol, dt=nothing, dtmin=0.0, maxiters=1_000_000)
 
 Integrate a 5-variable ODE system forward across `tspan = (t0, tf)` using Shampine's L-stable
 Rosenbrock-W 2(3) method with finite-difference Jacobians and PI step-size control, returning
@@ -246,7 +246,7 @@ function _lar_rosenbrock23_solve(
     abstol::Float64,
     dt::Union{Nothing,Float64}=nothing,
     dtmin::Float64=0.0,
-    maxiters::Int=100_000
+    maxiters::Int=1_000_000
 ) where {F}
     t0, tf = tspan
     ts = Float64[t0]
@@ -353,8 +353,9 @@ function _lar_rosenbrock23_solve(
         k1 = (luW \ (f0 + dtγ * dT)) * neginvdtγ
         t_mid = t + h / 2.0
         f1 = rhs(u + (h / 2.0) * k1, p, t_mid)
-        k2 = (luW \ (f1 - k1)) * neginvdtγ + k1
-        u_new = u + h * k2
+        # Match the two fused Rosenbrock23 updates before interpolation of the radial profiles.
+        k2 = fma.(luW \ (f1 - k1), neginvdtγ, k1)
+        u_new = fma.(h, k2, u)
         t_end = next_step_tstop ? tf : t + h
         f2 = rhs(u_new, p, t_end)
         k3 = (luW \ (f2 - _R23_C32 * (k2 - f1) - 2.0 * (k1 - f0) + h * dT)) * neginvdtγ

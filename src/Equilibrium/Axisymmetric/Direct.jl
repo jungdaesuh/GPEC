@@ -620,8 +620,27 @@ const _VERN9_INV_QMAX_FIRST = 1e-4
 const _VERN9_QOLDINIT = 1e-4
 const _VERN9_MAXITERS = 1_000_000
 
-# FastPower.fastpower-equivalent approximate x^y matching OrdinaryDiffEqCore.PIController.
-@inline function _direct_fastlog2(x::Float32)::Float32
+# FastPower 1.5.1 `fastlog2`/`fastpower` equivalents matching OrdinaryDiffEqCore.PIController.
+# FastPower uses `muladd` (never `fma`), so the active LLVM target decides contraction here too.
+@inline function _direct_fastlog2(x::Float32, ::Union{Val{0},Val{false}})::Float32
+    a = 0.338953f0
+    b = 1.8596461f0
+    c = 0.523692f0
+    ux1i = reinterpret(UInt32, x)
+    expo = Int32((ux1i & 0x7F800000) >> 23)
+    if iszero(ux1i & 0x00400000)
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f800000
+        expo -= 0x7f
+    else
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f000000
+        expo -= 0x7e
+    end
+    signif = reinterpret(Float32, ux2i)
+    quot = (signif * a + b) / (signif + c)
+    return (signif - 1.0f0) * quot + Float32(expo)
+end
+
+@inline function _direct_fastlog2(x::Float32, ::Val)::Float32
     a = 0.338953f0
     b = 1.8596461f0
     c = 0.523692f0
@@ -639,19 +658,24 @@ const _VERN9_MAXITERS = 1_000_000
     return fma(signif - 1.0f0, quot, Float32(expo))
 end
 
-@inline function _direct_fastpower(x::Float64, y::Float64)::Float64
+@inline _direct_fastlog2(x::Float32)::Float32 =
+    _vern9_jit_fma() ? _direct_fastlog2(x, Val(true)) : _direct_fastlog2(x, Val(false))
+
+@inline function _direct_fastpower(x::Float64, y::Float64, fma_mode::Val)::Float64
     if iszero(x)
         return 0.0
     elseif x < 0.0 || !isfinite(x) || !isfinite(y)
         return x^y
     else
-        xf = convert(Float32, x)
-        if !isfinite(xf) || xf < floatmin(Float32)
-            return x^y
-        end
-        return convert(Float64, @fastmath exp2(convert(Float32, y) * _direct_fastlog2(xf)))
+        # Mirror FastPower.fastpower exactly, including its Float32-subnormal `fastlog2` path;
+        # a `floatmin` fallback here changes PI step sizes when the residual underflows.
+        lg = _direct_fastlog2(convert(Float32, x), fma_mode)
+        return convert(Float64, @fastmath exp2(convert(Float32, y) * lg))
     end
 end
+
+@inline _direct_fastpower(x::Float64, y::Float64)::Float64 =
+    _vern9_jit_fma() ? _direct_fastpower(x, y, Val(true)) : _direct_fastpower(x, y, Val(false))
 
 @inline function _sv4_fma(a::Float64, k::SVector{4,Float64}, acc::SVector{4,Float64})::SVector{4,Float64}
     return SVector{4,Float64}(
@@ -662,35 +686,255 @@ end
     )
 end
 
-@inline _v9_fma_tail(acc::SVector{4,Float64}, ::Tuple{}, ::Tuple{}) = acc
+@inline _sv4_acc(::Val{0}, a::Float64, k::SVector{4,Float64}, acc::SVector{4,Float64})::SVector{4,Float64} =
+    a * k + acc
+@inline _sv4_acc(::Val, a::Float64, k::SVector{4,Float64}, acc::SVector{4,Float64})::SVector{4,Float64} =
+    _sv4_fma(a, k, acc)
+
+@inline _v9_scalar_muladd(::Val{0}, a::Float64, b::Float64, c::Float64)::Float64 = a * b + c
+@inline _v9_scalar_muladd(::Val, a::Float64, b::Float64, c::Float64)::Float64 = fma(a, b, c)
+
+@inline _v9_stage_time(::Val{false}, c::Float64, h::Float64, t::Float64)::Float64 = c * h + t
+@inline _v9_stage_time(::Val{true}, c::Float64, h::Float64, t::Float64)::Float64 = fma(c, h, t)
+
+@inline _v9_eest(::Val{0}, r1::Float64, r2::Float64, r3::Float64, r4::Float64)::Float64 =
+    sqrt((((r1 * r1 + r2 * r2) + r3 * r3) + r4 * r4) * 0.25)
+@inline _v9_eest(::Val, r1::Float64, r2::Float64, r3::Float64, r4::Float64)::Float64 =
+    sqrt(fma(r4, r4, fma(r3, r3, fma(r2, r2, r1 * r1))) * 0.25)
+
+# Two independent one-time runtime probes (both reset to `-1` in `Equilibrium.__init__()`):
+# 1. `_vern9_jit_fma()`: probes active runtime-JIT scalar `muladd` contraction (tagged by
+#    `(cpu_target, Sys.CPU_NAME)`), matching runtime-JIT stage times `t + c_i * dt` in
+#    `OrdinaryDiffEqVerner.perform_step!` / `_ode_addsteps!`.
+# 2. `_vern9_pair2_mode()`: runs a single step of the actually loaded `OrdinaryDiffEqVerner.Vern9()`
+#    at `t0 = 0.0` (where stage times are independent of `t_fma`) and matches `integ.cache.utilde`
+#    against `Val(0)`/`Val(1)`/`Val(2)`, accurately capturing `FastBroadcast`'s loaded pkgimage
+#    contraction even when `-Cgeneric` pkgimages run on a native FMA host.
+const _VERN9_PAIR2_PROBE_ARGS = Ref((1.0 + 2.0^-27, 1.0 + 2.0^-26, -(1.0 + 2.0^-28), 1.0 + 2.0^-25))
+@noinline _probe_vern9_jit_muladd(::Val, a1::Float64, x1::Float64, a2::Float64, x2::Float64) =
+    muladd(a2, x2, a1 * x1)
+const _VERN9_JIT_FMA = Threads.Atomic{Int8}(Int8(-1))
+const _VERN9_PAIR2_MODE = Threads.Atomic{Int8}(Int8(-1))
+const _VERN9_PROBE_LOCK = ReentrantLock()
+
+function _vern9_probe_rhs!(du::Vector{Float64}, u::Vector{Float64}, p, t::Float64)
+    @inbounds begin
+        du[1] = 1.0 + 0.3 * u[2] + 0.1 * t
+        du[2] = -0.7 * u[1] + 0.2 * u[3] + 0.05 * t
+        du[3] = 0.5 * u[4] - 0.2 * u[2]
+        du[4] = -0.4 * u[3] + 0.6 * u[1]
+    end
+    return nothing
+end
+
+@inline function _vern9_probe_rhs_sv(u::SVector{4,Float64}, ::Nothing, t::Float64)::SVector{4,Float64}
+    return SVector{4,Float64}(
+        1.0 + 0.3 * u[2] + 0.1 * t,
+        -0.7 * u[1] + 0.2 * u[3] + 0.05 * t,
+        0.5 * u[4] - 0.2 * u[2],
+        -0.4 * u[3] + 0.6 * u[1]
+    )
+end
+
+@noinline function _detect_vern9_jit_pair2_mode()::Int8
+    lock(_VERN9_PROBE_LOCK)
+    try
+        m = _VERN9_JIT_FMA[]
+        m >= Int8(0) && return m
+        p = Base.JLOptions().cpu_target
+        tgt = p == C_NULL ? "" : unsafe_string(p)
+        tag = Val(Symbol(tgt, ":", Sys.CPU_NAME))
+        a1, x1, a2, x2 = _VERN9_PAIR2_PROBE_ARGS[]
+        v = _probe_vern9_jit_muladd(tag, a1, x1, a2, x2)
+        m = v === fma(a1, x1, a2 * x2) ? Int8(1) :
+            v === fma(a2, x2, a1 * x1) ? Int8(2) : Int8(0)
+        _VERN9_JIT_FMA[] = m
+        return m
+    finally
+        unlock(_VERN9_PROBE_LOCK)
+    end
+end
+
+@inline function _vern9_jit_pair2_mode()::Int8
+    m = _VERN9_JIT_FMA[]
+    return m >= Int8(0) ? m : _detect_vern9_jit_pair2_mode()
+end
+
+@inline _vern9_jit_fma()::Bool = _vern9_jit_pair2_mode() != Int8(0)
+
+@noinline function _detect_vern9_pair2_mode()::Int8
+    lock(_VERN9_PROBE_LOCK)
+    try
+        m = _VERN9_PAIR2_MODE[]
+        m >= Int8(0) && return m
+        u0 = Float64[0.1, -0.2, 0.3, -0.4]
+        h = 0.05
+        integ = init(ODEProblem(_vern9_probe_rhs!, copy(u0), (0.0, 1.0)), Vern9();
+            adaptive=true, reltol=1e-7, abstol=1e-10, dt=h, dense=false)
+        OrdinaryDiffEqVerner.step!(integ)
+        ut_ref = integ.cache.utilde
+        u0s = SVector{4,Float64}(u0[1], u0[2], u0[3], u0[4])
+        k1s = _vern9_probe_rhs_sv(u0s, nothing, 0.0)
+        _, ut0 = _direct_vern9_step_stages(_vern9_probe_rhs_sv, u0s, 0.0, h, nothing, k1s, Val(0), Val(false))
+        _, ut1 = _direct_vern9_step_stages(_vern9_probe_rhs_sv, u0s, 0.0, h, nothing, k1s, Val(1), Val(false))
+        _, ut2 = _direct_vern9_step_stages(_vern9_probe_rhs_sv, u0s, 0.0, h, nothing, k1s, Val(2), Val(false))
+        d0 = max(abs(ut0[1] - ut_ref[1]), abs(ut0[2] - ut_ref[2]), abs(ut0[3] - ut_ref[3]), abs(ut0[4] - ut_ref[4]))
+        d1 = max(abs(ut1[1] - ut_ref[1]), abs(ut1[2] - ut_ref[2]), abs(ut1[3] - ut_ref[3]), abs(ut1[4] - ut_ref[4]))
+        d2 = max(abs(ut2[1] - ut_ref[1]), abs(ut2[2] - ut_ref[2]), abs(ut2[3] - ut_ref[3]), abs(ut2[4] - ut_ref[4]))
+        m = (d0 <= d1 && d0 <= d2) ? Int8(0) :
+            (d1 <= d2) ? Int8(1) : Int8(2)
+        _VERN9_PAIR2_MODE[] = m
+        return m
+    finally
+        unlock(_VERN9_PROBE_LOCK)
+    end
+end
+
+@inline function _vern9_pair2_mode()::Int8
+    m = _VERN9_PAIR2_MODE[]
+    return m >= Int8(0) ? m : _detect_vern9_pair2_mode()
+end
+
+@inline _sv4_pair2(::Val{1}, a1::Float64, k1::SVector{4,Float64}, a2::Float64, k2::SVector{4,Float64})::SVector{4,Float64} =
+    _sv4_fma(a1, k1, a2 * k2)
+@inline _sv4_pair2(::Val{2}, a1::Float64, k1::SVector{4,Float64}, a2::Float64, k2::SVector{4,Float64})::SVector{4,Float64} =
+    _sv4_fma(a2, k2, a1 * k1)
+@inline _sv4_pair2(::Val{0}, a1::Float64, k1::SVector{4,Float64}, a2::Float64, k2::SVector{4,Float64})::SVector{4,Float64} =
+    a1 * k1 + a2 * k2
+
+@inline _v9_fma_tail(::Val, acc::SVector{4,Float64}, ::Tuple{}, ::Tuple{}) = acc
 @inline function _v9_fma_tail(
+    pair_mode::Val{M},
     acc::SVector{4,Float64},
     a::Tuple{Float64,Vararg{Float64}},
     k::Tuple{SVector{4,Float64},Vararg{SVector{4,Float64}}}
-)
-    return _v9_fma_tail(_sv4_fma(a[1], k[1], acc), Base.tail(a), Base.tail(k))
+) where {M}
+    return _v9_fma_tail(pair_mode, _sv4_acc(pair_mode, a[1], k[1], acc), Base.tail(a), Base.tail(k))
 end
 
-# Exact left-to-right deterministic FMA fold matching MuladdMacro.@muladd on Vern9 stage sums.
-@inline function _v9_lincomb(a::NTuple{N,Float64}, k::NTuple{N,SVector{4,Float64}})::SVector{4,Float64} where {N}
-    return _v9_fma_tail(a[1] * k[1], Base.tail(a), Base.tail(k))
+# Exact left-to-right fold matching MuladdMacro.@muladd on Vern9 stage sums: the initial
+# 2-term seed uses compile-time-specialized `_sv4_pair2(::Val{M}, ...)`, while every
+# remaining term uses `_sv4_acc(::Val{M}, ...)` (`fma` on FMA targets, unfused on `Val(0)`).
+@inline _v9_lincomb(::Val, a::Tuple{Float64}, k::Tuple{SVector{4,Float64}})::SVector{4,Float64} = a[1] * k[1]
+@inline function _v9_lincomb(pair_mode::Val{M}, a::NTuple{N,Float64}, k::NTuple{N,SVector{4,Float64}})::SVector{4,Float64} where {M,N}
+    return _v9_fma_tail(pair_mode, _sv4_pair2(pair_mode, a[1], k[1], a[2], k[2]), Base.tail(Base.tail(a)), Base.tail(Base.tail(k)))
+end
+
+@inline function _direct_vern9_step_stages(
+    rhs::F,
+    u::SVector{4,Float64}, t::Float64, h::Float64, p, k1::SVector{4,Float64},
+    pair_mode::Val{M}, t_fma::Val{TF}
+) where {F,M,TF}
+    _, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13 = _VERN9_C
+    a = h * _VERN9_A0201
+    # Upstream computes `a = dt * a0201` (with `a0201 === c1`) before `@muladd t + c1 * dt`,
+    # so LLVM CSEs `c1 * dt` with `a` and evaluates stage-2 time as `t + a` (unfused) across
+    # LLVM 16/20, native, `-Cgeneric`, and mixed pkgimage runs; stages `k3..k14` have no
+    # precomputed product and contract via `_v9_stage_time(t_fma, c_i, h, t)`. Stage vector
+    # sums run through `FastBroadcast.@..` in the loaded pkgimage (`pair_mode`).
+    k2 = rhs(_sv4_acc(pair_mode, a, k1, u), p, t + a)
+    k3 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A03, (k1, k2)), u), p, _v9_stage_time(t_fma, c2, h, t))
+    k4 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A04, (k1, k3)), u), p, _v9_stage_time(t_fma, c3, h, t))
+    k5 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A05, (k1, k3, k4)), u), p, _v9_stage_time(t_fma, c4, h, t))
+    k6 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A06, (k1, k4, k5)), u), p, _v9_stage_time(t_fma, c5, h, t))
+    k7 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A07, (k1, k4, k5, k6)), u), p, _v9_stage_time(t_fma, c6, h, t))
+    k8 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A08, (k1, k6, k7)), u), p, _v9_stage_time(t_fma, c7, h, t))
+    k9 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A09, (k1, k6, k7, k8)), u), p, _v9_stage_time(t_fma, c8, h, t))
+    k10 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A10, (k1, k6, k7, k8, k9)), u), p, _v9_stage_time(t_fma, c9, h, t))
+    k11 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A11, (k1, k6, k7, k8, k9, k10)), u), p, _v9_stage_time(t_fma, c10, h, t))
+    k12 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A12, (k1, k6, k7, k8, k9, k10, k11)), u), p, _v9_stage_time(t_fma, c11, h, t))
+    k13 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A13, (k1, k6, k7, k8, k9, k10, k11, k12)), u), p, _v9_stage_time(t_fma, c12, h, t))
+    k14 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A14, (k1, k6, k7, k8, k9, k10, k11, k12, k13)), u), p, _v9_stage_time(t_fma, c13, h, t))
+    t_end = t + h
+    k15 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A15, (k1, k6, k7, k8, k9, k10, k11, k12, k13, k14)), u), p, t_end)
+    k16 = rhs(_sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_A16, (k1, k6, k7, k8, k9, k10, k11, k12, k13)), u), p, t_end)
+
+    u_new = _sv4_acc(pair_mode, h, _v9_lincomb(pair_mode, _VERN9_B, (k1, k8, k9, k10, k11, k12, k13, k14, k15)), u)
+    utilde = h * _v9_lincomb(pair_mode, _VERN9_BTILDE, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k16))
+    return u_new, utilde, k8, k9, k10, k11, k12, k13, k14, k15
+end
+
+@inline function _direct_vern9_step_stages(
+    rhs::F,
+    u::SVector{4,Float64}, t::Float64, h::Float64, p, k1::SVector{4,Float64},
+    pair_mode::Val{M}
+) where {F,M}
+    t_fma = pair_mode === Val(0) ? Val(false) : Val(true)
+    return _direct_vern9_step_stages(rhs, u, t, h, p, k1, pair_mode, t_fma)
+end
+
+"""
+    _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1[, pair_mode::Val[, t_fma::Val]]) -> (u_new, utilde)
+
+Compute one proposed Verner-9(8) step (stages `k2..k16`, candidate state `u_new`, embedded
+difference `utilde`) and store the dense stages `(k1, k8..k15)` for `step` in `k_main`.
+"""
+function _direct_vern9_step!(
+    k_main::Array{Float64,3}, step::Int, rhs::F,
+    u::SVector{4,Float64}, t::Float64, h::Float64, p, k1::SVector{4,Float64},
+    pair_mode::Val{M}, t_fma::Val{TF}
+) where {F,M,TF}
+    u_new, utilde, k8, k9, k10, k11, k12, k13, k14, k15 = _direct_vern9_step_stages(rhs, u, t, h, p, k1, pair_mode, t_fma)
+    _vern9_store_stage!(k_main, 1, step, k1)
+    _vern9_store_stage!(k_main, 2, step, k8)
+    _vern9_store_stage!(k_main, 3, step, k9)
+    _vern9_store_stage!(k_main, 4, step, k10)
+    _vern9_store_stage!(k_main, 5, step, k11)
+    _vern9_store_stage!(k_main, 6, step, k12)
+    _vern9_store_stage!(k_main, 7, step, k13)
+    _vern9_store_stage!(k_main, 8, step, k14)
+    _vern9_store_stage!(k_main, 9, step, k15)
+    return u_new, utilde
+end
+
+function _direct_vern9_step!(
+    k_main::Array{Float64,3}, step::Int, rhs::F,
+    u::SVector{4,Float64}, t::Float64, h::Float64, p, k1::SVector{4,Float64},
+    pair_mode::Val{M}
+) where {F,M}
+    t_fma = pair_mode === Val(0) ? Val(false) : Val(true)
+    return _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1, pair_mode, t_fma)
+end
+
+function _direct_vern9_step!(
+    k_main::Array{Float64,3}, step::Int, rhs::F,
+    u::SVector{4,Float64}, t::Float64, h::Float64, p, k1::SVector{4,Float64}
+) where {F}
+    m = _vern9_pair2_mode()
+    if _vern9_jit_fma()
+        if m == Int8(1)
+            return _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1, Val(1), Val(true))
+        elseif m == Int8(2)
+            return _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1, Val(2), Val(true))
+        else
+            return _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1, Val(0), Val(true))
+        end
+    else
+        if m == Int8(1)
+            return _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1, Val(1), Val(false))
+        elseif m == Int8(2)
+            return _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1, Val(2), Val(false))
+        else
+            return _direct_vern9_step!(k_main, step, rhs, u, t, h, p, k1, Val(0), Val(false))
+        end
+    end
 end
 
 @inline function _v9_evalpoly8(x::Float64, c1::Float64, c2::Float64, c3::Float64, c4::Float64,
     c5::Float64, c6::Float64, c7::Float64, c8::Float64)::Float64
-    return fma(x, fma(x, fma(x, fma(x, fma(x, fma(x, fma(x, c8, c7), c6), c5), c4), c3), c2), c1)
+    return muladd(x, muladd(x, muladd(x, muladd(x, muladd(x, muladd(x, muladd(x, c8, c7), c6), c5), c4), c3), c2), c1)
 end
 
 @inline function _v9_evalpoly9(x::Float64, c1::Float64, c2::Float64, c3::Float64, c4::Float64,
     c5::Float64, c6::Float64, c7::Float64, c8::Float64, c9::Float64)::Float64
-    return fma(x, _v9_evalpoly8(x, c2, c3, c4, c5, c6, c7, c8, c9), c1)
+    return muladd(x, _v9_evalpoly8(x, c2, c3, c4, c5, c6, c7, c8, c9), c1)
 end
 
 # Verner-9's order-9 monomial dense basis has alternating coefficients up to ~15,000, creating a
 # ~1e-12 Float64 Horner cancellation band near Θ = 1 where even 1-ULP shifts in Roots.Brent amplify
 # through rzphi_jac / eqfun_metric1 / auto_psi_grid past 1e-10. Dispatch dense evaluation to
 # OrdinaryDiffEqVerner._ode_interpolant! with per-worker buffers when its signature is present for
-# bit-exact E2E parity, falling back to the self-contained FMA evaluator (_vern9_interp_*) otherwise.
+# bit-exact E2E parity, falling back to the self-contained muladd evaluator (_vern9_interp_*) otherwise.
 const _VERN9_ODE_MOD = parentmodule(typeof(Vern9()))
 const _VERN9_ODE_CACHE = let m = _VERN9_ODE_MOD
     if isdefined(m, :Vern9ConstantCache)
@@ -847,9 +1091,11 @@ end
     _direct_vern9_solve!(trace, rhs, u0, tspan, p; reltol, abstol, dt, dtmin=0.0, maxiters=_VERN9_MAXITERS, refine=_direct_vern9_no_refine) -> trace
 
 Self-contained zero-allocation adaptive Verner-9(8) integrator for 4-component ODE systems.
-Matches `OrdinaryDiffEqVerner.Vern9()`'s tableau, `@muladd` FMA order, RMS residual norm,
+Matches `OrdinaryDiffEqVerner.Vern9()`'s tableau, `@muladd` contraction order, RMS residual norm,
 tstop landing, and PI step-size controller while guarding `maxiters`, `dt <= dtmin`, `dt` NaN/Inf,
-and non-finite state/derivative values cleanly.
+and non-finite state/derivative values cleanly. Stage sums use the runtime-probed contraction
+mode (`_vern9_pair2_mode()`), matching the active LLVM target's `OrdinaryDiffEqVerner`
+contraction (FMA modes `1`/`2` or unfused mode `0`) bit-for-bit without version branches.
 """
 function _direct_vern9_solve!(
     trace::_DirectVern9Trace,
@@ -886,7 +1132,61 @@ function _direct_vern9_solve!(
         return trace
     end
 
-    _, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13 = _VERN9_C
+    pair_mode = _vern9_pair2_mode()
+    if _vern9_jit_fma()
+        if pair_mode == Int8(1)
+            return _direct_vern9_solve_loop!(trace, rhs, u0, t0, tf, p, reltol, abstol, dt, dtmin, maxiters, refine, Val(1), Val(true))
+        elseif pair_mode == Int8(2)
+            return _direct_vern9_solve_loop!(trace, rhs, u0, t0, tf, p, reltol, abstol, dt, dtmin, maxiters, refine, Val(2), Val(true))
+        else
+            return _direct_vern9_solve_loop!(trace, rhs, u0, t0, tf, p, reltol, abstol, dt, dtmin, maxiters, refine, Val(0), Val(true))
+        end
+    else
+        if pair_mode == Int8(1)
+            return _direct_vern9_solve_loop!(trace, rhs, u0, t0, tf, p, reltol, abstol, dt, dtmin, maxiters, refine, Val(1), Val(false))
+        elseif pair_mode == Int8(2)
+            return _direct_vern9_solve_loop!(trace, rhs, u0, t0, tf, p, reltol, abstol, dt, dtmin, maxiters, refine, Val(2), Val(false))
+        else
+            return _direct_vern9_solve_loop!(trace, rhs, u0, t0, tf, p, reltol, abstol, dt, dtmin, maxiters, refine, Val(0), Val(false))
+        end
+    end
+end
+
+function _direct_vern9_solve_loop!(
+    trace::_DirectVern9Trace,
+    rhs::F,
+    u0::SVector{4,Float64},
+    t0::Float64,
+    tf::Float64,
+    p,
+    reltol::Float64,
+    abstol::Float64,
+    dt::Float64,
+    dtmin::Float64,
+    maxiters::Int,
+    refine::R,
+    pair_mode::Val{M}
+)::_DirectVern9Trace where {F,R,M}
+    t_fma = pair_mode === Val(0) ? Val(false) : Val(true)
+    return _direct_vern9_solve_loop!(trace, rhs, u0, t0, tf, p, reltol, abstol, dt, dtmin, maxiters, refine, pair_mode, t_fma)
+end
+
+function _direct_vern9_solve_loop!(
+    trace::_DirectVern9Trace,
+    rhs::F,
+    u0::SVector{4,Float64},
+    t0::Float64,
+    tf::Float64,
+    p,
+    reltol::Float64,
+    abstol::Float64,
+    dt::Float64,
+    dtmin::Float64,
+    maxiters::Int,
+    refine::R,
+    pair_mode::Val{M},
+    t_fma::Val{TF}
+)::_DirectVern9Trace where {F,R,M,TF}
     dtmax = tf - t0
     t = t0
     u = u0
@@ -932,32 +1232,19 @@ function _direct_vern9_solve!(
             trace.retcode = :Unstable
             return trace
         end
-        a = h * _VERN9_A0201
-        k2 = rhs(_sv4_fma(a, k1, u), p, t + a)
-        k3 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A03, (k1, k2)), u), p, fma(c2, h, t))
-        k4 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A04, (k1, k3)), u), p, fma(c3, h, t))
-        k5 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A05, (k1, k3, k4)), u), p, fma(c4, h, t))
-        k6 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A06, (k1, k4, k5)), u), p, fma(c5, h, t))
-        k7 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A07, (k1, k4, k5, k6)), u), p, fma(c6, h, t))
-        k8 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A08, (k1, k6, k7)), u), p, fma(c7, h, t))
-        k9 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A09, (k1, k6, k7, k8)), u), p, fma(c8, h, t))
-        k10 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A10, (k1, k6, k7, k8, k9)), u), p, fma(c9, h, t))
-        k11 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A11, (k1, k6, k7, k8, k9, k10)), u), p, fma(c10, h, t))
-        k12 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A12, (k1, k6, k7, k8, k9, k10, k11)), u), p, fma(c11, h, t))
-        k13 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A13, (k1, k6, k7, k8, k9, k10, k11, k12)), u), p, fma(c12, h, t))
-        k14 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A14, (k1, k6, k7, k8, k9, k10, k11, k12, k13)), u), p, fma(c13, h, t))
+        u_new, utilde, k8, k9, k10, k11, k12, k13, k14, k15 =
+            _direct_vern9_step_stages(rhs, u, t, h, p, k1, pair_mode, t_fma)
         t_end = t + h
-        k15 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A15, (k1, k6, k7, k8, k9, k10, k11, k12, k13, k14)), u), p, t_end)
-        k16 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A16, (k1, k6, k7, k8, k9, k10, k11, k12, k13)), u), p, t_end)
 
-        u_new = _sv4_fma(h, _v9_lincomb(_VERN9_B, (k1, k8, k9, k10, k11, k12, k13, k14, k15)), u)
-        utilde = h * _v9_lincomb(_VERN9_BTILDE, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k16))
-
-        r1 = utilde[1] / fma(max(abs(u[1]), abs(u_new[1])), reltol, abstol)
-        r2 = utilde[2] / fma(max(abs(u[2]), abs(u_new[2])), reltol, abstol)
-        r3 = utilde[3] / fma(max(abs(u[3]), abs(u_new[3])), reltol, abstol)
-        r4 = utilde[4] / fma(max(abs(u[4]), abs(u_new[4])), reltol, abstol)
-        EEst = sqrt((r1 * r1 + r2 * r2 + r3 * r3 + r4 * r4) * 0.25)
+        # Match DiffEqBase.calculate_residuals + ODE_DEFAULT_NORM(::Vector{Float64}): plain
+        # elementwise quotient and left-to-right sum-of-squares without reassociation (contracted
+        # FMA on FMA targets because `ODE_DEFAULT_NORM` lowers to contracted FMA on Julia 1.11,
+        # verified 0/10,000 mismatches vs 1,227 with `muladd`; unfused on `Val(0)`).
+        r1 = utilde[1] / _v9_scalar_muladd(pair_mode, max(abs(u[1]), abs(u_new[1])), reltol, abstol)
+        r2 = utilde[2] / _v9_scalar_muladd(pair_mode, max(abs(u[2]), abs(u_new[2])), reltol, abstol)
+        r3 = utilde[3] / _v9_scalar_muladd(pair_mode, max(abs(u[3]), abs(u_new[3])), reltol, abstol)
+        r4 = utilde[4] / _v9_scalar_muladd(pair_mode, max(abs(u[4]), abs(u_new[4])), reltol, abstol)
+        EEst = _v9_eest(pair_mode, r1, r2, r3, r4)
 
         if !all(isfinite, u_new) || !isfinite(EEst)
             accept_step = false
@@ -968,8 +1255,10 @@ function _direct_vern9_solve!(
             q = if iszero(EEst)
                 inv_qmax
             else
-                q11 = _direct_fastpower(EEst, _VERN9_BETA1)
-                q_div = q11 / (_direct_fastpower(qold, _VERN9_BETA2) * _VERN9_GAMMA)
+                q11 = _direct_fastpower(EEst, _VERN9_BETA1, t_fma)
+                # OrdinaryDiffEqCore.PIController lowers `(q11 / qold^β2) / γ` under `@fastmath`
+                # to `q11 / (qold^β2 * γ)` on both LLVM 16 and LLVM 20.
+                q_div = q11 / (_direct_fastpower(qold, _VERN9_BETA2, t_fma) * _VERN9_GAMMA)
                 max(inv_qmax, min(_VERN9_INV_QMIN, q_div))
             end
 
@@ -1009,7 +1298,7 @@ function _direct_vern9_solve!(
             next_step_tstop && break
         else
             accept_step = false
-            q11 = _direct_fastpower(EEst, _VERN9_BETA1)
+            q11 = _direct_fastpower(EEst, _VERN9_BETA1, t_fma)
             dt = h / min(_VERN9_INV_QMIN, q11 / _VERN9_GAMMA)
         end
     end
@@ -1021,6 +1310,23 @@ end
 # Lazily compute the 10 extra stages (k17..k26) for step `lo` into `trace.k_extra` (zero heap allocations).
 function _vern9_materialize_extra!(trace::_DirectVern9Trace, lo::Int, rhs::F, p) where {F}
     trace.extra_step == lo && return nothing
+    # Upstream `_ode_addsteps!` JIT-compiles on the active host target for GPEC's RHS/param types.
+    jit_mode = _vern9_jit_pair2_mode()
+    if jit_mode == Int8(0)
+        return _vern9_materialize_extra_mode!(trace, lo, rhs, p, Val(0), Val(false))
+    elseif _vern9_pair2_mode() == Int8(0) && jit_mode == Int8(1)
+        return _vern9_materialize_extra_mode!(trace, lo, rhs, p, Val(1), Val(true))
+    else
+        return _vern9_materialize_extra_mode!(trace, lo, rhs, p, Val(2), Val(true))
+    end
+end
+
+function _vern9_materialize_extra_mode!(trace::_DirectVern9Trace, lo::Int, rhs::F, p, extra_mode::Val{M}) where {F,M}
+    t_fma = extra_mode === Val(0) ? Val(false) : Val(true)
+    return _vern9_materialize_extra_mode!(trace, lo, rhs, p, extra_mode, t_fma)
+end
+
+function _vern9_materialize_extra_mode!(trace::_DirectVern9Trace, lo::Int, rhs::F, p, extra_mode::Val{M}, t_fma::Val{TF}) where {F,M,TF}
     @inbounds begin
         t0 = trace.ts[lo]
         h = trace.ts[lo + 1] - t0
@@ -1038,17 +1344,17 @@ function _vern9_materialize_extra!(trace::_DirectVern9Trace, lo::Int, rhs::F, p)
     k15 = _vern9_load_stage(k_main, 9, lo)
     c17, c18, c19, c20, c21, c22, c23, c24, c25, c26 = _VERN9_C_EXTRA
 
-    k17 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A17, (k1, k8, k9, k10, k11, k12, k13, k14, k15)), y0), p, fma(c17, h, t0))
-    k18 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A18, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17)), y0), p, fma(c18, h, t0))
-    k19 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A19, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18)), y0), p, fma(c19, h, t0))
-    k20 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A20, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19)), y0), p, fma(c20, h, t0))
-    k21 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A21, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19, k20)), y0), p, fma(c21, h, t0))
+    k17 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A17, (k1, k8, k9, k10, k11, k12, k13, k14, k15)), y0), p, _v9_stage_time(t_fma, c17, h, t0))
+    k18 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A18, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17)), y0), p, _v9_stage_time(t_fma, c18, h, t0))
+    k19 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A19, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18)), y0), p, _v9_stage_time(t_fma, c19, h, t0))
+    k20 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A20, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19)), y0), p, _v9_stage_time(t_fma, c20, h, t0))
+    k21 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A21, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19, k20)), y0), p, _v9_stage_time(t_fma, c21, h, t0))
     ks14 = (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19, k20, k21)
-    k22 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A22, ks14), y0), p, fma(c22, h, t0))
-    k23 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A23, ks14), y0), p, fma(c23, h, t0))
-    k24 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A24, ks14), y0), p, fma(c24, h, t0))
-    k25 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A25, ks14), y0), p, fma(c25, h, t0))
-    k26 = rhs(_sv4_fma(h, _v9_lincomb(_VERN9_A26, ks14), y0), p, fma(c26, h, t0))
+    k22 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A22, ks14), y0), p, _v9_stage_time(t_fma, c22, h, t0))
+    k23 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A23, ks14), y0), p, _v9_stage_time(t_fma, c23, h, t0))
+    k24 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A24, ks14), y0), p, _v9_stage_time(t_fma, c24, h, t0))
+    k25 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A25, ks14), y0), p, _v9_stage_time(t_fma, c25, h, t0))
+    k26 = rhs(_sv4_acc(extra_mode, h, _v9_lincomb(extra_mode, _VERN9_A26, ks14), y0), p, _v9_stage_time(t_fma, c26, h, t0))
 
     k_extra = trace.k_extra
     _vern9_store_sv4!(k_extra, 1, k17)
@@ -1087,14 +1393,14 @@ end
         acc = k_main[comp, 1, lo] * b1
         for j in 2:9
             bj = Θ2 * _v9_evalpoly8(Θ, R[1, j], R[2, j], R[3, j], R[4, j], R[5, j], R[6, j], R[7, j], R[8, j])
-            acc = fma(k_main[comp, j, lo], bj, acc)
+            acc = muladd(k_main[comp, j, lo], bj, acc)
         end
         for j in 1:10
             c = j + 9
             bj = Θ2 * _v9_evalpoly8(Θ, R[1, c], R[2, c], R[3, c], R[4, c], R[5, c], R[6, c], R[7, c], R[8, c])
-            acc = fma(k_extra[comp, j], bj, acc)
+            acc = muladd(k_extra[comp, j], bj, acc)
         end
-        return fma(h, acc, y0)
+        return muladd(h, acc, y0)
     end
 end
 
@@ -1123,25 +1429,121 @@ end
         a4 = k_main[4, 1, lo] * b1
         for j in 2:9
             bj = Θ2 * _v9_evalpoly8(Θ, R[1, j], R[2, j], R[3, j], R[4, j], R[5, j], R[6, j], R[7, j], R[8, j])
-            a1 = fma(k_main[1, j, lo], bj, a1)
-            a2 = fma(k_main[2, j, lo], bj, a2)
-            a3 = fma(k_main[3, j, lo], bj, a3)
-            a4 = fma(k_main[4, j, lo], bj, a4)
+            a1 = muladd(k_main[1, j, lo], bj, a1)
+            a2 = muladd(k_main[2, j, lo], bj, a2)
+            a3 = muladd(k_main[3, j, lo], bj, a3)
+            a4 = muladd(k_main[4, j, lo], bj, a4)
         end
         for j in 1:10
             c = j + 9
             bj = Θ2 * _v9_evalpoly8(Θ, R[1, c], R[2, c], R[3, c], R[4, c], R[5, c], R[6, c], R[7, c], R[8, c])
-            a1 = fma(k_extra[1, j], bj, a1)
-            a2 = fma(k_extra[2, j], bj, a2)
-            a3 = fma(k_extra[3, j], bj, a3)
-            a4 = fma(k_extra[4, j], bj, a4)
+            a1 = muladd(k_extra[1, j], bj, a1)
+            a2 = muladd(k_extra[2, j], bj, a2)
+            a3 = muladd(k_extra[3, j], bj, a3)
+            a4 = muladd(k_extra[4, j], bj, a4)
         end
-        return SVector{4,Float64}(fma(h, a1, y0[1]), fma(h, a2, y0[2]), fma(h, a3, y0[3]), fma(h, a4, y0[4]))
+        return SVector{4,Float64}(muladd(h, a1, y0[1]), muladd(h, a2, y0[2]), muladd(h, a3, y0[3]), muladd(h, a4, y0[4]))
     end
 end
 
+# Bit-exact float midpoint matching Roots._middle(a, b) (guaranteed <=64 Float64 bisections).
+@inline function _direct_brent_middle(a::Float64, b::Float64)::Float64
+    isinf(a) && (a = nextfloat(a))
+    isinf(b) && (b = prevfloat(b))
+    sign(a) * sign(b) < 0 && return 0.0
+    mid = (reinterpret(UInt64, abs(a)) + reinterpret(UInt64, abs(b))) >> 1
+    return sign(a + b) * reinterpret(Float64, mid)
+end
+
+# Zero-allocation scalar Brent–Dekker rootfinder avoiding `Roots.ZeroProblemIterator` heap
+# boxing on Julia 1.11. Matches `Roots.find_zero(f, (x0, x1), Roots.Brent())` bit-for-bit on
+# GPEC SFL field-line brackets (`_direct_trace_surface!` matches `Vern9` + `Roots.Brent`);
+# nearly flat non-SFL functions can stop differently within bracket tolerance.
+function _direct_brent(f::F, x0::Float64, x1::Float64)::Float64 where {F}
+    x0 == x1 && throw(ArgumentError("_direct_brent: bracket endpoints must be distinct"))
+    a0, b0 = x0 < x1 ? (x0, x1) : (x1, x0)
+    isinf(a0) && (a0 = nextfloat(a0))
+    isinf(b0) && (b0 = prevfloat(b0))
+    fa0 = f(a0)
+    fb0 = f(b0)
+    iszero(fa0) && return a0
+    iszero(fb0) && return b0
+    (isnan(fa0) || isnan(fb0)) && return isnan(fa0) ? a0 : b0
+    sign(fa0) * sign(fb0) < 0 || throw(ArgumentError("_direct_brent: interval does not bracket a root"))
+
+    # Match Roots.init_state(::Brent): b holds the endpoint with smaller |f|, a/c/d hold the other.
+    if abs(fa0) > abs(fb0)
+        b, a, fb, fa = b0, a0, fb0, fa0
+    else
+        b, a, fb, fa = a0, b0, fa0, fb0
+    end
+    c, d, fc = a, a, fa
+    mflag = true
+    xatol = eps(Float64)^3
+    xrtol = eps(Float64)
+
+    # Roots.default_tolerances(::AbstractBracketingMethod) caps at maxevals=60 (58 update steps);
+    # 64 covers every Float64 bisection step and matches Roots.Brent's bracket exit behavior.
+    for _ in 1:64
+        u_sm = abs(fa) < abs(fb) ? a : b
+        abs(b - a) <= max(xatol, 2.0 * (abs(u_sm) * xrtol)) && break
+
+        s = 0.0
+        s += a * fb * fc / (fa - fb) / (fa - fc)
+        s += b * fa * fc / (fb - fa) / (fb - fc)
+        s += c * fa * fb / (fc - fa) / (fc - fb)
+        (isnan(s) || isinf(s)) && (s = a - fa * (b - a) / (fb - fa))
+
+        u = (3.0 * a + b) / 4.0
+        v = b
+        if u > v
+            u, v = v, u
+        end
+        tol = max(xatol, max(abs(b), abs(c), abs(d)) * xrtol)
+        if !(u < s < v) ||
+           (mflag && abs(s - b) >= abs(b - c) / 2.0) ||
+           (!mflag && abs(s - b) >= abs(c - d) / 2.0) ||
+           (mflag && abs(b - c) <= tol) ||
+           (!mflag && abs(c - d) <= tol)
+            s = _direct_brent_middle(a, b)
+            mflag = true
+        else
+            mflag = false
+        end
+
+        fs = f(s)
+        iszero(fs) && return s
+        (isnan(fs) || isinf(fs)) && break
+
+        d = c
+        c, fc = b, fb
+        if sign(fa) * sign(fs) < 0
+            b, fb = s, fs
+        else
+            a, fa = s, fs
+        end
+        if abs(fa) < abs(fb)
+            a, b, fa, fb = b, a, fb, fa
+        end
+    end
+
+    iszero(fa) && return a
+    iszero(fb) && return b
+    isnan(fa) && return a
+    isnan(fb) && return b
+    if b == nextfloat(nextfloat(a))
+        cm = nextfloat(a)
+        fcm = f(cm)
+        m = min(abs(fa), abs(fb), abs(fcm))
+        abs(fcm) == m && return cm
+        abs(fa) == m && return a
+        return b
+    end
+    return abs(fa) < abs(fb) ? a : b
+end
+
 # Zero-allocation callable residual for Roots.Brent on component 4 at known step bracket `lo`
-# (self-contained FMA dense-polynomial fallback).
+# (self-contained muladd dense-polynomial fallback).
 struct _Vern9SFLResidual
     trace::_DirectVern9Trace
     lo::Int
@@ -1150,12 +1552,212 @@ end
 
 @inline (f::_Vern9SFLResidual)(t::Float64)::Float64 = _vern9_interp_comp(f.trace, f.lo, t, 4) - f.target
 
-# Copy step `lo`'s states and 19 dense stages into `ws` for zero-alloc `_ode_interpolant!` calls.
-@inline function _vern9_load_ode_ws!(ws::_DirectVern9OdeWorkspace, trace::_DirectVern9Trace, lo::Int)
+@inline function _vern9_store_vec4!(dst::Vector{Float64}, v::SVector{4,Float64})
     @inbounds begin
+        dst[1] = v[1]
+        dst[2] = v[2]
+        dst[3] = v[3]
+        dst[4] = v[4]
+    end
+    return nothing
+end
+
+# Concrete 5-arg `@muladd @..` stage-state builders matching `OrdinaryDiffEqVerner._ode_addsteps!`
+# contraction order bit-for-bit across LLVM 16 (Julia 1.11), LLVM 20 (Julia 1.13), and non-FMA
+# targets. Keeping tableau weights as module constants prevents LLVM 20 SLP from unfusing scalar
+# tails; the trailing `::Val{M}` isolates FMA (`Val(2)`) from `-Cgeneric` (`Val(0)`) pkgimage code
+# if a generic pkgimage is loaded on an FMA host, while keeping allocations strictly 0 B.
+@muladd @noinline function _v9_fb_k17!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9 = _VERN9_A17
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k18!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10 = _VERN9_A18
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k19!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 = _VERN9_A19
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k20!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12, k13 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12], kv[13]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12 = _VERN9_A20
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12 + a12 * k13)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k21!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12, k13, k14 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12], kv[13], kv[14]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13 = _VERN9_A21
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12 + a12 * k13 + a13 * k14)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k22!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12, k13, k14, k15 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12], kv[13], kv[14], kv[15]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 = _VERN9_A22
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12 + a12 * k13 + a13 * k14 + a14 * k15)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k23!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12, k13, k14, k15 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12], kv[13], kv[14], kv[15]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 = _VERN9_A23
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12 + a12 * k13 + a13 * k14 + a14 * k15)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k24!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12, k13, k14, k15 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12], kv[13], kv[14], kv[15]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 = _VERN9_A24
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12 + a12 * k13 + a13 * k14 + a14 * k15)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k25!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12, k13, k14, k15 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12], kv[13], kv[14], kv[15]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 = _VERN9_A25
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12 + a12 * k13 + a13 * k14 + a14 * k15)
+    return nothing
+end
+
+@muladd @noinline function _v9_fb_k26!(tmp::Vector{Float64}, y0::Vector{Float64}, dt::Float64, kv::Vector{Vector{Float64}}, ::Val{M}) where {M}
+    @inbounds k1, k2, k3, k4, k5, k6, k7, k8, k9, k11, k12, k13, k14, k15 = kv[1], kv[2], kv[3], kv[4], kv[5], kv[6], kv[7], kv[8], kv[9], kv[11], kv[12], kv[13], kv[14], kv[15]
+    a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 = _VERN9_A26
+    @.. broadcast = false tmp = y0 + dt * (a1 * k1 + a2 * k2 + a3 * k3 + a4 * k4 + a5 * k5 + a6 * k6 + a7 * k7 + a8 * k8 + a9 * k9 + a10 * k11 + a11 * k12 + a12 * k13 + a13 * k14 + a14 * k15)
+    return nothing
+end
+
+# Load step `lo`'s states and 9 main stages into `ws`, then materialize the 10 extra dense stages
+# (`k17..k26`) directly into `ws.k_vec[11..20]` via `_v9_fb_k17!.._v9_fb_k26!`. Uses `ws.out` as scratch.
+function _vern9_load_ode_ws_extra!(
+    ws::_DirectVern9OdeWorkspace,
+    trace::_DirectVern9Trace,
+    lo::Int,
+    rhs::F,
+    p::P
+) where {F,P}
+    ws.loaded_step == lo && return nothing
+    # Upstream `OrdinaryDiffEqVerner._ode_addsteps!` JIT-compiles for GPEC's RHS/params on the
+    # active host target. On homogeneous native FMA hosts (`pair2 != 0`), `_v9_fb_k17!..k26!`
+    # uses the precompiled native `@muladd @..` path. On `-Cgeneric` (`jit_mode == 0`) or mixed
+    # `-Cgeneric` pkgimages loaded on a native FMA host (`pair2 == 0` with `jit_mode in (1, 2)`),
+    # explicit register-only `_vern9_load_ode_ws_extra_explicit!` avoids AOT `@muladd` contraction
+    # drift while keeping allocations strictly 0 B.
+    jit_mode = _vern9_jit_pair2_mode()
+    if jit_mode == Int8(0)
+        return _vern9_load_ode_ws_extra_explicit!(ws, trace, lo, rhs, p, Val(0), Val(false))
+    elseif _vern9_pair2_mode() == Int8(0)
+        if jit_mode == Int8(1)
+            return _vern9_load_ode_ws_extra_explicit!(ws, trace, lo, rhs, p, Val(1), Val(true))
+        else
+            return _vern9_load_ode_ws_extra_explicit!(ws, trace, lo, rhs, p, Val(2), Val(true))
+        end
+    else
+        return _vern9_load_ode_ws_extra_mode!(ws, trace, lo, rhs, p, Val(2), Val(true))
+    end
+end
+
+# Explicit register-only extra-stage builder for non-FMA (`Val(0)`) and mixed `-Cgeneric`-on-FMA
+# (`Val(1)` / `Val(2)`) execution: uses explicit `fma` or unfused ops rather than `@muladd @..`,
+# making contraction order independent of AOT `-Cgeneric` pkgimage vs runtime-JIT compilation
+# while keeping allocations strictly 0 B.
+function _vern9_load_ode_ws_extra_explicit!(
+    ws::_DirectVern9OdeWorkspace,
+    trace::_DirectVern9Trace,
+    lo::Int,
+    rhs::F,
+    p::P,
+    mode::Val{M},
+    t_fma::Val{TF}
+) where {F,P,M,TF}
+    @inbounds begin
+        t = trace.ts[lo]
+        dt = trace.ts[lo + 1] - t
         u_saved = trace.u_saved
         y0 = ws.y0
         y1 = ws.y1
+        for c in 1:4
+            y0[c] = u_saved[c, lo]
+            y1[c] = u_saved[c, lo + 1]
+        end
+        y0s = SVector{4,Float64}(y0[1], y0[2], y0[3], y0[4])
+        k_vec = ws.k_vec
+        k_main = trace.k_main
+        for j in 1:9
+            kv = k_vec[j]
+            for c in 1:4
+                kv[c] = k_main[c, j, lo]
+            end
+        end
+        k1 = _vern9_load_stage(k_main, 1, lo)
+        k8 = _vern9_load_stage(k_main, 2, lo)
+        k9 = _vern9_load_stage(k_main, 3, lo)
+        k10 = _vern9_load_stage(k_main, 4, lo)
+        k11 = _vern9_load_stage(k_main, 5, lo)
+        k12 = _vern9_load_stage(k_main, 6, lo)
+        k13 = _vern9_load_stage(k_main, 7, lo)
+        k14 = _vern9_load_stage(k_main, 8, lo)
+        k15 = _vern9_load_stage(k_main, 9, lo)
+        kv11, kv12, kv13, kv14, kv15, kv16, kv17, kv18, kv19, kv20 =
+            k_vec[11], k_vec[12], k_vec[13], k_vec[14], k_vec[15], k_vec[16], k_vec[17], k_vec[18], k_vec[19], k_vec[20]
+    end
+    c17, c18, c19, c20, c21, c22, c23, c24, c25, c26 = _VERN9_C_EXTRA
+    k17 = rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A17, (k1, k8, k9, k10, k11, k12, k13, k14, k15)), y0s), p, _v9_stage_time(t_fma, c17, dt, t))
+    _vern9_store_vec4!(kv11, k17)
+    k18 = rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A18, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17)), y0s), p, _v9_stage_time(t_fma, c18, dt, t))
+    _vern9_store_vec4!(kv12, k18)
+    k19 = rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A19, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18)), y0s), p, _v9_stage_time(t_fma, c19, dt, t))
+    _vern9_store_vec4!(kv13, k19)
+    k20 = rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A20, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19)), y0s), p, _v9_stage_time(t_fma, c20, dt, t))
+    _vern9_store_vec4!(kv14, k20)
+    k21 = rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A21, (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19, k20)), y0s), p, _v9_stage_time(t_fma, c21, dt, t))
+    _vern9_store_vec4!(kv15, k21)
+    ks14 = (k1, k8, k9, k10, k11, k12, k13, k14, k15, k17, k18, k19, k20, k21)
+    _vern9_store_vec4!(kv16, rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A22, ks14), y0s), p, _v9_stage_time(t_fma, c22, dt, t)))
+    _vern9_store_vec4!(kv17, rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A23, ks14), y0s), p, _v9_stage_time(t_fma, c23, dt, t)))
+    _vern9_store_vec4!(kv18, rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A24, ks14), y0s), p, _v9_stage_time(t_fma, c24, dt, t)))
+    _vern9_store_vec4!(kv19, rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A25, ks14), y0s), p, _v9_stage_time(t_fma, c25, dt, t)))
+    _vern9_store_vec4!(kv20, rhs(_sv4_acc(mode, dt, _v9_lincomb(mode, _VERN9_A26, ks14), y0s), p, _v9_stage_time(t_fma, c26, dt, t)))
+    ws.loaded_step = lo
+    return nothing
+end
+
+_vern9_load_ode_ws_extra_mode!(
+    ws::_DirectVern9OdeWorkspace,
+    trace::_DirectVern9Trace,
+    lo::Int,
+    rhs::F,
+    p::P,
+    ::Val{0},
+    t_fma::Val{TF}
+) where {F,P,TF} = _vern9_load_ode_ws_extra_explicit!(ws, trace, lo, rhs, p, Val(0), t_fma)
+
+function _vern9_load_ode_ws_extra_mode!(
+    ws::_DirectVern9OdeWorkspace,
+    trace::_DirectVern9Trace,
+    lo::Int,
+    rhs::F,
+    p::P,
+    extra_mode::Val{M},
+    t_fma::Val{TF}
+) where {F,P,M,TF}
+    @inbounds begin
+        t = trace.ts[lo]
+        dt = trace.ts[lo + 1] - t
+        u_saved = trace.u_saved
+        y0 = ws.y0
+        y1 = ws.y1
+        tmp = ws.out
         for c in 1:4
             y0[c] = u_saved[c, lo]
             y1[c] = u_saved[c, lo + 1]
@@ -1168,14 +1770,30 @@ end
                 kv[c] = k_main[c, j, lo]
             end
         end
-        k_extra = trace.k_extra
-        for j in 1:10
-            kv = k_vec[10 + j]
-            for c in 1:4
-                kv[c] = k_extra[c, j]
-            end
-        end
+        k11, k12, k13, k14, k15, k16, k17, k18, k19, k20 = k_vec[11], k_vec[12], k_vec[13], k_vec[14], k_vec[15], k_vec[16], k_vec[17], k_vec[18], k_vec[19], k_vec[20]
     end
+    c17, c18, c19, c20, c21, c22, c23, c24, c25, c26 = _VERN9_C_EXTRA
+
+    _v9_fb_k17!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k11, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c17, dt, t)))
+    _v9_fb_k18!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k12, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c18, dt, t)))
+    _v9_fb_k19!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k13, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c19, dt, t)))
+    _v9_fb_k20!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k14, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c20, dt, t)))
+    _v9_fb_k21!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k15, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c21, dt, t)))
+    _v9_fb_k22!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k16, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c22, dt, t)))
+    _v9_fb_k23!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k17, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c23, dt, t)))
+    _v9_fb_k24!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k18, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c24, dt, t)))
+    _v9_fb_k25!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k19, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c25, dt, t)))
+    _v9_fb_k26!(tmp, y0, dt, k_vec, extra_mode)
+    _vern9_store_vec4!(k20, rhs(@inbounds(SVector{4,Float64}(tmp[1], tmp[2], tmp[3], tmp[4])), p, _v9_stage_time(t_fma, c26, dt, t)))
     ws.loaded_step = lo
     return nothing
 end
@@ -1272,10 +1890,7 @@ function _direct_sample_sfl_ode!(
         elseif ws.end_sfl_step == lo - 1
             ws.end_sfl_val
         else
-            if ws.loaded_step != lo - 1
-                _vern9_materialize_extra!(trace, lo - 1, rhs, params)
-                _vern9_load_ode_ws!(ws, trace, lo - 1)
-            end
+            _vern9_load_ode_ws_extra!(ws, trace, lo - 1, rhs, params)
             hp = t0 - ts[lo - 1]
             _VERN9_ODE_INTERP!(ws.out, 1.0, hp, ws.y0, ws.y1, ws.k_vec, ws.ode_cache, nothing, Val{0}, nothing)
             val = ws.out[4]
@@ -1284,10 +1899,7 @@ function _direct_sample_sfl_ode!(
             val
         end
 
-        if ws.loaded_step != lo
-            _vern9_materialize_extra!(trace, lo, rhs, params)
-            _vern9_load_ode_ws!(ws, trace, lo)
-        end
+        _vern9_load_ode_ws_extra!(ws, trace, lo, rhs, params)
         v_t1 = if ws.end_sfl_step == lo
             ws.end_sfl_val
         else
@@ -1305,15 +1917,14 @@ function _direct_sample_sfl_ode!(
         elseif r1 == 0.0
             t1
         elseif r0 < 0.0 < r1
-            find_zero(_Vern9OdeSFLResidual(ws, t0, t1, h, v_t0, v_t1, target), (t0, t1), Roots.Brent())
+            _direct_brent(_Vern9OdeSFLResidual(ws, t0, t1, h, v_t0, v_t1, target), t0, t1)
         else
             # Guard rare < 1e-12 sign flips at a knot from Θ=1 polynomial cancellation.
-            find_zero(_Vern9OdeSFLResidual(ws, t0, t1, h, u_saved[4, lo], u_saved[4, hi], target), (t0, t1), Roots.Brent())
+            _direct_brent(_Vern9OdeSFLResidual(ws, t0, t1, h, u_saved[4, lo], u_saved[4, hi], target), t0, t1)
         end
 
         if t_root == t0 && lo > 1
-            _vern9_materialize_extra!(trace, lo - 1, rhs, params)
-            _vern9_load_ode_ws!(ws, trace, lo - 1)
+            _vern9_load_ode_ws_extra!(ws, trace, lo - 1, rhs, params)
             _VERN9_ODE_INTERP!(ws.out, 1.0, t0 - ts[lo - 1], ws.y0, ws.y1, ws.k_vec, ws.ode_cache, nothing, Val{0}, nothing)
         else
             Θ_root = (t_root - t0) / h
@@ -1336,7 +1947,7 @@ function _direct_sample_sfl_ode!(
     return samples
 end
 
-# Self-contained FMA SFL sampler (automatic fallback if OrdinaryDiffEqVerner._ode_interpolant! changes).
+# Self-contained muladd SFL sampler (automatic fallback if OrdinaryDiffEqVerner._ode_interpolant! changes).
 function _direct_sample_sfl_self!(
     samples::Matrix{Float64},
     trace::_DirectVern9Trace,
@@ -1391,7 +2002,7 @@ function _direct_sample_sfl_self!(
         end
         flo < 0.0 < fhi || error("sfl_sample_time: SFL integral is not monotone across a solver step (x = $x)")
         _vern9_materialize_extra!(trace, lo, rhs, params)
-        t_root = find_zero(_Vern9SFLResidual(trace, lo, target), (ts[lo], ts[hi]), Roots.Brent())
+        t_root = _direct_brent(_Vern9SFLResidual(trace, lo, target), ts[lo], ts[hi])
         u_root = _vern9_interp_all(trace, lo, t_root)
         samples[i, 1] = t_root
         samples[i, 2] = u_root[1]

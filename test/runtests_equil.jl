@@ -598,6 +598,11 @@ end
             Eq = GeneralizedPerturbedEquilibrium.Equilibrium
             SV5 = Eq.SVector{5,Float64}
 
+            # The accepted 1e-12 caller tolerance needs the former OrdinaryDiffEq attempt budget to reach the edge.
+            tight_tol_result = Eq.lar_run(Eq.EquilibriumConfig(; flux_surface_rtol=1e-12), Eq.LargeAspectRatioConfig())
+            @test tight_tol_result isa Eq.InverseRunInput
+            @test isapprox(tight_tol_result.rz_in_xs[end], 1.0; atol=1e-12)
+
             # All 5 state variables and save_everystep trajectory are preserved.
             r0_c, y0_c = Eq.lar_init_conditions(1e-4, hollow_input)
             sol_c = Eq._lar_rosenbrock23_solve(Eq._lar_rhs, SV5(y0_c...), (r0_c, hollow_input.a), hollow_input;
@@ -641,6 +646,7 @@ end
                     (1e-10, Eq.LargeAspectRatioConfig(; r0=10.0, a=1.0, q0=1.5, beta0=1e-3, p_pres=1.001, p_sig=1.5, sigma_type="default", mtheta=64, ma=64)),
                     (1e-10, Eq.LargeAspectRatioConfig(; r0=5.0, a=1.0, q0=1.2, beta0=5e-3, p_pres=2.5, p_sig=2.0, sigma_type="wesson", mtheta=64, ma=64)),
                     (1e-10, hollow_input),
+                    (1e-12, Eq.LargeAspectRatioConfig())
                 )
                     r0_t, y0_t = Eq.lar_init_conditions(1e-4, lcfg)
                     atol_t = Eq.equil_abstol(rtol)
@@ -1241,6 +1247,26 @@ end
         end
         @test max_dense_err < 1e-12
 
+        # The Vern9 single-step kernel is the single-ULP-sensitive seam: one fixed step must match
+        # OrdinaryDiffEqVerner.perform_step! bit-for-bit, including explicit t-dependent stages.
+        let t0 = 0.123, hstep = 0.037
+            kstep_rhs(u, p, t) = SV4(u[2] + sin(t), -u[1] + cos(3t), u[3] * (1.0 - u[3]), 1.0 / (1.0 + t * t))
+            u0_step = SV4(0.4, -0.2, 0.7, 0.1)
+            k1_step = kstep_rhs(u0_step, nothing, t0)
+            tr_step = Eq._DirectVern9Trace(2)
+            u_step, utilde_step = Eq._direct_vern9_step!(
+                tr_step.k_main, 1, kstep_rhs, u0_step, t0, hstep, nothing, k1_step)
+            @test all(isfinite, u_step) && all(isfinite, utilde_step)
+            @test all(isfinite, @view tr_step.k_main[:, :, 1])
+            prob_step = Eq.ODEProblem(
+                (du, u, p, t) -> (d = kstep_rhs(SV4(u[1], u[2], u[3], u[4]), p, t); du .= d),
+                collect(u0_step), (t0, t0 + hstep))
+            sol_step = Eq.solve(prob_step, Eq.Vern9(); dt=hstep, adaptive=false,
+                save_everystep=false, dense=false)
+            @test sol_step.retcode == Eq.ReturnCode.Success
+            @test collect(u_step) == sol_step.u[end]
+        end
+
         # Differential parity vs OrdinaryDiffEqVerner.Vern9() (including near-separatrix psifac = 0.9999),
         # covering both `_ode_interpolant!` dispatch and the self-contained FMA fallback, plus zero-alloc.
         ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
@@ -1285,24 +1311,11 @@ end
 
         worker = Eq._direct_trace_worker(raw, ro, zo, mtheta)
         samples_self = Matrix{Float64}(undef, length(theta_nodes), 5)
+        @test Eq._vern9_pair2_mode() in (Int8(0), Int8(1), Int8(2))
         for pf in (0.15, 0.85, 0.9999)
             s_oracle = ode_vern9_surface_oracle(pf)
             s_ode, _ = Eq._direct_trace_surface!(worker, pf, raw, ro, zo, rs2, theta_nodes)
-            cpu_target_env = lowercase(strip(get(ENV, "JULIA_CPU_TARGET", "")))
-            cpu_target_opt = let p = Base.JLOptions().cpu_target
-                p == C_NULL ? "" : lowercase(strip(unsafe_string(p)))
-            end
-            native_target = (isempty(cpu_target_env) || cpu_target_env == "native") &&
-                            (isempty(cpu_target_opt) || cpu_target_opt == "native")
-            if VERSION >= v"1.13" && native_target
-                @test s_ode == s_oracle
-            else
-                # Under JULIA_CPU_TARGET=generic (CI, where pkgimages omit FMA while host JIT uses FMA)
-                # or LLVM 16 (Julia 1.11), FastBroadcast @muladd in OrdinaryDiffEqVerner may differ by
-                # one FMA contraction (~1e-17) in `utilde`, shifting adaptive step count well inside `rtol = 1e-7`.
-                scale_o = max(maximum(abs, s_oracle), 1.0)
-                @test maximum(abs.(s_ode .- s_oracle)) / scale_o < 1e-8
-            end
+            @test s_ode == s_oracle
             Eq._direct_sample_sfl!(samples_self, worker.trace, Eq._direct_fieldline_rhs,
                 worker.params, theta_nodes; use_ode_interp=false)
             scale = max(maximum(abs, s_ode), 1.0)
@@ -1316,15 +1329,97 @@ end
             has_ode_interp=false)
         @test samples_warn == samples_self
 
-        # Pass callees as concrete positional arguments (no captured closure, no kwarg tuple) so
-        # `@optlevel 0` in `test/runtests.jl` does not allocate wrapper/closure boxes.
-        function measure_trace_and_sample_alloc(fn, tr_buf, s_buf, u0, p, pf::Float64, tol::Float64, tnodes)
+        # Regression check on Solovev (`pf = 0.0001` catches stage-2 `t + a` CSE parity against
+        # `Vern9()` where `fma(c1, h, t) != c1 * h + t`, and `pf = 0.0535` catches extra dense
+        # stages `k17..k26` parity): verify bit-exact SFL surface and extra-stage parity.
+        let
+            # Direct stage-2 `t + a` CSE parity check at a (t, h) where `fma(c1, h, t) !== c1 * h + t`.
+            t1_k2 = 0.031415926535897934
+            h2_k2 = 0.052463689103465015
+            c1_k2 = Eq._VERN9_C[1]
+            @test fma(c1_k2, h2_k2, t1_k2) !== (c1_k2 * h2_k2 + t1_k2)
+            t_k2_seen = Ref(NaN)
+            let ncalls = Ref(0)
+                rhs_k2(u, p, t) = (ncalls[] += 1; ncalls[] == 1 && (t_k2_seen[] = t); SV4(0.1, -0.2, 0.3, -0.4))
+                Eq._direct_vern9_step_stages(rhs_k2, SV4(0.1, 0.2, 0.3, 0.4), t1_k2, h2_k2, nothing,
+                    SV4(0.1, -0.2, 0.3, -0.4), Val(Int(Eq._vern9_pair2_mode())), Val(Eq._vern9_jit_fma()))
+            end
+            @test t_k2_seen[] === (t1_k2 + h2_k2 * Eq._VERN9_A0201)
+
+            sol_eq_cfg = Eq.EquilibriumConfig(;
+                eq_type="sol", mpsi=32, mtheta=64, psilow=0.0001, psihigh=0.9995,
+                grid_type="core_edge_packed", jac_type="pest", flux_surface_rtol=1e-7
+            )
+            sol_raw = Eq.run_input(sol_eq_cfg, Eq.SolovevConfig(; mr=64, mz=64, ma=64, elongation=1.6, a=0.33, r0=1.0, q0=1.9))
+            ro_s, zo_s, _, rs2_s = Eq.direct_position!(sol_raw)
+            sq_ds = deriv1(sol_raw.sq_in)
+            w_sol = Eq._direct_trace_worker(sol_raw, ro_s, zo_s, mtheta)
+            for pf_s in (0.0001, 0.053455816692601)
+                bf_s = Eq.DirectBField()
+                r_s, z_s = Eq._direct_start_point!(bf_s, sq_ds, pf_s, sol_raw, ro_s, zo_s, rs2_s)
+                u0_s = [0.0, sqrt((r_s - ro_s)^2 + (z_s - zo_s)^2), 0.0, 0.0]
+                p_so = Eq.FieldLineDerivParams(
+                    ro_s, zo_s, sol_raw.psi_in, sol_raw.sq_in, sq_ds, sol_raw.psio,
+                    sol_eq_cfg.power_bp, sol_eq_cfg.power_b, sol_eq_cfg.power_r, sol_eq_cfg.power_rc,
+                    Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1), Ref(bf_s.psi)
+                )
+                cb_s = Eq.DiscreteCallback(
+                    (u, t, integrator) -> true,
+                    integrator -> (integrator.u[2] = Eq.direct_refine(integrator.u[2], integrator.t, integrator.p.psi0[], integrator.p));
+                    save_positions=(true, false)
+                )
+                sol_s = Eq.solve(Eq.ODEProblem(Eq.direct_fieldline_der!, u0_s, (0.0, 2π), p_so), Eq.Vern9();
+                    callback=cb_s, reltol=1e-7, abstol=Eq.equil_abstol(1e-7), dt=2π / 200, adaptive=true, dense=true)
+                @test sol_s.retcode == Eq.ReturnCode.Success
+                n_s = length(sol_s.t)
+                y_out_s = Matrix{Float64}(undef, n_s, 5)
+                for k in 1:n_s
+                    y_out_s[k, 1] = sol_s.t[k]
+                    y_out_s[k, 2] = sol_s.u[k][1]
+                    y_out_s[k, 3] = sol_s.u[k][2]
+                    y_out_s[k, 4] = sol_s.u[k][3]
+                    y_out_s[k, 5] = sol_s.u[k][4]
+                end
+                s_sol_oracle = Eq.sample_trace_at_sfl_angles(sol_s, y_out_s, 4, theta_nodes, (u, t, lo) -> (t, u[1], u[2], u[3], u[4]))
+                s_sol_ode, _ = Eq._direct_trace_surface!(w_sol, pf_s, sol_raw, ro_s, zo_s, rs2_s, theta_nodes)
+                @test s_sol_ode == s_sol_oracle
+                # Verify k17..k26 extra stages match Vern9()'s lazy dense stages bit-for-bit on every step.
+                tr_s = w_sol.trace
+                @test tr_s.nsteps > 0
+                @test tr_s.nsteps == n_s - 1
+                tr_s.ode_ws.loaded_step = 0
+                checked_steps = 0
+                for step in 1:tr_s.nsteps
+                    t0_s = tr_s.ts[step]
+                    h_s = tr_s.ts[step + 1] - t0_s
+                    _ = sol_s(t0_s + 0.37 * h_s)
+                    @test length(sol_s.k[step + 1]) == 20
+                    Eq._vern9_load_ode_ws_extra!(tr_s.ode_ws, tr_s, step, Eq._direct_fieldline_rhs, w_sol.params)
+                    for j in 1:10
+                        @test tr_s.ode_ws.k_vec[10 + j] == sol_s.k[step + 1][10 + j]
+                    end
+                    checked_steps += 1
+                end
+                @test checked_steps == tr_s.nsteps
+            end
+        end
+
+        # Pass callees as specialized `::F` positional arguments (no captured closure, no kwarg tuple,
+        # no unspecialized `Function` dynamic dispatch) so `@optlevel 0` in `test/runtests.jl` does
+        # not allocate wrapper/closure/dispatch boxes on Julia 1.11 or 1.13.
+        function measure_trace_and_sample_alloc(fn::F, tr_buf, s_buf, u0, p, pf::Float64, tol::Float64, tnodes) where {F}
             fn(tr_buf, s_buf, u0, p, pf, tol, tnodes)
             return @allocated fn(tr_buf, s_buf, u0, p, pf, tol, tnodes)
         end
-        function measure_sample_alloc(sample_fn, s_buf, tr_buf, rhs_fn, p, tnodes)
+        function measure_sample_alloc(sample_fn::F1, s_buf, tr_buf, rhs_fn::F2, p, tnodes) where {F1,F2}
             sample_fn(s_buf, tr_buf, rhs_fn, p, tnodes)
             return @allocated sample_fn(s_buf, tr_buf, rhs_fn, p, tnodes)
+        end
+        function measure_extra_alloc(extra_fn::F1, ws_buf, tr_buf, lo::Int, rhs_fn::F2, p) where {F1,F2}
+            ws_buf.loaded_step = 0
+            extra_fn(ws_buf, tr_buf, lo, rhs_fn, p)
+            ws_buf.loaded_step = 0
+            return @allocated extra_fn(ws_buf, tr_buf, lo, rhs_fn, p)
         end
 
         r85, z85 = Eq._direct_start_point!(worker.bfield, worker.params.sq_in_deriv, 0.85, raw, ro, zo, rs2)
@@ -1335,10 +1430,64 @@ end
             u0_85, worker.params, 0.85, rtol, theta_nodes)
         @test measure_trace_and_sample_alloc(Eq._direct_vern9_trace_and_sample!, worker.trace, worker.samples,
             u0_85, worker.params, 0.85, rtol, theta_nodes) == 0
+        @test measure_extra_alloc(Eq._vern9_load_ode_ws_extra!, worker.trace.ode_ws, worker.trace, 1,
+            Eq._direct_fieldline_rhs, worker.params) == 0
         @test measure_sample_alloc(Eq._direct_sample_sfl_ode!, worker.samples, worker.trace,
             Eq._direct_fieldline_rhs, worker.params, theta_nodes) == 0
         @test measure_sample_alloc(Eq._direct_sample_sfl_self!, samples_self, worker.trace,
             Eq._direct_fieldline_rhs, worker.params, theta_nodes) == 0
+
+        # Explicit mode-0 (unfused non-FMA) path coverage: finite, accurate, and 0 B allocated.
+        let
+            tr_m0 = worker.trace
+            tr_m0.extra_step = 0
+            tr_m0.ode_ws.loaded_step = 0
+            tr_m0.ode_ws.end_sfl_step = 0
+            tr_m0.nsteps = 0
+            tr_m0.ts[1] = 0.0
+            tr_m0.sfl[1] = u0_85[4]
+            Eq._vern9_store_sv4!(tr_m0.u_saved, 1, u0_85)
+            Eq._direct_vern9_solve_loop!(
+                tr_m0, Eq._direct_fieldline_rhs, u0_85, 0.0, 2π, worker.params,
+                rtol, Eq.equil_abstol(rtol), 2π / 200, 0.0, Eq._VERN9_MAXITERS,
+                Eq._direct_vern9_refine_rfac, Val(0)
+            )
+            @test tr_m0.retcode == :Success && tr_m0.nsteps > 0
+            Eq._vern9_materialize_extra_mode!(tr_m0, 1, Eq._direct_fieldline_rhs, worker.params, Val(0))
+            @test tr_m0.extra_step == 1
+            @test all(isfinite, tr_m0.k_extra)
+            s_ref_85 = ode_vern9_surface_oracle(0.85)
+            @test isapprox(tr_m0.u_saved[2, tr_m0.nsteps + 1], s_ref_85[end, 3]; rtol=1e-7)
+            @test isapprox(tr_m0.u_saved[4, tr_m0.nsteps + 1], s_ref_85[end, 5]; rtol=1e-7)
+            u_st0, ut_st0 = Eq._direct_vern9_step!(
+                tr_m0.k_main, 1, Eq._direct_fieldline_rhs, u0_85, 0.0, 2π / 200,
+                worker.params, Eq._direct_fieldline_rhs(u0_85, worker.params, 0.0), Val(0)
+            )
+            @test all(isfinite, u_st0) && all(isfinite, ut_st0)
+            function measure_vern9_m0_alloc(
+                fn::F1, tr_buf, rhs_fn::F2, u0, p, tol::Float64, ab::Float64, ref_fn::F3
+            ) where {F1,F2,F3}
+                fn(tr_buf, rhs_fn, u0, 0.0, 2π, p, tol, ab, 2π / 200, 0.0, Eq._VERN9_MAXITERS, ref_fn, Val(0))
+                return @allocated fn(tr_buf, rhs_fn, u0, 0.0, 2π, p, tol, ab, 2π / 200, 0.0, Eq._VERN9_MAXITERS, ref_fn, Val(0))
+            end
+            @test measure_vern9_m0_alloc(
+                Eq._direct_vern9_solve_loop!, tr_m0, Eq._direct_fieldline_rhs, u0_85,
+                worker.params, rtol, Eq.equil_abstol(rtol), Eq._direct_vern9_refine_rfac
+            ) == 0
+        end
+
+        # Inline _direct_brent matches Roots.Brent bit-for-bit across smooth and steep brackets.
+        for (fn, br) in (
+            (x -> x^3 - 2.0 * x - 5.0, (2.0, 3.0)),
+            (x -> sin(x) - 0.5, (0.0, 1.5)),
+            (x -> exp(10.0 * (x - 0.3)) - 1.0, (0.0, 1.0)),
+            (x -> x - 0.5, (0.5, 1.0)),
+            (x -> x - 1.0, (0.5, 1.0)),
+        )
+            @test Eq._direct_brent(fn, br[1], br[2]) === Eq.find_zero(fn, br, Eq.Roots.Brent())
+        end
+        @test_throws ArgumentError Eq._direct_brent(x -> x^2 + 1.0, 0.0, 1.0)
+        @test_throws ArgumentError Eq._direct_brent(x -> x, 1.0, 1.0)
     end
 
     @testset "Inline direct_refine is bit-exact vs Roots.Newton with zero allocations" begin

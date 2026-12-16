@@ -61,5 +61,6 @@ const TEST_SUITES = [
     "runtests_rerun_from_h5.jl" => "api",
     "runtests_deck_roundtrip.jl" => "api",
     "runtests_frozen_equilibrium.jl" => "api",
-    "runtests_h5_schema.jl" => "api"
+    "runtests_h5_schema.jl" => "api",
+    "runtests_physical_acceptance.jl" => "core"
 ]

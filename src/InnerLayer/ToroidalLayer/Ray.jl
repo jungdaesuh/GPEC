@@ -124,11 +124,13 @@ function _rk4_decaying_pair(
         k4 = (ph * ode_matrix(params, Q, ph * (s + h))) * (v + h * k3)
         v = v + h6 * (k1 + 2 * k2 + 2 * k3 + k4)
         s += h
+        # Use the thin QR of the static frame during backward growth. The
+        # orientation of this pair affects the subsequent projection of the power solutions.
         if istep % 50 == 0
-            v = _orthonormalize_6x2(v)
+            v = qr(v).Q
         end
     end
-    return _orthonormalize_6x2(v)
+    return qr(v).Q
 end
 
 # Reusable 12×12 Radau IIA linear-solve scratch for `march_boundary`.
@@ -489,7 +491,9 @@ function march_boundary(params::ToroidalLayerParameters, Q::ComplexF64, θ::Floa
         M2 = ph * ode_matrix(params, Q, ph * (s + h))
         if have_F
             W, F = _radau_step_pair!(radau_f64, M1, M2, W, F, h)
-            F = _orthonormalize_6x2(F)
+            # Use the reference Householder QR for the carried frame. Repeated
+            # Gram-Schmidt projections here amplify roundoff in the matched layer.
+            F = SMatrix{6,2,ComplexF64}(Matrix(qr(Matrix(F)).Q))
             Φ += gmax * abs(h)
             if Φ > purge_budget
                 W = W - F * (F' * W)

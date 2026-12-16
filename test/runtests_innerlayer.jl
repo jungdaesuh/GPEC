@@ -143,7 +143,8 @@ end
             E0 = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.decaying_pair(pp, Q, θ, 20.0)
             E_s = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,2,ComplexF64}(E0)
             GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._rk4_decaying_pair(pp, Q, eip, 20.0, 0.5, 4, E_s)
-            b_rk4 = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._rk4_decaying_pair(pp, Q, eip, 20.0, 0.5, 4, E_s)
+            # Include a periodic QR at step 50 as well as the final QR.
+            b_rk4 = @allocated GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._rk4_decaying_pair(pp, Q, eip, 20.0, 0.5, 51, E_s)
 
             rws = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer._RadauWorkspace(ComplexF64)
             W_s = GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayer.SMatrix{6,2,ComplexF64}(E0)

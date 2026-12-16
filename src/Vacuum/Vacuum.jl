@@ -28,6 +28,11 @@ __init__() = (_RUNTIME_AVX512F[] = _detect_avx512f())
 # Relative anti-Hermitian residual above which we warn that the vacuum grid should be refined.
 const _HERMITICITY_WARN_TOL = 1e-4
 
+# Activation counters for the optimized branches. The vacuum tests reset and read them to prove the
+# parity reducer and the wall-matrix cache actually ran instead of silently falling back.
+const _PARITY_PATH_ACTIVATIONS = Threads.Atomic{Int}(0)
+const _WALL_CACHE_HITS = Threads.Atomic{Int}(0)
+
 """
     _warn_and_symmetrize!(mat, name)
 
@@ -110,6 +115,7 @@ function _wall_wall_block!(
         end
     end
     if cached !== nothing
+        Threads.atomic_add!(_WALL_CACHE_HITS, 1)
         @views grad_green[rows, rows] .= cached
         return nothing
     end
@@ -165,6 +171,7 @@ function _wall_wall_block_parity!(
         end
     end
     if cached !== nothing
+        Threads.atomic_add!(_WALL_CACHE_HITS, 1)
         copyto!(D_ww_p, cached[1])
         copyto!(D_ww_m, cached[2])
         return nothing
@@ -309,6 +316,7 @@ end
     threaded::Bool=true,
     wall_cache::Union{Nothing,_WallMatrixCache}=nothing
 )
+    Threads.atomic_add!(_PARITY_PATH_ACTIVATIONS, 1)
     num_points_surf = inputs.mtheta
     h = num_points_surf ÷ 2
     n_plus = h + 1

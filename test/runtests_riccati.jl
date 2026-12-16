@@ -294,6 +294,10 @@ end
 
     @testset "banded DeltaPrimeBVP matches dense reference across msing, edge-BC, and singular fallback" begin
         rng = Random.MersenneTwister(20261208)
+        @test FFS._use_dense_bvp(2, 32)
+        @test FFS._use_dense_bvp(1, 85)
+        @test !FFS._use_dense_bvp(1, 86)  # dense matrix exceeds 4 MiB
+        @test !FFS._use_dense_bvp(4, 8)   # narrow band
 
         # msing == 0 empty boundary returns cleanly shaped empty arrays.
         bvp0 = FFS._assemble_bvp_banded(Matrix{ComplexF64}[], Matrix{ComplexF64}[], zeros(ComplexF64, 6, 3),

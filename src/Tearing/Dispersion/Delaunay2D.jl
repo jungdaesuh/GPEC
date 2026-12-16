@@ -151,7 +151,7 @@ end
         s = _incircle(pts[a], pts[b], pts[c], pts[p])
         s > 0 && return true
         s < 0 && return false
-        # Perturb lifted height z_i = x_i^2 + y_i^2 + eps^(M - i): smallest index dominates.
+        # Perturb lifted height z_i = x_i^2 + y_i^2 + eps^i (0 < eps << 1): smallest index dominates.
         m = min(a, b, c, p)
         if m == a
             return _orient2d(pts[b], pts[c], pts[p]) > 0

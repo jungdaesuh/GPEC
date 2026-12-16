@@ -55,6 +55,16 @@ const _RODAS5P_FD_STEP = sqrt(eps(Float64))
 @inline _rodas5p_cfma(a::Float64, b::ComplexF64, c::ComplexF64)::ComplexF64 =
     ComplexF64(fma(a, real(b), real(c)), fma(a, imag(b), imag(c)))
 
+# Julia 1.11's scalar SciML stage and solution updates round the first product
+# separately. The remaining terms use a fused accumulation.
+@inline function _rodas5p_first_accum(a::Float64, b::ComplexF64, c::ComplexF64)::ComplexF64
+    @static if VERSION < v"1.12"
+        return c + a * b
+    else
+        return _rodas5p_cfma(a, b, c)
+    end
+end
+
 @inline function _rodas5p_fastpower(x::Float64, y::Float64)::Float64
     iszero(x) && return 0.0
     (isinf(x) && isinf(y)) && return Inf
@@ -191,49 +201,49 @@ function _rodas5p_scalar_solve(
 
         k1 = W \ -_rodas5p_cfma(h * D[1], dT, du1)
 
-        u2 = _rodas5p_cfma(A[2][1], k1, u)
+        u2 = _rodas5p_first_accum(A[2][1], k1, u)
         du2 = ComplexF64(f(u2, p, fma(TC[2], h, t)))
         lt2 = _rodas5p_cfma(C[2][1] / h, k1, zero(ComplexF64))
         k2 = W \ -_rodas5p_cfma(h * D[2], dT, du2 + lt2)
 
-        u3 = _rodas5p_cfma(A[3][2], k2, _rodas5p_cfma(A[3][1], k1, u))
+        u3 = _rodas5p_cfma(A[3][2], k2, _rodas5p_first_accum(A[3][1], k1, u))
         du3 = ComplexF64(f(u3, p, fma(TC[3], h, t)))
         lt3 = _rodas5p_cfma(C[3][2] / h, k2, _rodas5p_cfma(C[3][1] / h, k1, zero(ComplexF64)))
         k3 = W \ -_rodas5p_cfma(h * D[3], dT, du3 + lt3)
 
-        u4 = _rodas5p_cfma(A[4][3], k3, _rodas5p_cfma(A[4][2], k2, _rodas5p_cfma(A[4][1], k1, u)))
+        u4 = _rodas5p_cfma(A[4][3], k3, _rodas5p_cfma(A[4][2], k2, _rodas5p_first_accum(A[4][1], k1, u)))
         du4 = ComplexF64(f(u4, p, fma(TC[4], h, t)))
         lt4 = _rodas5p_cfma(C[4][3] / h, k3, _rodas5p_cfma(C[4][2] / h, k2, _rodas5p_cfma(C[4][1] / h, k1, zero(ComplexF64))))
         k4 = W \ -_rodas5p_cfma(h * D[4], dT, du4 + lt4)
 
-        u5 = _rodas5p_cfma(A[5][4], k4, _rodas5p_cfma(A[5][3], k3, _rodas5p_cfma(A[5][2], k2, _rodas5p_cfma(A[5][1], k1, u))))
+        u5 = _rodas5p_cfma(A[5][4], k4, _rodas5p_cfma(A[5][3], k3, _rodas5p_cfma(A[5][2], k2, _rodas5p_first_accum(A[5][1], k1, u))))
         du5 = ComplexF64(f(u5, p, fma(TC[5], h, t)))
         lt5 = _rodas5p_cfma(C[5][2] / h, k2, _rodas5p_cfma(C[5][1] / h, k1, zero(ComplexF64)))
         lt5 = _rodas5p_cfma(C[5][4] / h, k4, _rodas5p_cfma(C[5][3] / h, k3, lt5))
         k5 = W \ -_rodas5p_cfma(h * D[5], dT, du5 + lt5)
 
-        u6 = _rodas5p_cfma(A[6][3], k3, _rodas5p_cfma(A[6][2], k2, _rodas5p_cfma(A[6][1], k1, u)))
+        u6 = _rodas5p_cfma(A[6][3], k3, _rodas5p_cfma(A[6][2], k2, _rodas5p_first_accum(A[6][1], k1, u)))
         u6 = _rodas5p_cfma(A[6][5], k5, _rodas5p_cfma(A[6][4], k4, u6))
         du6 = ComplexF64(f(u6, p, fma(TC[6], h, t)))
         lt6 = _rodas5p_cfma(C[6][3] / h, k3, _rodas5p_cfma(C[6][2] / h, k2, _rodas5p_cfma(C[6][1] / h, k1, zero(ComplexF64))))
         lt6 = _rodas5p_cfma(C[6][5] / h, k5, _rodas5p_cfma(C[6][4] / h, k4, lt6))
         k6 = W \ -(du6 + lt6)
 
-        u7 = _rodas5p_cfma(A[7][3], k3, _rodas5p_cfma(A[7][2], k2, _rodas5p_cfma(A[7][1], k1, u)))
+        u7 = _rodas5p_cfma(A[7][3], k3, _rodas5p_cfma(A[7][2], k2, _rodas5p_first_accum(A[7][1], k1, u)))
         u7 = _rodas5p_cfma(A[7][6], k6, _rodas5p_cfma(A[7][5], k5, _rodas5p_cfma(A[7][4], k4, u7)))
         du7 = ComplexF64(f(u7, p, fma(TC[7], h, t)))
         lt7 = _rodas5p_cfma(C[7][3] / h, k3, _rodas5p_cfma(C[7][2] / h, k2, _rodas5p_cfma(C[7][1] / h, k1, zero(ComplexF64))))
         lt7 = _rodas5p_cfma(C[7][6] / h, k6, _rodas5p_cfma(C[7][5] / h, k5, _rodas5p_cfma(C[7][4] / h, k4, lt7)))
         k7 = W \ -(du7 + lt7)
 
-        u8 = _rodas5p_cfma(A[8][4], k4, _rodas5p_cfma(A[8][3], k3, _rodas5p_cfma(A[8][2], k2, _rodas5p_cfma(A[8][1], k1, u))))
+        u8 = _rodas5p_cfma(A[8][4], k4, _rodas5p_cfma(A[8][3], k3, _rodas5p_cfma(A[8][2], k2, _rodas5p_first_accum(A[8][1], k1, u))))
         u8 = _rodas5p_cfma(A[8][7], k7, _rodas5p_cfma(A[8][6], k6, _rodas5p_cfma(A[8][5], k5, u8)))
         du8 = ComplexF64(f(u8, p, fma(TC[8], h, t)))
         lt8 = _rodas5p_cfma(C[8][4] / h, k4, _rodas5p_cfma(C[8][3] / h, k3, _rodas5p_cfma(C[8][2] / h, k2, _rodas5p_cfma(C[8][1] / h, k1, zero(ComplexF64)))))
         lt8 = _rodas5p_cfma(C[8][7] / h, k7, _rodas5p_cfma(C[8][6] / h, k6, _rodas5p_cfma(C[8][5] / h, k5, lt8)))
         k8 = W \ -(du8 + lt8)
 
-        u_new = _rodas5p_cfma(B[4], k4, _rodas5p_cfma(B[3], k3, _rodas5p_cfma(B[2], k2, _rodas5p_cfma(B[1], k1, u))))
+        u_new = _rodas5p_cfma(B[4], k4, _rodas5p_cfma(B[3], k3, _rodas5p_cfma(B[2], k2, _rodas5p_first_accum(B[1], k1, u))))
         u_new = _rodas5p_cfma(B[8], k8, _rodas5p_cfma(B[7], k7, _rodas5p_cfma(B[6], k6, _rodas5p_cfma(B[5], k5, u_new))))
         EEst = abs(k8 / fma(max(abs(u), abs(u_new)), reltol, abstol))
 

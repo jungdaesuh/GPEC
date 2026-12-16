@@ -3,7 +3,6 @@ using LinearAlgebra
 using Random
 
 # TODO: this helper may belong in a shared test-utilities file rather than here.
-# TODO: come up with a Gaussian reduction test that doesn't rely on external data.
 
 function load_u_matrix(filename)
     lines = readlines(filename)
@@ -201,6 +200,169 @@ end
         # Empty derivative stores must be skipped, not indexed into
         @test isempty(odet.du_store)
         @test isempty(odet.xi_s_store)
+    end
+
+    @testset "transform_u! follows the pivot order through cancellation" begin
+        F = GeneralizedPerturbedEquilibrium.ForceFreeStates
+        intr = F.ForceFreeStatesInternal(; mpert=3, numpert_total=3)
+        for (pivot, target) in ((3, 2), (2, 3))
+            odet = F.OdeState(3, 1, 1, 1)
+            odet.ifix = odet.step = odet.fixstep[1] = 1
+            odet.index[:, 1] .= (1, pivot, target)
+            odet.fixfac[1, target, 1] = -1 - im
+            odet.fixfac[1, pivot, 1] = (1 + eps()) * (1 + im)
+            odet.fixfac[pivot, target, 1] = 1 - eps()
+            odet.u_store[:, :, 1, 1] .= I(3)
+            F.transform_u!(odet, intr)
+            # A later pivot fuses the product with the existing entry. An earlier
+            # pivot rounds the product before adding the diagonal contribution.
+            residual = target < pivot ? -eps()^2 : 0.0
+            @test odet.u_store[1, target, 1, 1] == complex(residual, residual)
+        end
+    end
+
+    @testset "transform_u! matches the historical full-GEMM transform" begin
+        F = GeneralizedPerturbedEquilibrium.ForceFreeStates
+        rng_t = Random.MersenneTwister(20261213)
+        Nt = 22
+        intr_t = F.ForceFreeStatesInternal(; mpert=Nt, numpert_total=Nt)
+        odet = F.OdeState(Nt, 12, 6, 4)
+        odet.ifix = 3
+        odet.step = 9
+        odet.fixstep[1:3] = [2, 5, 9]
+        odet.sing_flag[1:3] = [false, true, false]
+        odet.zeroed_idx[1], odet.zeroed_idx[2], odet.zeroed_idx[3] = Int[], [7], Int[]
+        for ifix in 1:3
+            odet.index[:, ifix] = randperm(rng_t, Nt)
+            odet.fixfac[:, :, ifix] = randn(rng_t, ComplexF64, Nt, Nt)
+            for i in 1:Nt
+                odet.fixfac[i, i, ifix] = 1 + 0im
+            end
+        end
+        odet.u_store .= randn(rng_t, ComplexF64, size(odet.u_store))
+        odet.du_store = randn(rng_t, ComplexF64, Nt, Nt, odet.step)
+        odet.xi_s_store = randn(rng_t, ComplexF64, Nt, Nt, odet.step)
+
+        ref = deepcopy(odet)
+        function ref_transform!(odet)
+            gauss = Matrix{ComplexF64}(undef, Nt, Nt)
+            buf = Matrix{ComplexF64}(undef, Nt, Nt)
+            temp = Matrix{ComplexF64}(undef, Nt, Nt)
+            gauss_store = Array{ComplexF64,3}(undef, Nt, Nt, odet.ifix)
+            transforms = Array{ComplexF64,3}(undef, Nt, Nt, odet.ifix + 1)
+            mask = trues(Nt)
+            for ifix in 1:odet.ifix
+                gauss .= 0
+                for i in 1:Nt
+                    gauss[i, i] = 1
+                end
+                mask .= true
+                for isol in 1:Nt
+                    ksol = odet.index[isol, ifix]
+                    mask[ksol] = false
+                    temp .= 0
+                    for i in 1:Nt
+                        temp[i, i] = 1
+                    end
+                    for jsol in 1:Nt
+                        mask[jsol] && (temp[ksol, jsol] = odet.fixfac[ksol, jsol, ifix])
+                    end
+                    mul!(buf, gauss, temp)
+                    copyto!(gauss, buf)
+                end
+                if odet.sing_flag[ifix]
+                    for zeroed_idx in odet.zeroed_idx[ifix]
+                        @views gauss[:, odet.index[zeroed_idx, ifix]] .= 0
+                    end
+                end
+                gauss_store[:, :, ifix] .= gauss
+            end
+            transforms[:, :, end] .= 0
+            for i in 1:Nt
+                transforms[i, i, end] = 1
+            end
+            for ifix in odet.ifix:-1:1
+                mul!(view(transforms, :, :, ifix), view(gauss_store, :, :, ifix),
+                    view(transforms, :, :, ifix + 1))
+            end
+            for ifix in 1:odet.ifix
+                jfix = ifix == 1 ? 1 : odet.fixstep[ifix - 1] + 1
+                kfix = odet.fixstep[ifix]
+                for istep in jfix:kfix
+                    T = view(transforms, :, :, ifix)
+                    mul!(buf, @view(odet.u_store[:, :, 1, istep]), T)
+                    @views odet.u_store[:, :, 1, istep] .= buf
+                    mul!(buf, @view(odet.u_store[:, :, 2, istep]), T)
+                    @views odet.u_store[:, :, 2, istep] .= buf
+                    mul!(buf, @view(odet.du_store[:, :, istep]), T)
+                    @views odet.du_store[:, :, istep] .= buf
+                    mul!(buf, @view(odet.xi_s_store[:, :, istep]), T)
+                    @views odet.xi_s_store[:, :, istep] .= buf
+                end
+            end
+            return nothing
+        end
+        ref_transform!(ref)
+        F.transform_u!(odet, intr_t)
+        @test odet.u_store == ref.u_store
+        @test odet.du_store == ref.du_store
+        @test odet.xi_s_store == ref.xi_s_store
+
+        # Also check larger N (Nt = 64) to verify agreement beyond typical single-n mode counts.
+        let Nt64 = 64, rng64 = Random.MersenneTwister(20261214)
+            intr64 = F.ForceFreeStatesInternal(; mpert=Nt64, numpert_total=Nt64)
+            od64 = F.OdeState(Nt64, 4, 2, 2)
+            od64.ifix = 2
+            od64.step = 4
+            od64.fixstep[1:2] = [2, 4]
+            od64.sing_flag[1:2] = [false, false]
+            od64.zeroed_idx[1], od64.zeroed_idx[2] = Int[], Int[]
+            for ifix in 1:2
+                od64.index[:, ifix] = randperm(rng64, Nt64)
+                od64.fixfac[:, :, ifix] = 0.05 .* randn(rng64, ComplexF64, Nt64, Nt64)
+                for i in 1:Nt64
+                    od64.fixfac[i, i, ifix] = 1 + 0im
+                end
+            end
+            od64.u_store .= randn(rng64, ComplexF64, size(od64.u_store))
+            ref64 = deepcopy(od64)
+            # Full-GEMM reference on Nt64
+            gauss = Matrix{ComplexF64}(undef, Nt64, Nt64)
+            buf = Matrix{ComplexF64}(undef, Nt64, Nt64)
+            temp = Matrix{ComplexF64}(undef, Nt64, Nt64)
+            gstore = Array{ComplexF64,3}(undef, Nt64, Nt64, 2)
+            tstore = Array{ComplexF64,3}(undef, Nt64, Nt64, 3)
+            mask = trues(Nt64)
+            for ifix in 1:2
+                gauss .= 0
+                for i in 1:Nt64; gauss[i, i] = 1; end
+                mask .= true
+                for isol in 1:Nt64
+                    ksol = ref64.index[isol, ifix]
+                    mask[ksol] = false
+                    temp .= 0
+                    for i in 1:Nt64; temp[i, i] = 1; end
+                    for jsol in 1:Nt64; mask[jsol] && (temp[ksol, jsol] = ref64.fixfac[ksol, jsol, ifix]); end
+                    mul!(buf, gauss, temp)
+                    copyto!(gauss, buf)
+                end
+                gstore[:, :, ifix] .= gauss
+            end
+            tstore[:, :, 3] .= 0
+            for i in 1:Nt64; tstore[i, i, 3] = 1; end
+            for ifix in 2:-1:1
+                mul!(view(tstore, :, :, ifix), view(gstore, :, :, ifix), view(tstore, :, :, ifix + 1))
+            end
+            for ifix in 1:2
+                jfix = ifix == 1 ? 1 : ref64.fixstep[ifix - 1] + 1
+                for istep in jfix:ref64.fixstep[ifix], ic in 1:2
+                    mul!(buf, @view(ref64.u_store[:, :, ic, istep]), view(tstore, :, :, ifix))
+                    @views ref64.u_store[:, :, ic, istep] .= buf
+                end
+            end
+            F.transform_u!(od64, intr64)
+            @test isapprox(od64.u_store, ref64.u_store; rtol=1e-13, atol=1e-13)
+        end
     end
 
     @testset "transform_u! with pre-filled derivative stores" begin
@@ -1195,6 +1357,27 @@ end
             equil, mats2, intr2, psi, Ref(1), Ref(1))
         @test q_only == q_full
         @test du1_only == du_full[:, :, 1]
+    end
+
+    @testset "_eval_blockdiag_mats! matches FastInterpolations cubic evaluation" begin
+        bm = FFS._try_build_blockdiag_ideal_mats(mats2, intr2)
+        @test bm !== nothing
+        fref = zeros(ComplexF64, N * N)
+        kref = zeros(ComplexF64, N * N)
+        gref = zeros(ComplexF64, N * N)
+        for psi_test in (0.19, 0.47, 0.83)
+            FFS._eval_blockdiag_mats!(bm, psi_test, Ref(1))
+            mats2.ideal.F_spline_lower(fref, psi_test; hint=Ref(1))
+            mats2.ideal.K_spline(kref, psi_test; hint=Ref(1))
+            mats2.ideal.G_spline(gref, psi_test; hint=Ref(1))
+            for ib in 1:2, j in 1:M, i in 1:M
+                r0 = (ib - 1) * M
+                col = (r0 + j - 1) * N + r0 + i
+                @test bm.f_blks[i, j, ib] == fref[col]
+                @test bm.k_blks[i, j, ib] == kref[col]
+                @test bm.g_blks[i, j, ib] == gref[col]
+            end
+        end
     end
 
     @testset "FixedBoundaryStability block-diagonal, off-block fallback guard, reduced skip-LU, and 0-alloc zheevr" begin

@@ -37,6 +37,19 @@ include("error_fields_fixture.jl")
         @test 1.0 + Δx + 2Δy ≈ 0 atol = 1e-14
     end
 
+    @testset "resolution of in-plane coil differences" begin
+        warn = EF._warn_unresolved_inplane_response
+        for scale in (1e-20, 1.0, 1e20)
+            # Both in-plane differences vanish for an even response. A strong
+            # vertical response supplies no information about these offsets.
+            diffs = scale .* [0.0 1e-12; eps() 0.0; 0.1 0.1]
+            @test_logs (:warn, r"in-plane shift") warn(diffs, scale, "shift")
+            @test_logs (:warn, r"in-plane tilt") warn(reverse(diffs; dims=2), scale, "tilt")
+            @test_logs warn(fill(1e-12 * scale, 3, 2), scale, "resolved")
+        end
+        @test_logs warn(zeros(3, 2), 0.0, "no nominal field")
+    end
+
     @testset "locking risk convolution" begin
         # A flat |δ| distribution on [0, 2δ₀] against thresholds spread across it. Both halves are
         # constructed, so the answer is arithmetic rather than whatever a fixture happens to produce.

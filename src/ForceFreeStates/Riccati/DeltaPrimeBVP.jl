@@ -6,6 +6,13 @@ const DELTA_PRIME_RESPONSE_MISMATCH = 1e-6
 # the small solution of a surface is not resolved.
 const UNRESOLVED_SMALL_SOLUTION = 1.0
 
+# In a short chain of surfaces, LAPACK's band storage (9N - 2 rows) can be
+# wider than the reduced system. Keep the original pivot order in this regime
+# to avoid amplifying elimination roundoff in the edge response. Limit each
+# dense ComplexF64 matrix to 4 MiB even for a single, high-order crossing.
+_use_dense_bvp(msing::Int, N::Int) =
+    (2 + 2 * msing) * N <= 9 * N - 2 && (2 + 4 * msing) * N <= 512
+
 """
     warn_unresolved_surfaces(bases, surfaces, rtol)
 
@@ -73,13 +80,13 @@ function compute_delta_prime_matrix(
     # Δ_EF: needs a vacuum edge in the assembled matrix.
     delta_ef = Matrix{ComplexF64}(undef, 0, 0)
     delta_ef_solutions = nothing
-    if extended_precision
+    if extended_precision || _use_dense_bvp(msing, N)
         M, col_edge = _assemble_bvp(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
         if wv !== nothing
             delta_ef, delta_ef_solutions = _solve_bvp_delta_ef(M, col_edge, msing, N, ipert_all)
         end
         # The raw side-major D' (Fortran gal_write_delta layout) feeds `pest3_decompose`; Riccati leaves the blocks unfilled.
-        delta_prime, delta_prime_raw, delta_prime_solutions = _solve_bvp_and_combine_pest3(M, msing, N, ipert_all, true)
+        delta_prime, delta_prime_raw, delta_prime_solutions = _solve_bvp_and_combine_pest3(M, msing, N, ipert_all, extended_precision)
     else
         delta_ef, delta_ef_solutions, delta_prime, delta_prime_raw, delta_prime_solutions = Utilities.with_blas_threads(1) do
             bvp = _assemble_bvp_banded(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
@@ -254,7 +261,7 @@ function _solve_bvp_delta_ef(M::Matrix{ComplexF64}, col_edge, msing::Int, N::Int
     Mc[bot, col_edge] .= I(N)               # Dirichlet edge: the edge coefficients equal the source
     B = zeros(ComplexF64, nMat, N)
     B[bot, :] .= I(N)                       # unit displacement, one column per edge poloidal mode
-    X = lu(Mc) \ B
+    X = lu!(Mc) \ B
     delta_ef = zeros(ComplexF64, 2msing, N)
     for j in 1:msing
         row_left = _col_left(j, N)[ipert_all[j]+N]
@@ -272,9 +279,9 @@ function _solve_bvp_and_combine_pest3(M::Matrix{ComplexF64}, msing::Int, N::Int,
     s2 = 2 * msing
     Tc = extended_precision ? Complex{Double64} : ComplexF64
     M_solve = Tc.(M)
-    M_lu = lu(M_solve; check=false)
+    M_lu = lu!(M_solve; check=false)
     use_lu = issuccess(M_lu)
-    M_pinv = use_lu ? nothing : pinv(M_solve)
+    M_pinv = use_lu ? nothing : pinv(Tc.(M))
     if !use_lu
         @warn "Δ' BVP: LU factorization singular (rank $(rank(M))/$nMat), using pseudo-inverse fallback"
     end

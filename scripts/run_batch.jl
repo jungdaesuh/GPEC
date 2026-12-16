@@ -157,15 +157,27 @@ function json_number(x)
     return string(Float64(x))
 end
 
-function write_json_summary(path, results, total_wall, throughput, peak_rss)
+# Each CLI task runs the same mode list. A failed task has no complete set of solve metrics.
+function batch_summary(results, modes, wall_s)
+    succeeded = count(r -> r.ok, results)
+    successful_solves = succeeded * max(1, length(modes))
+    solves_per_minute = wall_s > 0 ? 60.0 * successful_solves / wall_s : 0.0
+    post_task_maxima = Dict{Int,Float64}()
+    for r in results
+        r.worker_id > 0 && isfinite(r.rss_mib) || continue
+        post_task_maxima[r.worker_id] = max(get(post_task_maxima, r.worker_id, 0.0), r.rss_mib)
+    end
+    sum_worker_max_post_task_rss_mib = isempty(post_task_maxima) ? NaN : sum(values(post_task_maxima))
+    return (; tasks=length(results), succeeded, failed=length(results) - succeeded,
+        wall_s, successful_solves, solves_per_minute, sum_worker_max_post_task_rss_mib)
+end
+
+function write_json_summary(path, results, summary)
     open(path, "w") do io
         println(io, "{")
-        println(io, "  \"tasks\": ", length(results), ",")
-        println(io, "  \"succeeded\": ", count(r -> r.ok, results), ",")
-        println(io, "  \"failed\": ", count(r -> !r.ok, results), ",")
-        println(io, "  \"wall_s\": ", json_number(total_wall), ",")
-        println(io, "  \"solves_per_minute\": ", json_number(throughput), ",")
-        println(io, "  \"aggregate_peak_rss_mib\": ", json_number(peak_rss), ",")
+        for (key, value) in pairs(summary)
+            println(io, "  \"", key, "\": ", value isa Integer ? string(value) : json_number(value), ",")
+        end
         println(io, "  \"results\": [")
         for (i, r) in enumerate(results)
             comma = i == length(results) ? "" : ","
@@ -186,15 +198,10 @@ function write_json_summary(path, results, total_wall, throughput, peak_rss)
     return nothing
 end
 
-function write_toml_summary(path, results, total_wall, throughput, peak_rss)
-    summary = Dict{String,Any}(
-        "tasks" => length(results),
-        "succeeded" => count(r -> r.ok, results),
-        "failed" => count(r -> !r.ok, results),
-        "wall_s" => total_wall,
-        "solves_per_minute" => throughput,
-        "aggregate_peak_rss_mib" => peak_rss,
-        "results" => [Dict{String,Any}(
+function write_toml_summary(path, results, summary)
+    report = Dict{String,Any}(string(k) => v for (k, v) in pairs(summary))
+    report["results"] = [
+        Dict{String,Any}(
             "id" => r.id,
             "deck_dir" => r.deck_dir,
             "ok" => r.ok,
@@ -203,11 +210,11 @@ function write_toml_summary(path, results, total_wall, throughput, peak_rss)
             "worker_pid" => r.worker_pid,
             "rss_mib" => r.rss_mib,
             "metrics" => r.metrics,
-            "error" => something(r.error, ""),
-        ) for r in results],
-    )
+            "error" => something(r.error, "")
+        ) for r in results
+    ]
     open(path, "w") do io
-        TOML.print(io, summary)
+        TOML.print(io, report)
     end
     return nothing
 end
@@ -254,17 +261,7 @@ function main(args)
         end
         rethrow()
     end
-    total_wall = time() - wall_start
-    succeeded = count(r -> r.ok, results)
-    failed = length(results) - succeeded
-    throughput = total_wall > 0 ? 60.0 * length(results) / total_wall : 0.0
-    per_worker_peak = Dict{Int,Float64}()
-    for r in results
-        r.worker_id > 0 || continue
-        per_worker_peak[r.worker_id] = max(get(per_worker_peak, r.worker_id, 0.0),
-            isfinite(r.rss_mib) ? r.rss_mib : 0.0)
-    end
-    peak_rss = sum(values(per_worker_peak); init=0.0)
+    summary = batch_summary(results, options["nn"], time() - wall_start)
 
     println()
     @printf("%-32s %-6s %10s %8s %10s  %s\n", "id", "ok", "wall[s]", "worker", "rss[MiB]", "et1 / error")
@@ -278,15 +275,13 @@ function main(args)
             r.wall_s, r.worker_id, r.rss_mib, detail)
     end
     println()
-    @printf("Tasks: %d   succeeded: %d   failed: %d\n", length(results), succeeded, failed)
-    @printf("Wall: %.2f s   throughput: %.2f solves/min   aggregate peak worker RSS: %.1f MiB\n",
-        total_wall, throughput, peak_rss)
+    @printf("Tasks: %d   succeeded: %d   failed: %d\n", summary.tasks, summary.succeeded, summary.failed)
+    @printf("Wall: %.2f s   successful solves: %d   throughput: %.2f solves/min   sum of worker post-task RSS maxima: %.1f MiB\n",
+        summary.wall_s, summary.successful_solves, summary.solves_per_minute, summary.sum_worker_max_post_task_rss_mib)
 
-    options["json_out"] === nothing || write_json_summary(options["json_out"], results,
-        total_wall, throughput, peak_rss)
-    options["toml_out"] === nothing || write_toml_summary(options["toml_out"], results,
-        total_wall, throughput, peak_rss)
-    return failed == 0 ? 0 : 1
+    options["json_out"] === nothing || write_json_summary(options["json_out"], results, summary)
+    options["toml_out"] === nothing || write_toml_summary(options["toml_out"], results, summary)
+    return summary.failed == 0 ? 0 : 1
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__

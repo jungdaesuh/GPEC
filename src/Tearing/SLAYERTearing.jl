@@ -258,8 +258,9 @@ function run_slayer_from_inputs(model::InnerLayer.InnerLayerModel,
                 filter_above_poles=config.filter_above_poles,
                 filter_outside_re=config.filter_outside_re,
                 gamma_gap_threshold=config.gamma_gap_threshold,
-                residual=(config.polish_roots || winding) ? sc : nothing,
+                residual=(config.polish_roots || config.polish_poles || winding) ? sc : nothing,
                 polish=config.polish_roots,
+                polish_poles=config.polish_poles,
                 validity_rtol=config.validity_rtol,
                 classification=classification)
             :no_root in gr.warning_flags && @warn(

@@ -91,18 +91,12 @@ end
             h = cx.h[idxL]
             inv_h = cx.inv_h[idxL]
             dL = lambda - cx.inner[idxL]
-            t = dL * inv_h
-            # Exact contraction order matching FastInterpolations' compiled CubicSeriesInterpolant kernel.
-            c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
-            wyL = 1.0 - t
-            wyR = t
-            wzL = fma(c, t, -2.0 * c)
-            wzR = (-c) * t + (-c)
+            weights = _series_weights(h, inv_h, dL)
             y = base.y
             z = base.z
-            wb = bhat * fma(wyR, y[idxR, 1], wyL * y[idxL, 1] + (wzR * z[idxR, 1] + wzL * z[idxL, 1]))
-            wd = dhat * fma(wyR, y[idxR, 2], wyL * y[idxL, 2] + (wzR * z[idxR, 2] + wzL * z[idxL, 2]))
-            fl = fma(wyR, y[idxR, col], wyL * y[idxL, col] + (wzR * z[idxR, col] + wzL * z[idxL, col]))
+            wb = bhat * _series_value(weights, y[idxL, 1], y[idxR, 1], z[idxL, 1], z[idxR, 1])
+            wd = dhat * _series_value(weights, y[idxL, 2], y[idxR, 2], z[idxL, 2], z[idxR, 2])
+            fl = _series_value(weights, y[idxL, col], y[idxR, col], z[idxL, col], z[idxR, col])
         end
         return wb, wd, ComplexF64(fl, 0.0)
     end

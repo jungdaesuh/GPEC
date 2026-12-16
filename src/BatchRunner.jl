@@ -48,8 +48,9 @@ One deck run for [`run_batch`](@ref).
     `gpec.h5`. When `true`, `output_dir` is required and the worker writes
     `gpec.h5` (or `gpec_n<n>.h5` for a multi-`n` task) there.
   - `output_dir::Union{Nothing,String}`: isolated output directory when `write_output=true`.
-  - `shared_auto_grid::Bool`: with more than one mode and an `"auto"` grid, refine the two-pass
-    equilibrium once for the whole mode list and reuse it (and its local-stability result).
+  - `shared_auto_grid::Bool`: in memory, reuse a non-kinetic two-pass auto grid and its local
+    stability result across modes. File output always refines each mode independently so its
+    recorded single-mode deck can reproduce the calculation.
 """
 struct BatchTask
     id::String
@@ -597,7 +598,7 @@ function _atomic_toml(path::AbstractString, data)
     open(tmp, "w") do io
         TOML.print(io, data)
     end
-    mv(tmp, path; force=true)
+    GPEC._publish_file(tmp, path)
     return nothing
 end
 
@@ -706,13 +707,15 @@ function _run_task(req)
     raw_out = String(get(req, "output_dir", ""))
     out_dir = isempty(raw_out) ? nothing : raw_out
     modes = Int.(get(req, "nn_modes", Int[]))
-    shared_auto = Bool(get(req, "shared_auto_grid", true))
+    # Each saved deck describes only its own mode, so it must reproduce its grid independently.
+    shared_auto = !write_output && Bool(get(req, "shared_auto_grid", true))
+    git_version = write_output ? GPEC._gpec_git_version() : "unknown"
 
     inputs, eq_config, additional = GPEC.build_inputs_from_toml(deck)
 
     if isempty(modes)
         out_dir !== nothing && _apply_output!(inputs, out_dir, "gpec.h5")
-        res = GPEC.main_from_inputs(inputs, eq_config, additional, deck, "batch";
+        res = GPEC.main_from_inputs(inputs, eq_config, additional, deck, git_version;
             write_output=write_output, _store_solution=write_output, _retain_mats=write_output)
         return _metrics(res)
     end
@@ -751,7 +754,7 @@ function _run_task(req)
         ffs isa AbstractDict || error("[ForceFreeStates] must be a TOML table")
         ffs["nn"] = n
         out_dir !== nothing && _apply_output!(inputs_n, out_dir, "gpec_n$(n).h5")
-        res = GPEC.main_from_inputs(inputs_n, eq_config, additional, deck, "batch";
+        res = GPEC.main_from_inputs(inputs_n, eq_config, additional, deck, git_version;
             write_output=write_output, equil=shared_eq, local_stability=shared_ls,
             _store_solution=write_output, _retain_mats=write_output)
         if shared_eq !== nothing && res.equil === shared_eq
@@ -1538,14 +1541,16 @@ function run_batch(
         worker = nothing
         in_flight = Dict{String,_InFlightEntry}()
         has_solo = false
+        # A claim stays owned until dispatch registration, requeue, or terminal failure.
+        claimed_idx = nothing
 
         function consume_message!(msg::Dict{String,Any}, w::_Worker)
             entry = _match_reply(msg, wid, in_flight)
             entry === nothing && return false
-            delete!(in_flight, entry.run_id)
-            isempty(in_flight) && (has_solo = false)
             res = _parse_task_response(entry, tasks[entry.task_idx], wid, w.pid, w.log_path)
             record_terminal!(entry.task_idx, res)
+            delete!(in_flight, entry.run_id)
+            isempty(in_flight) && (has_solo = false)
             return true
         end
 
@@ -1603,11 +1608,15 @@ function run_batch(
 
         try
             while true
+                lock(state_lock) do
+                    shutdown[] || _EXITING[]
+                end && break
                 # Fill free slots on this worker up to slots_per_worker (or 1 for a solo_retry task).
                 while length(in_flight) < slots_per_worker && !has_solo
                     claimed = try_take_task!(isempty(in_flight), has_solo)
                     claimed === nothing && break
                     idx, att, is_solo = claimed
+                    claimed_idx = idx
 
                     if worker !== nothing && !isopen(worker.channel) && isempty(in_flight)
                         drop_worker(worker)
@@ -1621,11 +1630,13 @@ function run_batch(
                                 requeue_task_unlocked!(idx)
                                 notify(work_cond; all=true)
                             end
+                            claimed_idx = nothing
                             return nothing
                         end
                         if started isa Exception
                             record_terminal!(idx, _failure(tasks[idx], wid, 0.0,
                                 "worker startup failed: " * sprint(showerror, started)))
+                            claimed_idx = nothing
                             # Other workers may still finish the remaining tasks; give up this loop.
                             return nothing
                         end
@@ -1636,16 +1647,28 @@ function run_batch(
                     run_id = "w$(wid)_g$(worker.gen)_t$(idx)_a$(att)_s$(seq)"
                     req_path = joinpath(ipc_dir, "req_$(run_id).toml")
                     resp_path = joinpath(ipc_dir, "resp_$(run_id).toml")
-                    _write_request(req_path, tasks[idx], resolved_output_dirs[idx])
                     start_t = time()
-                    req_line = _json_encode_obj(
-                        "run_id" => run_id,
-                        "worker_id" => wid,
-                        "task_id" => idx,
-                        "attempt" => att,
-                        "req_path" => req_path,
-                        "resp_path" => resp_path,
-                    )
+                    req_line = try
+                        _write_request(req_path, tasks[idx], resolved_output_dirs[idx])
+                        _json_encode_obj(
+                            "run_id" => run_id,
+                            "worker_id" => wid,
+                            "task_id" => idx,
+                            "attempt" => att,
+                            "req_path" => req_path,
+                            "resp_path" => resp_path
+                        )
+                    catch err
+                        err isa InterruptException && rethrow()
+                        record_terminal!(
+                            idx,
+                            _failure(tasks[idx], wid, time() - start_t,
+                                "failed to prepare worker request for task '$(tasks[idx].id)': " * sprint(showerror, err);
+                                worker_pid=worker.pid)
+                        )
+                        claimed_idx = nothing
+                        continue
+                    end
                     write_ok = true
                     try
                         write(worker.proc, req_line, '\n')
@@ -1658,6 +1681,7 @@ function run_batch(
                         in_flight[run_id] = _InFlightEntry(
                             run_id, idx, att, req_path, resp_path, start_t, start_t + Float64(task_timeout_s)
                         )
+                        claimed_idx = nothing
                         is_solo && (has_solo = true)
                     else
                         # Dispatch never reached the worker: re-queue idx (bounded) and resolve prior in-flight tasks.
@@ -1680,6 +1704,7 @@ function run_batch(
                             end
                             notify(work_cond; all=true)
                         end
+                        claimed_idx = nothing
                         break
                     end
                 end
@@ -1705,8 +1730,10 @@ function run_batch(
                 min_deadline = minimum(e.deadline for e in values(in_flight))
                 wait_s = max(0.0, min_deadline - time())
                 if wait_s > 0.0 && !isready(w.channel) && isopen(w.channel)
-                    Base.timedwait(() -> isready(w.channel) || !isopen(w.channel), wait_s; pollint=0.01)
+                    Base.timedwait(() -> isready(w.channel) || !isopen(w.channel) || lock(() -> shutdown[], state_lock), wait_s; pollint=0.01)
                 end
+
+                lock(() -> shutdown[], state_lock) && break
 
                 # Always drain buffered replies before evaluating timeouts or worker exit.
                 drain_ready!(w)
@@ -1757,9 +1784,21 @@ function run_batch(
                     handle_worker_crash!(w)
                 end
             end
+        catch
+            lock(state_lock) do
+                shutdown[] = true
+                notify(work_cond; all=true)
+            end
+            rethrow()
         finally
             wpid = worker === nothing ? 0 : worker.pid
             wlog = worker === nothing ? "" : worker.log_path
+            if claimed_idx !== nothing
+                idx = claimed_idx::Int
+                record_terminal!(idx, _failure(tasks[idx], wid, 0.0,
+                    "worker loop $(wid) terminated unexpectedly while dispatching task '$(tasks[idx].id)'";
+                    worker_pid=wpid))
+            end
             drop_worker(worker)
             worker = nothing
             if !isempty(in_flight)
@@ -1787,14 +1826,7 @@ function run_batch(
             push!(worker_tasks, Threads.@spawn worker_loop(wid))
         end
         for task in worker_tasks
-            try
-                wait(task)
-            catch err
-                if err isa InterruptException ||
-                   (err isa TaskFailedException && err.task.exception isa InterruptException)
-                    rethrow()
-                end
-            end
+            wait(task)
         end
 
         for i in eachindex(tasks)

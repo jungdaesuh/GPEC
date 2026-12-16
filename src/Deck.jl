@@ -24,7 +24,7 @@ const _ODE_DECK_KEYS = ("eulerlagrange_tolerance", "save_interval")
 const _FORWARD_DECK_KEYS = ("renorm_threshold", "numsteps_init", "numunorms_init")
 const _SEARCH_DECK_KEYS = ("scan_mode", "Q_re_range", "Q_im_range", "nre", "nim", "amr_passes", "amr_max_cells", "boxes",
     "multi_box_prescreen_n", "pole_threshold", "pole_threshold_adaptive", "filter_above_poles", "filter_outside_re",
-    "gamma_gap_threshold", "polish_roots", "validity_rtol", "root_classification", "store_scan")
+    "gamma_gap_threshold", "polish_roots", "polish_poles", "validity_rtol", "root_classification", "store_scan")
 const _KINETIC_FILE_HOME = "name the kinetic-profile file once, as kinetic_file (and kinetic_group) in [Equilibrium]"
 const _MOVED_KEYS = Dict{String,Dict{String,String}}(
     "ForceFreeStates" => Dict{String,String}(

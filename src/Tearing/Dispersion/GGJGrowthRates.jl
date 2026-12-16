@@ -32,7 +32,7 @@ _residual_domain_radius(::GGJDispersion, Q::ComplexF64) = 0.9 * max(imag(Q), 0.0
     ggj_growth_rates(mc::MultiSurfaceCouplingFull;
                      gamma_range, omega_range,
                      nre0=40, nim0=40, passes=4, max_cells=2_000_000,
-                     polish=true, winding_rfrac=0.5,
+                     polish=true, polish_poles=false, winding_rfrac=0.5,
                      parallel=Utilities._use_threads()) -> (GrowthRateResult, AMRResult)
 
 Tearing growth rates of any `ToroidalLayerModel` inner layer matched through the full 4m × 4m determinant `mc`
@@ -57,7 +57,7 @@ function ggj_growth_rates(mc::MultiSurfaceCouplingFull;
     gamma_range::NTuple{2,<:Real}, omega_range::NTuple{2,<:Real},
     nre0::Integer=40, nim0::Integer=40, passes::Integer=4,
     max_cells::Integer=2_000_000,
-    polish::Bool=true, winding_rfrac::Real=0.5,
+    polish::Bool=true, polish_poles::Bool=false, winding_rfrac::Real=0.5,
     parallel::Bool=Utilities._use_threads())
     gamma_range[1] > 0 && gamma_range[2] > gamma_range[1] ||
         throw(ArgumentError("ggj_growth_rates: gamma_range must satisfy 0 < γ_min < γ_max; got $(gamma_range). " *
@@ -70,7 +70,7 @@ function ggj_growth_rates(mc::MultiSurfaceCouplingFull;
     im_range = (Float64(gamma_range[1]) * τ, Float64(gamma_range[2]) * τ)
     amr = amr_scan(g, re_range, im_range; nre0=nre0, nim0=nim0, passes=passes,
         max_cells=max_cells, parallel=parallel)
-    gr = find_growth_rates(amr, τ; residual=g, polish=polish,
+    gr = find_growth_rates(amr, τ; residual=g, polish=polish, polish_poles=polish_poles,
         classification=:winding, winding_rfrac=winding_rfrac)
     :no_root in gr.warning_flags && @warn "ggj_growth_rates: no root found in the box; gamma = 0 is a placeholder"
     :winding_unresolved in gr.warning_flags &&

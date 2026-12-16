@@ -22,6 +22,7 @@ module Equilibrium
 # --- Module-level Dependencies ---
 
 using Printf, OrdinaryDiffEqVerner, OrdinaryDiffEqLowOrderRK, DiffEqCallbacks, LinearAlgebra, HDF5
+using OrdinaryDiffEqVerner: @muladd, @..
 using Statistics: median
 using Roots
 using TOML
@@ -71,5 +72,11 @@ export wants_two_pass, refined_psi_grid, merge_mandatory_nodes, bracket_mandator
 export compute_jac_delpsi, compute_sqrt_jac_delpsi, compute_sqrtamat, rootarea_to_area_weight, area_to_rootarea_weight
 
 include("Output.jl")
+
+function __init__()
+    _VERN9_PAIR2_MODE[] = Int8(-1)
+    _VERN9_JIT_FMA[] = Int8(-1)
+    return nothing
+end
 
 end # module Equilibrium

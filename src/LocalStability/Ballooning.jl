@@ -199,7 +199,7 @@ end
 # scalarized). StaticArrays' `dot` evaluates `x₁y₁ + x₂y₂ + x₃y₃` without FMA, which perturbs
 # near-axis cancellation in the surface background at the 1e-9 level.
 @inline _ballooning_dot3(a::SVector{3,Float64}, b::SVector{3,Float64}) =
-    muladd(a[3], b[3], muladd(a[2], b[2], a[1] * b[1]))
+    fma(a[3], b[3], fma(a[2], b[2], a[1] * b[1]))
 
 # Determinant of a 2×2 matrix in the exact operation order of `LinearAlgebra.det`
 # (triangular short-circuit, otherwise generic LU with row-maximum pivoting).
@@ -489,6 +489,9 @@ function reset_caches!()
     _reset_ballooning_pprime_basis_hits!()
     _reset_ballooning_direct_cubic_hits!()
     _reset_ballooning_fast_eval_hits!()
+    _DP5_PAIR2_MODE[] = Int8(-1)
+    _BALLOONING_INTERP_VEC_MODE[] = Int8(-1)
+    _BALLOONING_INTERP_RANGE_MODE[] = Int8(-1)
     return nothing
 end
 
@@ -2445,16 +2448,66 @@ end
     )
 end
 
+# Compile-time flag (included in Julia's pkgimage cache key): `true` under `--check-bounds=yes`
+# where `@inbounds` is disabled inside `FastInterpolations._cubic_payload_kernel!`, disabling
+# SLP packing and switching its nested `muladd` loop to 3 contracted FMAs on FMA targets; `false`
+# under default `--check-bounds=auto`/`no`. Constant-folding before inlining keeps
+# `_dp5_integrate_ballooning_loop` single-branch and avoids IR/compile-time blowup across the 7
+# inlined DP5 stages. Non-FMA targets (`Val(0)`) always use pure unfused arithmetic matching
+# `FastInterpolations` regardless of bounds mode.
+const _BALLOONING_BOUNDS_CHECKED = Base.JLOptions().check_bounds == 1
+
 @inline function _ballooning_eval_6ch(
     yp::Matrix{Float64}, zp::Matrix{Float64},
-    idxL::Int, h::Float64, inv_h::Float64, dL::Float64
+    idxL::Int, h::Float64, inv_h::Float64, dL::Float64,
+    ::Val{0}
 )
     idxR = idxL + 1
     t = dL * inv_h
-    # Exact contraction order matching FastInterpolations' compiled CubicSeriesInterpolant kernel.
-    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
     wyL = 1.0 - t
     wyR = t
+    # Pure unfused evaluation matching `FastInterpolations._compute_anchor_weights` and
+    # `_cubic_payload_kernel!` on targets without hardware FMA (e.g. `-Cgeneric`).
+    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
+    wzL = c * t + (-2.0 * c)
+    wzR = (-c) * t + (-c)
+    @inbounds begin
+        c1 = wyR * yp[1, idxR] + (wyL * yp[1, idxL] + (wzR * zp[1, idxR] + wzL * zp[1, idxL]))
+        c2 = wyR * yp[2, idxR] + (wyL * yp[2, idxL] + (wzR * zp[2, idxR] + wzL * zp[2, idxL]))
+        c3 = wyR * yp[3, idxR] + (wyL * yp[3, idxL] + (wzR * zp[3, idxR] + wzL * zp[3, idxL]))
+        c4 = wyR * yp[4, idxR] + (wyL * yp[4, idxL] + (wzR * zp[4, idxR] + wzL * zp[4, idxL]))
+        c5 = wyR * yp[5, idxR] + (wyL * yp[5, idxL] + (wzR * zp[5, idxR] + wzL * zp[5, idxL]))
+        c6 = wyR * yp[6, idxR] + (wyL * yp[6, idxL] + (wzR * zp[6, idxR] + wzL * zp[6, idxL]))
+    end
+    return c1, c2, c3, c4, c5, c6
+end
+
+@inline function _ballooning_eval_6ch(
+    yp::Matrix{Float64}, zp::Matrix{Float64},
+    idxL::Int, h::Float64, inv_h::Float64, dL::Float64,
+    ::Val
+)
+    idxR = idxL + 1
+    t = dL * inv_h
+    wyL = 1.0 - t
+    wyR = t
+    if _BALLOONING_BOUNDS_CHECKED
+        c = h * h * (1.0 / 6.0) * fma(-t, t, t)
+        wzL = fma(c, t, -2.0 * c)
+        wzR = fma(-c, t, -c)
+        @inbounds begin
+            c1 = fma(wyR, yp[1, idxR], fma(wyL, yp[1, idxL], fma(wzR, zp[1, idxR], wzL * zp[1, idxL])))
+            c2 = fma(wyR, yp[2, idxR], fma(wyL, yp[2, idxL], fma(wzR, zp[2, idxR], wzL * zp[2, idxL])))
+            c3 = fma(wyR, yp[3, idxR], fma(wyL, yp[3, idxL], fma(wzR, zp[3, idxR], wzL * zp[3, idxL])))
+            c4 = fma(wyR, yp[4, idxR], fma(wyL, yp[4, idxL], fma(wzR, zp[4, idxR], wzL * zp[4, idxL])))
+            c5 = fma(wyR, yp[5, idxR], fma(wyL, yp[5, idxL], fma(wzR, zp[5, idxR], wzL * zp[5, idxL])))
+            c6 = fma(wyR, yp[6, idxR], fma(wyL, yp[6, idxL], fma(wzR, zp[6, idxR], wzL * zp[6, idxL])))
+        end
+        return c1, c2, c3, c4, c5, c6
+    end
+    # Exact contraction order matching FastInterpolations' compiled CubicSeriesInterpolant kernel
+    # under `--check-bounds=auto`/`no` on FMA targets (register-only, zero scratch-array I/O).
+    c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
     wzL = fma(c, t, -2.0 * c)
     wzR = (-c) * t + (-c)
     @inbounds begin
@@ -2468,8 +2521,10 @@ end
     return c1, c2, c3, c4, c5, c6
 end
 
-@inline function _ballooning_eval_6ch_at(ctx::_FastBallooningCubic6Vec, poloidal_angle::Float64)
-    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+@inline function _ballooning_eval_6ch_t(
+    ctx::_FastBallooningCubic6Vec, poloidal_angle::Float64, pair_mode::Val{M}
+) where {M}
+    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN, NaN)
     theta_min = ctx.theta_min
     theta_period = ctx.theta_period
     # For finite Float64, `x - floor(x) === mod(x, 1.0)` bit-for-bit (exact power-of-two period,
@@ -2477,7 +2532,7 @@ end
     theta_wrapped = (theta_min == 0.0 && theta_period == 1.0) ? (poloidal_angle - floor(poloidal_angle)) :
         mod(poloidal_angle - theta_min, theta_period) + theta_min
     u = theta_wrapped - theta_min
-    isfinite(u) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+    isfinite(u) || return (NaN, NaN, NaN, NaN, NaN, NaN, NaN)
     n_cells = ctx.n_cells
     idx = clamp(unsafe_trunc(Int, u * ctx.inv_h_nom) + 1, 1, n_cells)
     x = ctx.x
@@ -2496,42 +2551,50 @@ end
         h = ctx.h[idx]
         inv_h = ctx.inv_h[idx]
     end
-    return _ballooning_eval_6ch(ctx.yp, ctx.zp, idx, h, inv_h, theta_wrapped - xL)
+    dL = theta_wrapped - xL
+    c1, c2, c3, c4, c5, c6 = _ballooning_eval_6ch(ctx.yp, ctx.zp, idx, h, inv_h, dL, pair_mode)
+    return (c1, c2, c3, c4, c5, c6, dL * inv_h)
 end
 
-@inline function _ballooning_eval_6ch_at(ctx::_FastBallooningCubic6Range, poloidal_angle::Float64)
-    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+@inline function _ballooning_eval_6ch_t(
+    ctx::_FastBallooningCubic6Range, poloidal_angle::Float64, pair_mode::Val{M}
+) where {M}
+    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN, NaN)
     theta_min = ctx.theta_min
     theta_period = ctx.theta_period
     theta_wrapped = (theta_min == 0.0 && theta_period == 1.0) ? (poloidal_angle - floor(poloidal_angle)) :
         mod(poloidal_angle - theta_min, theta_period) + theta_min
     u = theta_wrapped - theta_min
-    isfinite(u) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+    isfinite(u) || return (NaN, NaN, NaN, NaN, NaN, NaN, NaN)
     n_cells = ctx.n_cells
     h = ctx.h
     inv_h = ctx.inv_h
     idx = clamp(unsafe_trunc(Int, u * inv_h) + 1, 1, n_cells)
-    xL = idx == 1 ? theta_min : muladd(Float64(idx - 1), h, theta_min)
+    xL = idx == 1 ? theta_min : _dp5_scalar_muladd(pair_mode, Float64(idx - 1), h, theta_min)
     if theta_wrapped < xL && idx > 1
         idx -= 1
-        xL = idx == 1 ? theta_min : muladd(Float64(idx - 1), h, theta_min)
+        xL = idx == 1 ? theta_min : _dp5_scalar_muladd(pair_mode, Float64(idx - 1), h, theta_min)
     elseif idx < n_cells
-        xR = muladd(Float64(idx), h, theta_min)
+        xR = _dp5_scalar_muladd(pair_mode, Float64(idx), h, theta_min)
         if theta_wrapped >= xR
             idx += 1
             xL = xR
         end
     end
-    return _ballooning_eval_6ch(ctx.yp, ctx.zp, idx, h, inv_h, theta_wrapped - xL)
+    dL = theta_wrapped - xL
+    c1, c2, c3, c4, c5, c6 = _ballooning_eval_6ch(ctx.yp, ctx.zp, idx, h, inv_h, dL, pair_mode)
+    return (c1, c2, c3, c4, c5, c6, dL * inv_h)
 end
 
-@inline function _ballooning_eval_6ch_at(ctx::_FastBallooningCubic6Padded{UNIT}, poloidal_angle::Float64) where {UNIT}
-    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+@inline function _ballooning_eval_6ch_t(
+    ctx::_FastBallooningCubic6Padded{UNIT}, poloidal_angle::Float64, pair_mode::Val{M}
+) where {UNIT,M}
+    isfinite(poloidal_angle) || return (NaN, NaN, NaN, NaN, NaN, NaN, NaN)
     u = if UNIT
         poloidal_angle - floor(poloidal_angle)
     else
         q = (poloidal_angle - ctx.theta_min) * ctx.inv_period
-        isfinite(q) || return (NaN, NaN, NaN, NaN, NaN, NaN)
+        isfinite(q) || return (NaN, NaN, NaN, NaN, NaN, NaN, NaN)
         q - floor(q)
     end
     s = u * ctx.n_cells_f
@@ -2541,28 +2604,80 @@ end
     c = t * (1.0 - t)
     wyL = 1.0 - t
     wyR = t
-    wzL = fma(c, t, -2.0 * c)
-    wzR = fma(-c, t, -c)
     @inbounds begin
         yL = ctx.y8[idxL]
         yR = ctx.y8[idxL + 1]
         zL = ctx.z8_sc[idxL]
         zR = ctx.z8_sc[idxL + 1]
     end
-    v = muladd(wyR, yR, muladd(wyL, yL, muladd(wzR, zR, wzL * zL)))
-    return @inbounds (v[1], v[2], v[3], v[4], v[5], v[6])
+    if pair_mode === Val(0)
+        wzL = c * t + (-2.0 * c)
+        wzR = (-c) * t + (-c)
+        v = wyR * yR + (wyL * yL + (wzR * zR + wzL * zL))
+    else
+        wzL = fma(c, t, -2.0 * c)
+        wzR = fma(-c, t, -c)
+        v = fma.(wyR, yR, fma.(wyL, yL, fma.(wzR, zR, wzL * zL)))
+    end
+    return @inbounds (v[1], v[2], v[3], v[4], v[5], v[6], t)
+end
+
+@inline function _ballooning_eval_6ch_at_inline(
+    ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range,_FastBallooningCubic6Padded},
+    poloidal_angle::Float64,
+    pair_mode::Val{M}
+) where {M}
+    c1, c2, c3, c4, c5, c6, _ = _ballooning_eval_6ch_t(ctx, poloidal_angle, pair_mode)
+    return (c1, c2, c3, c4, c5, c6)
+end
+
+# Non-inlined entry points so callers compiled at `@optlevel 0` (e.g. test suites) execute the
+# package's `-O2` target contraction (or explicit `pair_mode`) rather than recompiling at `-O0`.
+@noinline function _ballooning_eval_6ch_at(
+    ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range,_FastBallooningCubic6Padded},
+    poloidal_angle::Float64,
+    pair_mode::Val{M}
+) where {M}
+    return _ballooning_eval_6ch_at_inline(ctx, poloidal_angle, pair_mode)
+end
+
+@noinline function _ballooning_eval_6ch_at(
+    ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range,_FastBallooningCubic6Padded},
+    poloidal_angle::Float64
+)
+    if _ballooning_interp_mode(ctx) == Int8(0)
+        return _ballooning_eval_6ch_at_inline(ctx, poloidal_angle, Val(0))
+    else
+        return _ballooning_eval_6ch_at_inline(ctx, poloidal_angle, Val(1))
+    end
+end
+
+@inline function _ballooning_fg(
+    ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range,_FastBallooningCubic6Padded},
+    poloidal_angle::Float64,
+    interp_mode::Val{I}
+) where {I}
+    periodic, peculiar_1st, peculiar_2nd, kappaw_periodic, kappaw_secular, jac_chiprime, t =
+        _ballooning_eval_6ch_t(ctx, poloidal_angle, interp_mode)
+    f = (periodic + poloidal_angle * peculiar_1st + poloidal_angle^2 * peculiar_2nd) / jac_chiprime
+    kappaw = kappaw_periodic - poloidal_angle * kappaw_secular
+    # On unfused `FastInterpolations` (`Val(0)`), constant channel 7 evaluates `t * c + (1 - t) * c`
+    # which can differ from `c` by 1 ULP; mirroring that on `Val(0)` preserves bit-exact parity
+    # while native FMA (`Val(1)`) folds away to `ctx.pprime_chiprime` at compile time.
+    pprime = interp_mode === Val(0) ? (t * ctx.pprime_chiprime + (1.0 - t) * ctx.pprime_chiprime) : ctx.pprime_chiprime
+    g = -2.0 * jac_chiprime * pprime * kappaw
+    return f, g
 end
 
 @inline function _ballooning_fg(
     ctx::Union{_FastBallooningCubic6Vec,_FastBallooningCubic6Range,_FastBallooningCubic6Padded},
     poloidal_angle::Float64
 )
-    periodic, peculiar_1st, peculiar_2nd, kappaw_periodic, kappaw_secular, jac_chiprime =
-        _ballooning_eval_6ch_at(ctx, poloidal_angle)
-    f = (periodic + poloidal_angle * peculiar_1st + poloidal_angle^2 * peculiar_2nd) / jac_chiprime
-    kappaw = kappaw_periodic - poloidal_angle * kappaw_secular
-    g = -2.0 * jac_chiprime * ctx.pprime_chiprime * kappaw
-    return f, g
+    if _ballooning_interp_mode(ctx) == Int8(0)
+        return _ballooning_fg(ctx, poloidal_angle, Val(0))
+    else
+        return _ballooning_fg(ctx, poloidal_angle, Val(1))
+    end
 end
 
 # ---- Self-contained Dormand-Prince 5(4) FSAL adaptive stepper --------------------
@@ -2603,6 +2718,9 @@ end
 @inline _ballooning_fg(ctx::_GenericBallooningEval, poloidal_angle::Float64) =
     _ballooning_fg(ctx.itp, ctx.coeffs, ctx.theta_min, ctx.theta_period, ctx.hint, poloidal_angle)
 
+@inline _ballooning_fg(ctx::_GenericBallooningEval, poloidal_angle::Float64, ::Val) =
+    _ballooning_fg(ctx, poloidal_angle)
+
 # Out-of-place RHS `dy/dθ` of the ideal ballooning equation, mirroring
 # `compute_ballooning_ode`. Interpolation pieces are passed separately so the hot
 # stage loop never builds a parameter NamedTuple.
@@ -2624,10 +2742,17 @@ end
     return SVector(y[2] / f, g * y[1])
 end
 
+@inline function _ballooning_rhs(
+    y::SVector{2,Float64}, ctx, poloidal_angle::Float64, pair_mode::Val{M}
+) where {M}
+    f, g = _ballooning_fg(ctx, poloidal_angle, pair_mode)
+    return SVector(y[2] / f, g * y[1])
+end
+
 # FastPower.fastpower-equivalent approximate `x^y` (same Float32 log2 polynomial) used by
 # OrdinaryDiffEq's PI controller, avoiding a direct FastPower dependency. Falls back to exact
 # `x^y` for Float32 subnormals/overflow (`< floatmin(Float32)` or non-finite).
-@inline function _ballooning_fastlog2(x::Float32)::Float32
+@inline function _ballooning_fastlog2(x::Float32, ::Val{0})::Float32
     a = 0.338953f0
     b = 1.8596461f0
     c = 0.523692f0
@@ -2641,11 +2766,32 @@ end
         expo -= 0x7e
     end
     signif = reinterpret(Float32, ux2i)
-    quot = muladd(signif, a, b) / (signif + c)
-    return muladd(signif - 1.0f0, quot, expo)
+    quot = (signif * a + b) / (signif + c)
+    return (signif - 1.0f0) * quot + Float32(expo)
 end
 
-@inline function _ballooning_fastpower(x::Float64, y::Float64)
+@inline function _ballooning_fastlog2(x::Float32, ::Val)::Float32
+    a = 0.338953f0
+    b = 1.8596461f0
+    c = 0.523692f0
+    ux1i = reinterpret(UInt32, x)
+    expo = Int32((ux1i & 0x7F800000) >> 23)
+    if iszero(ux1i & 0x00400000)
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f800000
+        expo -= 0x7f
+    else
+        ux2i = (ux1i & 0x007FFFFF) | 0x3f000000
+        expo -= 0x7e
+    end
+    signif = reinterpret(Float32, ux2i)
+    quot = fma(signif, a, b) / (signif + c)
+    return fma(signif - 1.0f0, quot, Float32(expo))
+end
+
+@inline _ballooning_fastlog2(x::Float32)::Float32 =
+    _dp5_pair2_mode() == Int8(0) ? _ballooning_fastlog2(x, Val(0)) : _ballooning_fastlog2(x, Val(1))
+
+@inline function _ballooning_fastpower(x::Float64, y::Float64, pair_mode::Val)
     if iszero(x)
         return 0.0
     elseif x < 0.0 || !isfinite(x) || !isfinite(y)
@@ -2656,9 +2802,13 @@ end
         if !isfinite(xf) || xf < floatmin(Float32)
             return x^y
         end
-        return convert(Float64, @fastmath exp2(convert(Float32, y) * _ballooning_fastlog2(xf)))
+        lg = _ballooning_fastlog2(xf, pair_mode)
+        return convert(Float64, @fastmath exp2(convert(Float32, y) * lg))
     end
 end
+
+@inline _ballooning_fastpower(x::Float64, y::Float64) =
+    _dp5_pair2_mode() == Int8(0) ? _ballooning_fastpower(x, y, Val(0)) : _ballooning_fastpower(x, y, Val(1))
 
 # OrdinaryDiffEq's `ODE_DEFAULT_NORM` for an `SVector{2}`: RMS norm.
 @inline _ballooning_norm2(y::SVector{2,Float64}) =
@@ -2702,6 +2852,131 @@ function _dp5_integrate_ballooning(
     )
 end
 
+@inline function _sv2_fma(
+    a::Float64, k::SVector{2,Float64}, acc::SVector{2,Float64}
+)::SVector{2,Float64}
+    return SVector{2,Float64}(fma(a, k[1], acc[1]), fma(a, k[2], acc[2]))
+end
+
+@inline _sv2_acc(::Val{0}, a::Float64, k::SVector{2,Float64}, acc::SVector{2,Float64})::SVector{2,Float64} =
+    a * k + acc
+@inline _sv2_acc(::Val, a::Float64, k::SVector{2,Float64}, acc::SVector{2,Float64})::SVector{2,Float64} =
+    _sv2_fma(a, k, acc)
+
+@inline _dp5_scalar_fma(::Val{0}, a::Float64, b::Float64, c::Float64)::Float64 = a * b + c
+@inline _dp5_scalar_fma(::Val, a::Float64, b::Float64, c::Float64)::Float64 = fma(a, b, c)
+
+@inline _dp5_scalar_muladd(::Val{0}, a::Float64, b::Float64, c::Float64)::Float64 = a * b + c
+@inline _dp5_scalar_muladd(::Val, a::Float64, b::Float64, c::Float64)::Float64 = fma(a, b, c)
+
+# Probe the active runtime LLVM backend's compiled `muladd(a2, x2, a1 * x1)` contraction order
+# once at runtime (reading probe inputs from a `Ref` prevents `:consistent` constant-folding to
+# interpreter `Base.muladd`, and tagging by `(cpu_target, Sys.CPU_NAME)` prevents a portable
+# `-Cgeneric` pkgimage loaded on an FMA host from reusing its AOT non-FMA probe specialization):
+# 1 = `fma(a1, x1, a2 * x2)`, 2 = `fma(a2, x2, a1 * x1)`, 0 = unfused.
+# Reset to `-1` in `reset_caches!()` (called by `LocalStability.__init__()`).
+const _DP5_PAIR2_PROBE_ARGS = Ref((1.0 + 2.0^-27, 1.0 + 2.0^-26, -(1.0 + 2.0^-28), 1.0 + 2.0^-25))
+@noinline _probe_dp5_pair2(::Val, a1::Float64, x1::Float64, a2::Float64, x2::Float64) =
+    muladd(a2, x2, a1 * x1)
+const _DP5_PAIR2_MODE = Threads.Atomic{Int8}(Int8(-1))
+const _BALLOONING_INTERP_VEC_MODE = Threads.Atomic{Int8}(Int8(-1))
+const _BALLOONING_INTERP_RANGE_MODE = Threads.Atomic{Int8}(Int8(-1))
+const _BALLOONING_PROBE_LOCK = ReentrantLock()
+
+@noinline function _detect_dp5_pair2_mode()::Int8
+    lock(_BALLOONING_PROBE_LOCK)
+    try
+        m = _DP5_PAIR2_MODE[]
+        m >= Int8(0) && return m
+        p = Base.JLOptions().cpu_target
+        tgt = p == C_NULL ? "" : unsafe_string(p)
+        tag = Val(Symbol(tgt, ":", Sys.CPU_NAME))
+        a1, x1, a2, x2 = _DP5_PAIR2_PROBE_ARGS[]
+        v = _probe_dp5_pair2(tag, a1, x1, a2, x2)
+        m = v === fma(a1, x1, a2 * x2) ? Int8(1) :
+            v === fma(a2, x2, a1 * x1) ? Int8(2) : Int8(0)
+        _DP5_PAIR2_MODE[] = m
+        return m
+    finally
+        unlock(_BALLOONING_PROBE_LOCK)
+    end
+end
+
+@inline function _dp5_pair2_mode()::Int8
+    m = _DP5_PAIR2_MODE[]
+    return m >= Int8(0) ? m : _detect_dp5_pair2_mode()
+end
+
+# One-time runtime probes of `FastInterpolations`' actual contraction mode per axis type
+# (`Vector{Float64}` vs `StepRangeLen`): `0` = unfused (AOT `-Cgeneric` `.so`), `1` = FMA.
+# Probing each axis type independently handles mixed `-Cgeneric` pkgimages loaded on a native
+# FMA host, where `Vector{Float64}` can execute precompiled unfused `.so` code while
+# `StepRangeLen` JIT-compiles with FMA on the native host. Both reset to `-1` in `reset_caches!()`.
+@noinline function _detect_ballooning_interp_mode_for(grid, atom::Threads.Atomic{Int8})::Int8
+    lock(_BALLOONING_PROBE_LOCK)
+    try
+        m = atom[]
+        m >= Int8(0) && return m
+        bf = Matrix{Float64}(undef, 9, 7)
+        for j in 1:6, i in 1:9
+            th = grid[i]
+            bf[i, j] = sin(2π * j * (th + 0.25) / 1.5) + 0.2 * j * cos(4π * (th + 0.25) / 1.5)
+        end
+        for i in 1:9
+            bf[i, 7] = 0.37
+        end
+        for j in 1:7
+            bf[9, j] = bf[1, j]
+        end
+        itp = cubic_interp(grid, Series(bf); bc=PeriodicBC())
+        ctx = _try_fast_ballooning_cubic6(itp, -0.25, 1.5)
+        if ctx === nothing
+            m = _dp5_pair2_mode() == Int8(0) ? Int8(0) : Int8(1)
+        else
+            ref_buf = zeros(Float64, 7)
+            hint = Ref(1)
+            m0 = 0
+            m1 = 0
+            for th in (-26.873708001008936, 0.3141592653589793, 0.7712345678901234, -1.123456789)
+                itp(ref_buf, mod(th + 0.25, 1.5) - 0.25; hint=hint)
+                g0 = _ballooning_eval_6ch_at_inline(ctx, th, Val(0))
+                g1 = _ballooning_eval_6ch_at_inline(ctx, th, Val(1))
+                for k in 1:6
+                    g0[k] !== ref_buf[k] && (m0 += 1)
+                    g1[k] !== ref_buf[k] && (m1 += 1)
+                end
+            end
+            m = m0 < m1 ? Int8(0) : Int8(1)
+        end
+        atom[] = m
+        return m
+    finally
+        unlock(_BALLOONING_PROBE_LOCK)
+    end
+end
+
+@inline function _ballooning_interp_mode_vec()::Int8
+    m = _BALLOONING_INTERP_VEC_MODE[]
+    return m >= Int8(0) ? m : _detect_ballooning_interp_mode_for(collect(range(-0.25, 1.25; length=9)), _BALLOONING_INTERP_VEC_MODE)
+end
+
+@inline function _ballooning_interp_mode_range()::Int8
+    m = _BALLOONING_INTERP_RANGE_MODE[]
+    return m >= Int8(0) ? m : _detect_ballooning_interp_mode_for(range(-0.25, 1.25; length=9), _BALLOONING_INTERP_RANGE_MODE)
+end
+
+@inline _ballooning_interp_mode()::Int8 = _ballooning_interp_mode_vec()
+@inline _ballooning_interp_mode(::_FastBallooningCubic6Vec)::Int8 = _ballooning_interp_mode_vec()
+@inline _ballooning_interp_mode(::_FastBallooningCubic6Range)::Int8 = _ballooning_interp_mode_range()
+@inline _ballooning_interp_mode(::_FastBallooningCubic6Padded)::Int8 = _ballooning_interp_mode_vec()
+
+@inline _dp5_pair2(::Val{1}, a1::Float64, k1::SVector{2,Float64}, a2::Float64, k2::SVector{2,Float64})::SVector{2,Float64} =
+    _sv2_fma(a1, k1, a2 * k2)
+@inline _dp5_pair2(::Val{2}, a1::Float64, k1::SVector{2,Float64}, a2::Float64, k2::SVector{2,Float64})::SVector{2,Float64} =
+    _sv2_fma(a2, k2, a1 * k1)
+@inline _dp5_pair2(::Val{0}, a1::Float64, k1::SVector{2,Float64}, a2::Float64, k2::SVector{2,Float64})::SVector{2,Float64} =
+    a1 * k1 + a2 * k2
+
 function _dp5_integrate_ballooning_core(
     ctx,
     y0::SVector{2,Float64},
@@ -2710,6 +2985,50 @@ function _dp5_integrate_ballooning_core(
     tol::Float64;
     maxiters::Int=100_000
 )
+    pair_mode = _dp5_pair2_mode()
+    interp_mode = ctx isa _GenericBallooningEval ? Int8(1) : _ballooning_interp_mode(ctx)
+    if interp_mode == Int8(0)
+        if pair_mode == Int8(1)
+            return _dp5_integrate_ballooning_loop(ctx, y0, t_start, t_end, tol, maxiters, Val(1), Val(0))
+        elseif pair_mode == Int8(2)
+            return _dp5_integrate_ballooning_loop(ctx, y0, t_start, t_end, tol, maxiters, Val(2), Val(0))
+        else
+            return _dp5_integrate_ballooning_loop(ctx, y0, t_start, t_end, tol, maxiters, Val(0), Val(0))
+        end
+    else
+        if pair_mode == Int8(1)
+            return _dp5_integrate_ballooning_loop(ctx, y0, t_start, t_end, tol, maxiters, Val(1), Val(1))
+        elseif pair_mode == Int8(2)
+            return _dp5_integrate_ballooning_loop(ctx, y0, t_start, t_end, tol, maxiters, Val(2), Val(1))
+        else
+            return _dp5_integrate_ballooning_loop(ctx, y0, t_start, t_end, tol, maxiters, Val(0), Val(1))
+        end
+    end
+end
+
+function _dp5_integrate_ballooning_loop(
+    ctx,
+    y0::SVector{2,Float64},
+    t_start::Float64,
+    t_end::Float64,
+    tol::Float64,
+    maxiters::Int,
+    pair_mode::Val{M}
+) where {M}
+    interp_mode = pair_mode === Val(0) ? Val(0) : Val(1)
+    return _dp5_integrate_ballooning_loop(ctx, y0, t_start, t_end, tol, maxiters, pair_mode, interp_mode)
+end
+
+function _dp5_integrate_ballooning_loop(
+    ctx,
+    y0::SVector{2,Float64},
+    t_start::Float64,
+    t_end::Float64,
+    tol::Float64,
+    maxiters::Int,
+    pair_mode::Val{M},
+    interp_mode::Val{I}
+) where {M,I}
     dtmin = 1e-10
 
     t_span = abs(t_end - t_start)
@@ -2718,26 +3037,23 @@ function _dp5_integrate_ballooning_core(
     dtmin_eff = nextfloat(max(dtmin, eps(t_start)))
     smalldt = max(dtmin_eff, 1e-6)
 
-    k1 = _ballooning_rhs(y0, ctx, t_start)
+    k1 = _ballooning_rhs(y0, ctx, t_start, interp_mode)
     if !isfinite(k1[1]) || !isfinite(k1[2])
         return (false, SVector(NaN, NaN))
     end
 
     # OrdinaryDiffEq `ode_determine_initdt` (order 5). The `@..` broadcast inside its
     # `sk` assignment applies the scalar norm elementwise, so `sk` is componentwise.
-    sk1 = muladd(abs(y0[1]), tol, tol)
-    sk2 = muladd(abs(y0[2]), tol, tol)
+    sk1 = _dp5_scalar_fma(pair_mode, abs(y0[1]), tol, tol)
+    sk2 = _dp5_scalar_fma(pair_mode, abs(y0[2]), tol, tol)
     d0 = _ballooning_norm2(SVector(y0[1] / sk1, y0[2] / sk2))
     d1 = _ballooning_norm2(SVector(k1[1] / sk1, k1[2] / sk2))
     dt0 = (d0 < 1e-5 || d1 < 1e-5) ? smalldt : (d0 / d1) / 100
     dt0 = min(dt0, t_span)
     dt0_tdir = dir * dt0
 
-    y_trial = SVector(
-        muladd(dt0_tdir, k1[1], y0[1]),
-        muladd(dt0_tdir, k1[2], y0[2])
-    )
-    k_trial = _ballooning_rhs(y_trial, ctx, t_start + dt0_tdir)
+    y_trial = _sv2_acc(pair_mode, dt0_tdir, k1, y0)
+    k_trial = _ballooning_rhs(y_trial, ctx, t_start + dt0_tdir, interp_mode)
     if !isfinite(k_trial[1]) || !isfinite(k_trial[2])
         # Robustness beyond OrdinaryDiffEq: a non-finite trial stage only shrinks the start.
         dt = dir * clamp(min(dt0, 1e-4), dtmin_eff, t_span)
@@ -2770,61 +3086,78 @@ function _dp5_integrate_ballooning_core(
             return (true, y)
         end
 
-        # Dormand-Prince stages with the exact `@muladd` fusion order used by
-        # `OrdinaryDiffEqLowOrderRK` (`a*b + c` -> `muladd(a,b,c)`).
+        # Match `OrdinaryDiffEqLowOrderRK.DP5()` (`@muladd` contraction) across LLVM versions
+        # and non-FMA targets (`Val(0)`): delegate each stage's initial two-product pair to
+        # `_dp5_pair2` and fold remaining terms and outer `y + h * u` updates via `_sv2_acc`.
+        # Upstream computes `a = dt * a21` (`a21 === c1 === 0.2`) before `@muladd t + c1 * dt`,
+        # so LLVM CSEs `c1 * dt` with `a` and evaluates stage-2 time as `t + a` (unfused) across
+        # LLVM 16/20, native, `-Cgeneric`, and mixed runs; stages `k3..k5` contract via `_dp5_scalar_muladd`.
         a = h * 0.2
-        k2 = _ballooning_rhs(
-            SVector(muladd(a, k1[1], y[1]), muladd(a, k1[2], y[2])),
-            ctx, muladd(0.2, h, t)
+        k2 = _ballooning_rhs(_sv2_acc(pair_mode, a, k1, y), ctx, t + a, interp_mode)
+        u31 = _dp5_pair2(pair_mode, 0.075, k1, 0.225, k2)
+        k3 = _ballooning_rhs(_sv2_acc(pair_mode, h, u31, y), ctx, _dp5_scalar_muladd(pair_mode, 0.3, h, t), interp_mode)
+        u41 = _sv2_acc(pair_mode, 3.5555555555555554, k3, _dp5_pair2(pair_mode, 0.9777777777777777, k1, -3.7333333333333334, k2))
+        k4 = _ballooning_rhs(_sv2_acc(pair_mode, h, u41, y), ctx, _dp5_scalar_muladd(pair_mode, 0.8, h, t), interp_mode)
+        u51 = _sv2_acc(
+            pair_mode,
+            -0.2908093278463649,
+            k4,
+            _sv2_acc(pair_mode, 9.822892851699436, k3, _dp5_pair2(pair_mode, 2.9525986892242035, k1, -11.595793324188385, k2))
         )
-        u31 = SVector(
-            muladd(0.225, k2[1], 0.075 * k1[1]),
-            muladd(0.225, k2[2], 0.075 * k1[2])
+        k5 = _ballooning_rhs(_sv2_acc(pair_mode, h, u51, y), ctx, _dp5_scalar_muladd(pair_mode, 0.8888888888888888, h, t), interp_mode)
+        u61 = _sv2_acc(
+            pair_mode,
+            -0.2735313036020583,
+            k5,
+            _sv2_acc(
+                pair_mode,
+                0.2784090909090909,
+                k4,
+                _sv2_acc(pair_mode, 8.906422717743473, k3, _dp5_pair2(pair_mode, 2.8462752525252526, k1, -10.757575757575758, k2))
+            )
         )
-        k3 = _ballooning_rhs(
-            SVector(muladd(h, u31[1], y[1]), muladd(h, u31[2], y[2])),
-            ctx, muladd(0.3, h, t)
-        )
-        u41 = SVector(
-            muladd(3.5555555555555554, k3[1], muladd(-3.7333333333333334, k2[1], 0.9777777777777777 * k1[1])),
-            muladd(3.5555555555555554, k3[2], muladd(-3.7333333333333334, k2[2], 0.9777777777777777 * k1[2]))
-        )
-        k4 = _ballooning_rhs(
-            SVector(muladd(h, u41[1], y[1]), muladd(h, u41[2], y[2])),
-            ctx, muladd(0.8, h, t)
-        )
-        u51 = SVector(
-            muladd(-0.2908093278463649, k4[1], muladd(9.822892851699436, k3[1], muladd(-11.595793324188385, k2[1], 2.9525986892242035 * k1[1]))),
-            muladd(-0.2908093278463649, k4[2], muladd(9.822892851699436, k3[2], muladd(-11.595793324188385, k2[2], 2.9525986892242035 * k1[2])))
-        )
-        k5 = _ballooning_rhs(
-            SVector(muladd(h, u51[1], y[1]), muladd(h, u51[2], y[2])),
-            ctx, muladd(0.8888888888888888, h, t)
-        )
-        u61 = SVector(
-            muladd(-0.2735313036020583, k5[1], muladd(0.2784090909090909, k4[1], muladd(8.906422717743473, k3[1], muladd(-10.757575757575758, k2[1], 2.8462752525252526 * k1[1])))),
-            muladd(-0.2735313036020583, k5[2], muladd(0.2784090909090909, k4[2], muladd(8.906422717743473, k3[2], muladd(-10.757575757575758, k2[2], 2.8462752525252526 * k1[2]))))
-        )
-        g6 = SVector(muladd(h, u61[1], y[1]), muladd(h, u61[2], y[2]))
-        f6, g6_coeff = _ballooning_fg(ctx, t + h)
+        g6 = _sv2_acc(pair_mode, h, u61, y)
+        f6, g6_coeff = _ballooning_fg(ctx, t + h, interp_mode)
         k6 = SVector(g6[2] / f6, g6_coeff * g6[1])
 
-        update = SVector(
-            muladd(0.13095238095238096, k6[1], muladd(-0.322376179245283, k5[1], muladd(0.6510416666666666, k4[1], muladd(0.44923629829290207, k3[1], 0.09114583333333333 * k1[1])))),
-            muladd(0.13095238095238096, k6[2], muladd(-0.322376179245283, k5[2], muladd(0.6510416666666666, k4[2], muladd(0.44923629829290207, k3[2], 0.09114583333333333 * k1[2]))))
+        update = _sv2_acc(
+            pair_mode,
+            0.13095238095238096,
+            k6,
+            _sv2_acc(
+                pair_mode,
+                -0.322376179245283,
+                k5,
+                _sv2_acc(pair_mode, 0.6510416666666666, k4, _dp5_pair2(pair_mode, 0.09114583333333333, k1, 0.44923629829290207, k3))
+            )
         )
-        y_new = SVector(muladd(h, update[1], y[1]), muladd(h, update[2], y[2]))
+        y_new = _sv2_acc(pair_mode, h, update, y)
         # Stage 7 (FSAL) evaluates at the exact same `t + h` as stage 6; reuse `(f6, g6_coeff)`.
         k7 = SVector(y_new[2] / f6, g6_coeff * y_new[1])
 
-        etmp = SVector(
-            muladd(0.025, k7[1], muladd(-0.0419047619047619, k6[1], muladd(0.05086379716981132, k5[1], muladd(-0.03697916666666667, k4[1], muladd(0.0042527702905061394, k3[1], -0.0012326388888888888 * k1[1]))))),
-            muladd(0.025, k7[2], muladd(-0.0419047619047619, k6[2], muladd(0.05086379716981132, k5[2], muladd(-0.03697916666666667, k4[2], muladd(0.0042527702905061394, k3[2], -0.0012326388888888888 * k1[2])))))
+        # Error estimate sits in its own `if adaptive` block in `OrdinaryDiffEqLowOrderRK.perform_step!`,
+        # where both LLVM 16 and LLVM 20 contract `btilde1*k1 + btilde3*k3` as `fma(btilde3, k3, btilde1*k1)`
+        # on FMA targets and leave it unfused on `Val(0)`.
+        etmp = _sv2_acc(
+            pair_mode,
+            0.025,
+            k7,
+            _sv2_acc(
+                pair_mode,
+                -0.0419047619047619,
+                k6,
+                _sv2_acc(
+                    pair_mode,
+                    0.05086379716981132,
+                    k5,
+                    _sv2_acc(pair_mode, -0.03697916666666667, k4, _sv2_acc(pair_mode, 0.0042527702905061394, k3, -0.0012326388888888888 * k1))
+                )
+            )
         )
         er = SVector(h * etmp[1], h * etmp[2])
 
-        sc1 = muladd(max(abs(y[1]), abs(y_new[1])), tol, tol)
-        sc2 = muladd(max(abs(y[2]), abs(y_new[2])), tol, tol)
+        sc1 = _dp5_scalar_fma(pair_mode, max(abs(y[1]), abs(y_new[1])), tol, tol)
+        sc2 = _dp5_scalar_fma(pair_mode, max(abs(y[2]), abs(y_new[2])), tol, tol)
         err = _ballooning_norm2(SVector(er[1] / sc1, er[2] / sc2))
 
         if !isfinite(err) || !isfinite(y_new[1]) || !isfinite(y_new[2])
@@ -2841,8 +3174,8 @@ function _dp5_integrate_ballooning_core(
             q = if iszero(err)
                 inv_qmax
             else
-                q11 = _ballooning_fastpower(err, 0.17)
-                q2 = _ballooning_fastpower(qold, 0.04)
+                q11 = _ballooning_fastpower(err, 0.17, pair_mode)
+                q2 = _ballooning_fastpower(qold, 0.04, pair_mode)
                 max(inv_qmax, min(5.0, q11 / (q2 * 0.9)))
             end
             qold = max(err, 1e-4)
@@ -2852,7 +3185,7 @@ function _dp5_integrate_ballooning_core(
             abs(dt) > t_span && (dt = dir * t_span)
         else
             # Rejected step: `step_reject_controller!`.
-            q11 = _ballooning_fastpower(err, 0.17)
+            q11 = _ballooning_fastpower(err, 0.17, pair_mode)
             dt = h / min(5.0, q11 / 0.9)
             abs(dt) < dtmin_eff && return (false, SVector(NaN, NaN))
             abs(dt) > t_span && (dt = dir * t_span)

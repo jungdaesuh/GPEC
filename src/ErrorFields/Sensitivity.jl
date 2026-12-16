@@ -1,3 +1,17 @@
+# Compare the undivided differences with the nominal spectrum. The factor 64
+# allows for roundoff in the field evaluation and Fourier projection. This is
+# a warning threshold only, independent of the step size and the field units.
+function _warn_unresolved_inplane_response(first_norm, nominal_norm, coil_name)
+    nominal_norm > 0 || return nothing
+    for (kind, label) in enumerate(("shift", "tilt"))
+        if maximum(view(first_norm, 1:2, kind)) <= 64 * eps(Float64) * nominal_norm
+            @warn "Coil set \"$coil_name\": in-plane $label finite differences are near subtraction roundoff. " *
+                  "Cancelling offsets may be unresolved. Check convergence with step size and angular resolution."
+        end
+    end
+    return nothing
+end
+
 """
     compute_coil_sensitivities(coil_sets, rc, equil, cfg, ctrl=ErrorFieldsControl(); psi, b_t0, verbose=false) -> CoilSensitivities
 
@@ -100,6 +114,8 @@ function compute_coil_sensitivities(
             first_norm[axis, 2] = norm(plus_t .- minus_t)
             second_norm[axis, 2] = norm(plus_t .+ minus_t .- 2 .* b0)
         end
+
+        _warn_unresolved_inplane_response(first_norm, norm(b0), cs.name)
 
         # Curvature relative to the set's largest linear response, so a tap vanishing by symmetry is not judged against itself.
         scale = maximum(first_norm)

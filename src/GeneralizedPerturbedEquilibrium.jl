@@ -207,6 +207,18 @@ function _deck_requires_ffs_state(deck, write_output::Bool)::Bool
         deck.tearing !== nothing
 end
 
+# Publish a closed sibling file in one rename. Never unlink the destination or fall back to copying.
+function _publish_file(staged::AbstractString, destination::AbstractString)
+    @static if VERSION >= v"1.12"
+        Base.rename(staged, destination)
+    else
+        # Julia 1.11's rename helper falls back to copy on error.
+        err = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), staged, destination)
+        err < 0 && Base.uv_error("rename($(repr(staged)), $(repr(destination)))", err)
+    end
+    return nothing
+end
+
 """
     main_from_inputs(inputs, eq_config, additional_input, path, git_version; kwargs...)
 
@@ -235,6 +247,9 @@ function main_from_inputs(
     runtimes = Vector{Pair{String,Float64}}()
     deck = parse_deck(inputs, path)
     (; output_file, verbose) = deck.run
+    if write_output && deck.force_balance !== nothing && isdir(output_file)
+        throw(ArgumentError("[Run] output_file must name a file, got directory $(repr(output_file))"))
+    end
     ffs = match = resp = pe = kinetic = error_fields = tearing = nothing
 
     # A caller may hand in a built equilibrium (a fixed-grid campaign); its stage costs nothing here.
@@ -340,10 +355,11 @@ function main_from_inputs(
         total_dt = time() - total_start
         push!(runtimes, "total" => total_dt)
         if h5_target !== nothing
+            Utilities.preserve_input_option_presence!(h5_target, inputs)
             _write_runtimes!(h5_target, runtimes)
             close(h5_target)
             h5_target = nothing
-            mv(tmp_output_file, output_file; force=true)
+            _publish_file(tmp_output_file, output_file)
             tmp_output_file = nothing
             @info "Results written to $output_file"
         end

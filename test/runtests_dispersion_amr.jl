@@ -10,6 +10,29 @@ end
     using StaticArrays
     using Random: Xoshiro, randperm
 
+    @testset "shared contour edges have identical keys in both directions" begin
+        cross = Dispersion._cross_edge
+        a = 0.1 + 0.7im
+        b = 0.8 - 0.4im
+        for level in (-1.0, 0.0, 0.1, 2.0)
+            @test isequal(cross(a, b, -1.0, 2.0, 0.3, -0.1, level), cross(b, a, 2.0, -1.0, -0.1, 0.3, level))
+        end
+        @test isequal(cross(a, b, -1.0, 2.0, 0.3, -0.1, 2.0), (b, -0.1))
+
+        # Build a closed contour with each shared crossing approached from opposite sides.
+        ring = ComplexF64[1, im, -1, -im]
+        segments = map(eachindex(ring)) do i
+            p1, a1 = cross(0.0im, ring[i], -1.0, 2.0, 0.3, -0.1, 0.0)
+            p2, a2 = cross(ring[mod1(i + 1, 4)], 0.0im, 2.0, -1.0, -0.1, 0.3, 0.0)
+            (; p1, p2, a1, a2)
+        end
+        paths, values = Dispersion._chain_segments(segments)
+        @test length(paths) == 1
+        @test length(only(paths)) == 5
+        @test isequal(first(only(paths)), last(only(paths)))
+        @test all(==(first(only(values))), only(values))
+    end
+
     @testset "amr_scan: basic structure and hash-caching" begin
         eval_count = Threads.Atomic{Int}(0)
         function counting_f(Q)
@@ -489,5 +512,293 @@ end
             loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
             @test !("DelaunayTriangulation" in loaded)
         end
+    end
+
+    @testset "Delaunay2D: exact empty-circle, CCW, manifold, and exact area invariance on AMR permutations" begin
+        D = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
+
+        function _exact_twice_area(pts::Vector{Tuple{Float64,Float64}}, tris::Vector{NTuple{3,Int}})::Rational{BigInt}
+            tot = Rational{BigInt}(0)
+            for (a, b, c) in tris
+                ax, ay = Rational{BigInt}(pts[a][1]), Rational{BigInt}(pts[a][2])
+                bx, by = Rational{BigInt}(pts[b][1]), Rational{BigInt}(pts[b][2])
+                cx, cy = Rational{BigInt}(pts[c][1]), Rational{BigInt}(pts[c][2])
+                area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                @test area2 > 0
+                tot += area2
+            end
+            return tot
+        end
+
+        function _verify_full_delaunay_invariants(pts::Vector{Tuple{Float64,Float64}}, tris::Vector{NTuple{3,Int}})
+            uniq = unique([(iszero(x) ? 0.0 : x, iszero(y) ? 0.0 : y) for (x, y) in pts])
+            @test !isempty(tris)
+            edges = Dict{Tuple{Int,Int},Int}()
+            dir_edges = Dict{Tuple{Int,Int},Int}()
+            verts = Set{Int}()
+            for (a, b, c) in tris
+                @test 1 <= a <= length(pts) && 1 <= b <= length(pts) && 1 <= c <= length(pts)
+                @test D._orient2d_exact(pts[a], pts[b], pts[c]) > 0
+                push!(verts, a, b, c)
+                for (u, v) in ((a, b), (b, c), (c, a))
+                    key = u < v ? (u, v) : (v, u)
+                    edges[key] = get(edges, key, 0) + 1
+                    dir_edges[(u, v)] = get(dir_edges, (u, v), 0) + 1
+                end
+            end
+            @test length(verts) == length(uniq)
+            @test all(c -> c == 1 || c == 2, values(edges))
+            @test all(c -> c == 1, values(dir_edges))
+            @test length(verts) - length(edges) + length(tris) == 1
+
+            # Boundary edges must form a single CCW convex hull loop containing all vertices.
+            bnd = Tuple{Int,Int}[(u, v) for ((u, v), _) in dir_edges if !haskey(dir_edges, (v, u))]
+            nxt = Dict{Int,Int}()
+            for (u, v) in bnd
+                @test !haskey(nxt, u)
+                nxt[u] = v
+            end
+            cur = bnd[1][1]
+            visited = 0
+            for _ in 1:length(bnd)
+                v = nxt[cur]
+                for j in verts
+                    @test D._orient2d_exact(pts[cur], pts[v], pts[j]) >= 0
+                end
+                cur = v
+                visited += 1
+            end
+            @test cur == bnd[1][1] && visited == length(bnd)
+
+            # Strict empty-circumcircle invariant via exact arithmetic.
+            for (a, b, c) in tris
+                pa, pb, pc = pts[a], pts[b], pts[c]
+                for j in verts
+                    (j == a || j == b || j == c) && continue
+                    @test D._incircle_exact(pa, pb, pc, pts[j]) <= 0
+                end
+            end
+            return _exact_twice_area(pts, tris)
+        end
+
+        # Multi-level cocircular AMR mesh with both boundary and interior T-junction hanging midpoints.
+        amr_pts = unique(vcat(
+            [(i / 4.0, j / 4.0) for i in 0:4 for j in 0:4],
+            [(i / 8.0, j / 8.0) for i in 0:4 for j in 0:8],
+            [(i / 16.0, j / 16.0) for i in 2:6 for j in 2:6],
+            [(i / 32.0, j / 32.0) for i in 5:9 for j in 5:9],
+        ))
+        expected_twice_area = Rational{BigInt}(2)   # 2 * (1.0 * 1.0)
+        base_tris = D._delaunay_triangulate_2d(amr_pts)
+        @test _verify_full_delaunay_invariants(amr_pts, base_tris) == expected_twice_area
+        rng = Xoshiro(1337)
+        for _ in 1:8
+            shuf = amr_pts[randperm(rng, length(amr_pts))]
+            ts = D._delaunay_triangulate_2d(shuf)
+            @test length(ts) == length(base_tris)
+            @test _verify_full_delaunay_invariants(shuf, ts) == expected_twice_area
+        end
+
+        # Extreme-scale coordinates: floatmax square + mixed subnormal/floatmax + collinear hull chains.
+        fm = floatmax(Float64)
+        sn = nextfloat(0.0)
+        pts_fm = [(-fm, -fm), (fm, -fm), (fm, fm), (-fm, fm), (0.0, 0.0), (fm, 0.0), (-fm, 0.0)]
+        @test _verify_full_delaunay_invariants(pts_fm, D._delaunay_triangulate_2d(pts_fm)) ==
+              Rational{BigInt}(8) * Rational{BigInt}(fm)^2
+        pts_mix = [(0.0, 0.0), (sn, 0.0), (0.0, sn), (sn, sn), (fm, 0.0), (0.0, fm), (-fm, -fm)]
+        @test _verify_full_delaunay_invariants(pts_mix, D._delaunay_triangulate_2d(pts_mix)) ==
+              _exact_twice_area([(fm, 0.0), (0.0, fm), (-fm, -fm)], [(1, 2, 3)])
+        pts_col = vcat([(Float64(i), 0.0) for i in 0:10], [(3.5, 1.0)])
+        shuf_col = pts_col[randperm(rng, length(pts_col))]
+        tris_col = D._delaunay_triangulate_2d(shuf_col)
+        @test length(tris_col) == 10
+        @test _verify_full_delaunay_invariants(shuf_col, tris_col) == Rational{BigInt}(10)
+    end
+
+    @testset "find_growth_rates: opt-in pole polishing (polish_poles) and triangulation invariance" begin
+        D = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
+
+        function _results_bit_identical(a::GrowthRateResult, b::GrowthRateResult)
+            return isequal(a.Q_root, b.Q_root) &&
+                   isequal(a.omega, b.omega) &&
+                   isequal(a.gamma, b.gamma) &&
+                   isequal(a.Q_root_secondary, b.Q_root_secondary) &&
+                   isequal(a.omega_secondary, b.omega_secondary) &&
+                   isequal(a.gamma_secondary, b.gamma_secondary) &&
+                   a.warning_flags == b.warning_flags &&
+                   isequal(a.valid_roots, b.valid_roots) &&
+                   isequal(a.poles, b.poles) &&
+                   isequal(a.filtered_roots, b.filtered_roots) &&
+                   isequal(a.re_contours, b.re_contours) &&
+                   isequal(a.im_contours, b.im_contours) &&
+                   isequal(a.pole_threshold, b.pole_threshold) &&
+                   a.classification === b.classification &&
+                   isequal(a.valid_roots_winding, b.valid_roots_winding) &&
+                   isequal(a.poles_winding, b.poles_winding) &&
+                   isequal(a.filtered_roots_winding, b.filtered_roots_winding)
+        end
+
+        Q_r = 0.413 + 0.217im
+        Q_p = -0.523 + 0.619im
+        f(Q) = (ComplexF64(Q) - Q_r) / (ComplexF64(Q) - Q_p)
+
+        # Two AMR refinement depths where the cell enclosing Q_p is a cocircular square,
+        # flipping square diagonals via deterministic (+re, +im) vs (+re, -im) point ordering.
+        for passes in (2, 4)
+            amr = amr_scan(f, (-1.5, 1.5), (-0.5, 1.5); nre0=10, nim0=8, passes=passes)
+            perm_a = sortperm(amr.Q; by=q -> (real(q), imag(q)))
+            perm_b = sortperm(amr.Q; by=q -> (real(q), -imag(q)))
+            amr_a = AMRResult(amr.cells, amr.Q[perm_a], amr.Δ[perm_a], amr.truncated)
+            amr_b = AMRResult(amr.cells, amr.Q[perm_b], amr.Δ[perm_b], amr.truncated)
+
+            # Confirm the two cocircular point orderings genuinely produce flipped diagonals.
+            tris_a = D._delaunay_triangulate_2d([(real(q), imag(q)) for q in amr_a.Q])
+            tris_b = D._delaunay_triangulate_2d([(real(q), imag(q)) for q in amr_b.Q])
+            set_a = Set(Tuple(sort([perm_a[t[1]], perm_a[t[2]], perm_a[t[3]]])) for t in tris_a)
+            set_b = Set(Tuple(sort([perm_b[t[1]], perm_b[t[2]], perm_b[t[3]]])) for t in tris_b)
+            @test length(set_a) == length(set_b)
+            @test !isempty(symdiff(set_a, set_b))
+
+            # Default polish_poles=false must be bit-identical to explicit polish_poles=false.
+            r_a_def = find_growth_rates(amr_a, 1.0; pole_threshold=10.0, residual=f)
+            r_a_off = find_growth_rates(amr_a, 1.0; pole_threshold=10.0, residual=f, polish_poles=false)
+            @test _results_bit_identical(r_a_def, r_a_off)
+            r_b_off = find_growth_rates(amr_b, 1.0; pole_threshold=10.0, residual=f, polish_poles=false)
+
+            r_a_on = find_growth_rates(amr_a, 1.0; pole_threshold=10.0, residual=f, polish_poles=true)
+            r_b_on = find_growth_rates(amr_b, 1.0; pole_threshold=10.0, residual=f, polish_poles=true)
+
+            @test length(r_a_off.poles) == 1 && length(r_b_off.poles) == 1
+            @test length(r_a_on.poles) == 1 && length(r_b_on.poles) == 1
+
+            # Unpolished poles shift by O(h) ~ 1e-3..1e-2 across diagonal flips;
+            # polish_poles=true collapses the discrepancy and exact error to < 1e-10.
+            unpol_shift = abs(only(r_a_off.poles) - only(r_b_off.poles))
+            pol_shift = abs(only(r_a_on.poles) - only(r_b_on.poles))
+            @test 1e-3 < unpol_shift < 5e-2
+            @test pol_shift < 1e-10
+            @test abs(only(r_a_on.poles) - Q_p) < 1e-10
+            @test abs(only(r_b_on.poles) - Q_p) < 1e-10
+            @test abs(r_a_on.Q_root - Q_r) < 1e-10
+            @test abs(r_b_on.Q_root - Q_r) < 1e-10
+        end
+
+        # Independence of polish and polish_poles flags, plus residual=nothing no-op contract.
+        amr_ind = amr_scan(f, (-1.5, 1.5), (-0.5, 1.5); nre0=10, nim0=8, passes=4)
+        r_no_res_off = find_growth_rates(amr_ind, 1.0; pole_threshold=10.0, residual=nothing, polish_poles=false)
+        r_no_res_on = find_growth_rates(amr_ind, 1.0; pole_threshold=10.0, residual=nothing, polish_poles=true)
+        @test _results_bit_identical(r_no_res_off, r_no_res_on)
+
+        r_roots_off_poles_off = find_growth_rates(amr_ind, 1.0; pole_threshold=10.0, residual=f,
+            polish=false, polish_poles=false)
+        r_roots_off_poles_on = find_growth_rates(amr_ind, 1.0; pole_threshold=10.0, residual=f,
+            polish=false, polish_poles=true)
+        @test isequal(r_roots_off_poles_on.Q_root, r_roots_off_poles_off.Q_root)
+        @test abs(only(r_roots_off_poles_on.poles) - Q_p) < 1e-10
+        @test abs(only(r_roots_off_poles_off.poles) - Q_p) > 1e-4
+
+        # Regular-grid ScanResult path and :winding classification path also forward polish_poles.
+        scan = brute_force_scan(f, (-1.5, 1.5), (-0.5, 1.5); nre=40, nim=30, threaded=false)
+        rs_def = find_growth_rates(scan, 1.0; pole_threshold=10.0, residual=f)
+        rs_off = find_growth_rates(scan, 1.0; pole_threshold=10.0, residual=f, polish_poles=false)
+        rs_on = find_growth_rates(scan, 1.0; pole_threshold=10.0, residual=f, polish_poles=true)
+        @test _results_bit_identical(rs_def, rs_off)
+        @test length(rs_on.poles) == 1
+        @test abs(only(rs_off.poles) - Q_p) > 1e-3
+        @test abs(only(rs_on.poles) - Q_p) < 1e-10
+
+        rw_off = find_growth_rates(amr_ind, 1.0; residual=f, classification=:winding, polish_poles=false)
+        rw_on = find_growth_rates(amr_ind, 1.0; residual=f, classification=:winding, polish_poles=true)
+        @test length(rw_on.poles) == 1 && length(rw_on.poles_winding) == 1
+        @test isapprox(only(rw_on.poles_winding), -1.0; atol=1e-6)
+        @test abs(only(rw_on.poles) - Q_p) < 1e-10
+        @test abs(only(rw_off.poles) - Q_p) > 1e-4
+
+        # max_pole_gamma / filter_above_poles uses the polished pole coordinate when polish_poles=true.
+        # Build a synthetic closed Re=0 loop around a root at Q=0.0+0.605im (top half of loop, so
+        # filter_outside_re rejects it iff imag(cand) > max_pole_gamma) and a raw pole crossing at
+        # Q_p_raw = -0.5 + 0.600im whose true pole sits at Q_p_true = -0.5 + 0.615im.
+        Q_p_true = -0.5 + 0.615im
+        Q_cand = 0.0 + 0.605im
+        f_gamma(Q) = (ComplexF64(Q) - Q_cand) / (ComplexF64(Q) - Q_p_true)
+        # Closed Re=0 loop (>= 3 distinct ω values for quadratic _is_geom_spurious fit) with top edge
+        # passing through Q_cand = 0.0 + 0.605im, plus a Re=0 segment crossing the pole at Q_p_raw = -0.5 + 0.600im.
+        re_loop = ComplexF64[
+            -0.05 + 0.50im, 0.0 + 0.49im, 0.05 + 0.50im,
+            0.05 + 0.605im, -0.05 + 0.605im, -0.05 + 0.50im
+        ]
+        re_pole_seg = ComplexF64[-0.55 + 0.600im, -0.45 + 0.600im]
+        im_root_seg = ComplexF64[0.0 + 0.55im, 0.0 + 0.65im]
+        im_pole_seg = ComplexF64[-0.5 + 0.55im, -0.5 + 0.65im]
+        im_re_vals = [Float64[0.1, 0.1], Float64[100.0, 100.0]]
+        res_unpol_filt = D._run_analysis([re_loop, re_pole_seg], [im_root_seg, im_pole_seg], im_re_vals, 1.0;
+            pole_threshold=10.0, filter_above_poles=true, filter_outside_re=true,
+            residual=f_gamma, polish=false, polish_poles=false)
+        res_pol_filt = D._run_analysis([re_loop, re_pole_seg], [im_root_seg, im_pole_seg], im_re_vals, 1.0;
+            pole_threshold=10.0, filter_above_poles=true, filter_outside_re=true,
+            residual=f_gamma, polish=false, polish_poles=true)
+        @test :no_root in res_unpol_filt.warning_flags
+        @test !(:no_root in res_pol_filt.warning_flags)
+        @test abs(only(res_pol_filt.poles) - Q_p_true) < 1e-10
+        @test isapprox(res_pol_filt.Q_root, Q_cand; atol=1e-12)
+
+        # Defective, non-pole, singular-overflow, trust-region, and domain-radius fallback checks.
+        Q0 = -0.51 + 0.61im
+        R_test = 0.05
+        for bad_f in (
+            Q -> ComplexF64(50.0, 0.0),                         # constant non-pole
+            Q -> ComplexF64(0.0, 0.0),                          # exact zero (reciprocal singular)
+            Q -> ComplexF64(Inf, Inf),                          # singular overflow at Q0
+            Q -> ComplexF64(NaN, NaN),                          # NaN residual
+            Q -> ComplexF64(1e-320, 0.0),                       # subnormal whose inv overflows to Inf
+            Q -> ComplexF64(100.0 / (1.0 + abs2(Q - Q0)), 0.0), # local |f| maximum already at Q0
+        )
+            qp, _, imp = D._polish_pole(bad_f, Q0, R_test; maxit=20)
+            @test !imp
+            @test isfinite(qp)
+            @test isequal(qp, Q0)
+        end
+
+        # Overflowing pole f(Q) = 1e305 / (Q - Q_p): never throws or returns NaN.
+        f_ovf(Q) = 1e305 / (ComplexF64(Q) - Q_p)
+        qp_ovf, _, _ = D._polish_pole(f_ovf, Q0, R_test; maxit=20)
+        @test isfinite(qp_ovf)
+        @test abs(qp_ovf - Q0) <= R_test * (1.0 + 16.0 * eps(Float64))
+        @test isequal(qp_ovf, Q0) || abs(f_ovf(qp_ovf)) > abs(f_ovf(Q0))
+
+        # End-to-end find_growth_rates with defective NaN/Inf residual keeps the unpolished pole intact.
+        for bad_res in (Q -> ComplexF64(NaN, NaN), Q -> ComplexF64(Inf, Inf))
+            r_bad = find_growth_rates(amr_ind, 1.0; pole_threshold=10.0, residual=bad_res,
+                polish=false, polish_poles=true)
+            @test length(r_bad.poles) == length(r_roots_off_poles_off.poles)
+            @test all(isfinite, r_bad.poles)
+            @test isequal(r_bad.poles, r_roots_off_poles_off.poles)
+        end
+
+        # Trust-region containment prevents migrating to a neighbour pole's basin.
+        Q_p1, Q_p2 = 0.0 + 0.0im, 0.1 + 0.0im
+        f_two_poles(Q) = 1.0 / (ComplexF64(Q) - Q_p1) + 1.0 / (ComplexF64(Q) - Q_p2)
+        qp_near1, _, imp1 = D._polish_pole(f_two_poles, 0.02 + 0.01im, 0.03; maxit=20)
+        @test imp1 && abs(qp_near1 - Q_p1) < 1e-10
+        qp_capped, _, _ = D._polish_pole(f_two_poles, 0.045 + 0.0im, 0.01; maxit=20)
+        @test isfinite(qp_capped) && abs(qp_capped - (0.045 + 0.0im)) <= 0.01 * (1.0 + 16.0 * eps(Float64))
+
+        # Domain-radius guard is preserved through _ReciprocalResidual (e.g. GGJ γ > 0 half-plane).
+        struct UpperHalfPlanePole
+            Qp::ComplexF64
+            min_imag::Base.RefValue{Float64}
+        end
+        function (u::UpperHalfPlanePole)(Q::Number)
+            q = ComplexF64(Q)
+            u.min_imag[] = min(u.min_imag[], imag(q))
+            return 1.0 / (q - u.Qp)
+        end
+        D._residual_domain_radius(::UpperHalfPlanePole, Q::ComplexF64) = 0.9 * max(imag(Q), 0.0)
+
+        uhp = UpperHalfPlanePole(0.0 - 0.05im, Ref(Inf))
+        qp_dom, _, _ = D._polish_pole(uhp, 0.0 + 0.02im, 0.5; maxit=20)
+        @test isfinite(qp_dom)
+        @test imag(qp_dom) > 0.0
+        @test uhp.min_imag[] > 0.0
     end
 end

@@ -1,5 +1,6 @@
 using Test
 using TOML
+using HDF5
 
 const _BATCH_FIXTURES = joinpath(@__DIR__, "test_data")
 const _BATCH_SOLOVEV = joinpath(_BATCH_FIXTURES, "regression_solovev_ideal_example")
@@ -129,6 +130,7 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
                 worker_startup_timeout_s=300.0)
             @test all(r -> r.ok, results)
             @test isfile(joinpath(out1, "gpec.h5"))
+            @test h5read(joinpath(out1, "gpec.h5"), "Info/git_version") == GeneralizedPerturbedEquilibrium._gpec_git_version()
             @test isfile(joinpath(dir, "case_2", "gpec.h5"))
             @test !isfile(joinpath(_BATCH_SOLOVEV, rel_out2, "gpec.h5"))
             @test results[1].metrics["et1"] == results[2].metrics["et1"]
@@ -206,11 +208,13 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
 
             task = BatchTask(dir; id="multi_n_auto", nn_modes=[1, 3],
                 shared_auto_grid=true, write_output=false)
-            results = run_batch([task]; nworkers=1, task_timeout_s=900.0,
+            out = joinpath(dir, "saved")
+            saved = BatchTask(dir; id="saved", nn_modes=[1, 3], write_output=true, output_dir=out)
+            results = run_batch([task, saved]; nworkers=1, task_timeout_s=900.0,
                 worker_startup_timeout_s=300.0)
-            @test length(results) == 1
-            result = only(results)
-            @test result.ok
+            @test length(results) == 2
+            @test all(r -> r.ok, results)
+            result = first(results)
             @test haskey(result.metrics, "n_1")
             @test haskey(result.metrics, "n_3")
             @test isfinite(Float64(result.metrics["n_1"]["et1"]))
@@ -218,6 +222,19 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
             @test !isfile(joinpath(dir, "gpec.h5"))
             @test !isfile(joinpath(dir, "gpec_n1.h5"))
             @test !isfile(joinpath(dir, "gpec_n3.h5"))
+            for n in saved.nn_modes
+                path = joinpath(out, "gpec_n$(n).h5")
+                replay = GeneralizedPerturbedEquilibrium.main([path]; write_output=false)
+                h5open(path, "r") do h
+                    @test read(h["Info/git_version"]) == GeneralizedPerturbedEquilibrium._gpec_git_version()
+                    @test read(h["Equilibrium/Profiles/psi"]) == replay.equil.profiles.xs
+                    alpha = read(h["LocalStability/alpha_critical"])
+                    @test !isempty(alpha)
+                    @test isfinite.(alpha) == isfinite.(replay.local_stability.alpha_critical)
+                    @test isapprox(alpha, replay.local_stability.alpha_critical; nans=true, rtol=1e-10)
+                    @test read(h["ForceFreeStates/FreeBoundaryStability/eigenmode_energies"]) ≈ replay.ffs.free_boundary.et
+                end
+            end
         end
     end
 
@@ -765,6 +782,12 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
             @test summary["tasks"] == 2
             @test summary["succeeded"] == 2
             @test summary["failed"] == 0
+            @test summary["successful_solves"] == 2
+            @test summary["solves_per_minute"] ≈ 120 / summary["wall_s"]
+            @test haskey(summary, "sum_worker_max_post_task_rss_mib")
+            @test !haskey(summary, "aggregate_peak_rss_mib")
+            @test occursin("\"successful_solves\": 2", read(json_out, String))
+            @test occursin("\"sum_worker_max_post_task_rss_mib\"", read(json_out, String))
             @test length(summary["results"]) == 2
             @test summary["results"][1]["worker_pid"] == summary["results"][2]["worker_pid"]
             @test Float64(summary["results"][1]["metrics"]["et1"]) === Float64(summary["results"][2]["metrics"]["et1"])
@@ -937,6 +960,13 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
 
         sandbox = @eval module $(gensym(:RunBatchSandbox)) end
         Base.include(sandbox, script)
+        summary = Base.invokelatest(sandbox.batch_summary, [r_ok, r_err], [1, 2, 3], 30.0)
+        @test summary.successful_solves == 3
+        @test summary.solves_per_minute == 6.0
+        @test summary.sum_worker_max_post_task_rss_mib == r_ok.rss_mib
+        failed = Base.invokelatest(sandbox.batch_summary, [r_err], Int[], 30.0)
+        @test failed.solves_per_minute == 0.0
+        @test isnan(failed.sum_worker_max_post_task_rss_mib)
         escaped = Base.invokelatest(sandbox.json_escape, "a\x00b\x07c\nd\"e\\f")
         @test escaped == "a\\u0000b\\u0007c\\nd\\\"e\\\\f"
         bad_utf8 = String(UInt8[0x61, 0xff, 0x62])
@@ -1068,6 +1098,109 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
                         end
                     end
                 end
+            end
+        end
+    end
+end
+
+@testset "BatchRunner dispatch ownership and loop failure" begin
+    if Sys.isunix()
+        source = abspath(joinpath(@__DIR__, "..", "src", "BatchRunner.jl"))
+        mktempdir() do dir
+            worker_script = joinpath(dir, "dispatch_worker.jl")
+            worker_code = """
+            using TOML
+            include($(repr(source)))
+            const BR = BatchRunner
+            script_idx = findfirst(x -> endswith(x, "worker.jl"), ARGS)
+            args = ARGS[script_idx+1:end]
+            wid = parse(Int, args[1])
+            token = args[5]
+            write(joinpath(@__DIR__, "pid_\$(getpid())"), string(getpid()))
+            println(BR._json_encode_obj("token" => token, "type" => "ready", "worker_id" => wid))
+            flush(stdout)
+            for line in eachline(stdin)
+                msg = BR._json_parse_flat_obj(line)
+                response = Dict{String,Any}("ok" => true, "worker_id" => wid,
+                    "task_id" => msg["task_id"], "attempt" => msg["attempt"], "run_id" => msg["run_id"],
+                    "wall_s" => 0.01, "metrics" => Dict("et1" => 2.0), "error" => "")
+                open(io -> TOML.print(io, response), msg["resp_path"], "w")
+                println(BR._json_encode_obj("token" => token, "type" => "done", "worker_id" => wid,
+                    "task_id" => msg["task_id"], "attempt" => msg["attempt"], "run_id" => msg["run_id"]))
+                flush(stdout)
+            end
+            """
+            write(worker_script, worker_code)
+            wrapper = joinpath(dir, "julia-worker")
+            write(wrapper, "#!/bin/sh\nexec $(repr(joinpath(Sys.BINDIR, "julia"))) --startup-file=no $(repr(worker_script)) \"\$@\"\n")
+            chmod(wrapper, 0o700)
+            for mode in (:control, :request_failure, :io_failure, :loop_failure)
+                previous = Set(readdir(dir))
+                sandbox = @eval module $(gensym(:DispatchOwnership)) end
+                Base.include(sandbox, source)
+                br = Base.invokelatest(getproperty, sandbox, :BatchRunner)
+                if mode in (:request_failure, :io_failure)
+                    @eval br begin
+                        const dispatch_injections = Threads.Atomic{Int}(0)
+                        function _write_request(path::String, task::BatchTask, out::Union{Nothing,String})
+                            if task.id in ("io_fault", "serialization_fault")
+                                Threads.atomic_add!(dispatch_injections, 1)
+                                # Let the peer finish and wait before settling the failed claim.
+                                sleep(0.5)
+                                task.id == "io_fault" && throw(SystemError("injected request ENOSPC", 28))
+                                throw(ArgumentError("injected request serialization failure"))
+                            end
+                            return invoke(_write_request, Tuple{AbstractString,BatchTask,Union{Nothing,String}}, path, task, out)
+                        end
+                    end
+                elseif mode == :loop_failure
+                    @eval br begin
+                        const loop_injections = Threads.Atomic{Int}(0)
+                        function _match_reply(msg::Dict{String,Any}, wid::Int, in_flight::Dict{String,_InFlightEntry})
+                            Threads.atomic_add!(loop_injections, 1)
+                            error("injected unexpected coordinator loop failure")
+                        end
+                    end
+                end
+                task_type = Base.invokelatest(getproperty, br, :BatchTask)
+                ids = mode == :io_failure ? ("io_fault", "good") : ("io_fault", "good", "serialization_fault", "last")
+                tasks = [Base.invokelatest(task_type, dir; id=id) for id in ids]
+                operation = Threads.@spawn Base.invokelatest(Base.invokelatest(getproperty, br, :run_batch), tasks; nworkers=2, slots_per_worker=(mode == :io_failure ? 1 : 2),
+                    julia_exe=wrapper, project=dirname(@__DIR__), log_dir=dir,
+                    task_timeout_s=10.0, worker_startup_timeout_s=30.0)
+                status = Base.timedwait(() -> istaskdone(operation), 40.0; pollint=0.02)
+                @test status == :ok
+                if status != :ok
+                    Base.invokelatest(Base.invokelatest(getproperty, br, :_reap_live_workers_atexit))
+                elseif mode == :loop_failure
+                    failure = try
+                        fetch(operation)
+                    catch err
+                        err
+                    end
+                    @test failure isa TaskFailedException
+                    @test occursin("injected unexpected coordinator loop failure", Base.invokelatest(sprint, showerror, failure))
+                    @test Base.invokelatest(getproperty, br, :loop_injections)[] >= 1
+                else
+                    results = fetch(operation)
+                    @test [r.id for r in results] == [t.id for t in tasks]
+                    expected_ok = mode == :control ? fill(true, 4) : mode == :io_failure ? [false, true] : [false, true, false, true]
+                    @test [r.ok for r in results] == expected_ok
+                    if mode == :io_failure
+                        @test Base.invokelatest(getproperty, br, :dispatch_injections)[] == 1
+                        @test occursin("ENOSPC", results[1].error)
+                    elseif mode == :request_failure
+                        @test Base.invokelatest(getproperty, br, :dispatch_injections)[] == 2
+                        @test occursin("ENOSPC", results[1].error)
+                        @test occursin("serialization failure", results[3].error)
+                    end
+                end
+                @test isempty(Base.invokelatest(getproperty, br, :_LIVE_PGIDS))
+                @test isempty(Base.invokelatest(getproperty, br, :_LIVE_IPC_DIRS))
+                pids = [parse(Int, read(joinpath(dir, name), String)) for name in setdiff(readdir(dir), previous) if startswith(name, "pid_")]
+                @test !isempty(pids)
+                mode == :io_failure && @test length(pids) == 2
+                @test all(pid -> ccall(:kill, Cint, (Cint, Cint), Cint(pid), Cint(0)) != 0, pids)
             end
         end
     end

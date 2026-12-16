@@ -1266,6 +1266,50 @@ end
     return nothing
 end
 
+"""
+    _eval_blockdiag_mats!(bm, psieval, mats_hint) -> nothing
+
+Evaluate the ideal Euler-Lagrange blocks `f_blks`, `k_blks`, and `g_blks` of `bm` at `psieval`.
+Uses the same single-cell search and shared cubic weights for all entries, mirroring
+FastInterpolations 0.4.20's `_compute_anchor_weights(::EvalValue, ...)` and
+`_cubic_payload_kernel!` expression trees (including their `muladd` intrinsics) so the result is
+bit-identical to the `F_spline_lower`/`K_spline`/`G_spline` reference on every LLVM version.
+"""
+function _eval_blockdiag_mats!(
+    bm::_BlockDiagIdealMats,
+    psieval::Float64,
+    mats_hint::Base.RefValue{Int}
+)
+    idxL = _locate_knot_cell(bm.x, psieval, mats_hint)
+    idxR = idxL + 1
+    @inbounds begin
+        h = bm.h[idxL]
+        inv_h = bm.inv_h[idxL]
+        t = (psieval - bm.x[idxL]) * inv_h
+        c = (h * h * (1.0 / 6.0)) * muladd(-t, t, t)
+        wyL = 1.0 - t
+        wyR = t
+        wzL = muladd(c, t, -2.0 * c)
+        wzR = muladd(-c, t, -c)
+        f_vec = vec(bm.f_blks)
+        k_vec = vec(bm.k_blks)
+        g_vec = vec(bm.g_blks)
+        yF = bm.yF; zF = bm.zF
+        yK = bm.yK; zK = bm.zK
+        yG = bm.yG; zG = bm.zG
+        nb = length(f_vec)
+        @simd for i in 1:nb
+            f_vec[i] = muladd(wyR, yF[i, idxR],
+                muladd(wyL, yF[i, idxL], muladd(wzR, zF[i, idxR], wzL * zF[i, idxL])))
+            k_vec[i] = muladd(wyR, yK[i, idxR],
+                muladd(wyL, yK[i, idxL], muladd(wzR, zK[i, idxR], wzL * zK[i, idxL])))
+            g_vec[i] = muladd(wyR, yG[i, idxR],
+                muladd(wyL, yG[i, idxL], muladd(wzR, zG[i, idxR], wzL * zG[i, idxL])))
+        end
+    end
+    return nothing
+end
+
 function _el_derivatives_blockdiag!(
     du::Array{ComplexF64,3},
     u::Array{ComplexF64,3},
@@ -1288,31 +1332,7 @@ function _el_derivatives_blockdiag!(
         idx_sf += 1
     end
 
-    # Single cell search and shared cubic weights across all npert diagonal blocks of F, K, G.
-    idxL = _locate_knot_cell(bm.x, psieval, mats_hint)
-    idxR = idxL + 1
-    @inbounds begin
-        h = bm.h[idxL]
-        inv_h = bm.inv_h[idxL]
-        t = (psieval - bm.x[idxL]) * inv_h
-        c = (h * h * (1.0 / 6.0)) * ((-t) * t + t)
-        wyL = 1.0 - t
-        wyR = t
-        wzL = fma(c, t, -2.0 * c)
-        wzR = (-c) * t + (-c)
-        f_vec = vec(bm.f_blks)
-        k_vec = vec(bm.k_blks)
-        g_vec = vec(bm.g_blks)
-        yF = bm.yF; zF = bm.zF
-        yK = bm.yK; zK = bm.zK
-        yG = bm.yG; zG = bm.zG
-        nb = length(f_vec)
-        @simd for i in 1:nb
-            f_vec[i] = wyR * yF[i, idxR] + (wyL * yF[i, idxL] + (wzR * zF[i, idxR] + wzL * zF[i, idxL]))
-            k_vec[i] = wyR * yK[i, idxR] + (wyL * yK[i, idxL] + (wzR * zK[i, idxR] + wzL * zK[i, idxL]))
-            g_vec[i] = wyR * yG[i, idxR] + (wyL * yG[i, idxL] + (wzR * zG[i, idxR] + wzL * zG[i, idxL]))
-        end
-    end
+    _eval_blockdiag_mats!(bm, psieval, mats_hint)
 
     u1 = @view u[:, :, 1]
     u2 = @view u[:, :, 2]
@@ -1685,6 +1705,14 @@ function transform_u!(odet::OdeState, intr::ForceFreeStatesInternal; decouple::B
         G = Matrix{ComplexF64}(undef, N, N)
         buf = Matrix{ComplexF64}(undef, N, N)
         buf_blk = use_blk ? Matrix{ComplexF64}(undef, M, M) : nothing
+        # Two-column GEMM work buffers for the pivot update. `C2lo`/`C2hi` keep the pivot column
+        # in the slot that the 2x2 triangular factor needs, so only the target column is copied
+        # per (pivot, target) pair. `T2lo`/`T2hi` are the lower/upper order-preserving factors.
+        C2lo = Matrix{ComplexF64}(undef, N, 2)
+        C2hi = Matrix{ComplexF64}(undef, N, 2)
+        prod2 = Matrix{ComplexF64}(undef, N, 2)
+        T2lo = Matrix{ComplexF64}(undef, 2, 2)
+        T2hi = Matrix{ComplexF64}(undef, 2, 2)
         mask = trues(N)
         curr_T .= 0
         @inbounds for i in 1:N
@@ -1702,13 +1730,42 @@ function transform_u!(odet::OdeState, intr::ForceFreeStatesInternal; decouple::B
             for isol in 1:N
                 ksol = odet.index[isol, ifix]
                 mask[ksol] = false
-                # Right-multiplying by I + e_ksol·rowᴴ updates only the masked columns.
+                # Right-multiplying by I + e_ksol·rowᴴ updates only the masked columns:
+                # G[:, jsol] += fixfac[ksol, jsol] · G[:, ksol]. Evaluate each pair through a
+                # 2-column BLAS GEMM whose k-order reproduces the historical full `G * temp`
+                # zgemm product bit-for-bit on the same BLAS micro-kernel when `4 <= N <= GEMM_Q`
+                # (for `N <= 3` generic small-matmul does not call BLAS, and above OpenBLAS's
+                # K-panel blocking size `GEMM_Q` the full GEMM splits panels; a scalar re/im
+                # emulation drifted at the 1e-11 level on ill-conditioned multi-n runs).
+                # Column `ksol` is staged once per pivot; the target column is copied in/out.
+                @inbounds for i in 1:N
+                    v = G[i, ksol]
+                    C2lo[i, 2] = v
+                    C2hi[i, 1] = v
+                end
                 for jsol in 1:N
                     mask[jsol] || continue
                     f = odet.fixfac[ksol, jsol, ifix]
                     iszero(f) && continue
+                    if jsol < ksol
+                        # Ascending k-order: identity at jsol, then pivot factor at ksol.
+                        @inbounds for i in 1:N
+                            C2lo[i, 1] = G[i, jsol]
+                        end
+                        T2lo[1, 1] = 1; T2lo[1, 2] = 1
+                        T2lo[2, 1] = 0; T2lo[2, 2] = f
+                        mul!(prod2, C2lo, T2lo)
+                    else
+                        # Ascending k-order: pivot factor at ksol, then identity at jsol.
+                        @inbounds for i in 1:N
+                            C2hi[i, 2] = G[i, jsol]
+                        end
+                        T2hi[1, 1] = 1; T2hi[1, 2] = f
+                        T2hi[2, 1] = 0; T2hi[2, 2] = 1
+                        mul!(prod2, C2hi, T2hi)
+                    end
                     @inbounds for i in 1:N
-                        G[i, jsol] += f * G[i, ksol]
+                        G[i, jsol] = prod2[i, 2]
                     end
                 end
             end

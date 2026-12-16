@@ -635,6 +635,7 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
 
             # Symmetric equilibrium: parity path matches general path to < 1e-13 for nowall and walled, compute_Iv false & true,
             # and even with asymmetric toroidal angle offset ν(θ) (which enters only the mode basis, not the kernel).
+            parity_before = Vacuum._PARITY_PATH_ACTIVATIONS[]
             for (mtheta, ν_mode) in ((64, :zero), (64, :asym_nu), (6, :zero))
                 θ = range(; start=0, length=mtheta, step=2π / mtheta)
                 ν_vals = ν_mode == :zero ? zeros(mtheta) : collect(0.2 .* sin.(θ) .+ 0.07 .* cos.(θ) .+ 0.05)
@@ -657,6 +658,8 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
                     end
                 end
             end
+
+            @test Vacuum._PARITY_PATH_ACTIVATIONS[] > parity_before
 
             # Odd mtheta is rejected by the parity detector.
             inputs_odd = _sym_inputs(; mtheta=33)
@@ -697,12 +700,14 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
             ref_sym = compute_vacuum_response(inputs_sym, ws_mod; compute_Iv=true)
             ref_asym = compute_vacuum_response(inputs_asym, ws_mod; compute_Iv=true)
             wcache = Vacuum._WallMatrixCache()
+            wall_hits_before = Vacuum._WALL_CACHE_HITS[]
 
             c1 = compute_vacuum_response(inputs_sym, ws_mod; compute_Iv=true, wall_cache=wcache)
             @test haskey(wcache.parity_blocks, 1)
             @test isempty(wcache.blocks)
             @test norm(c1.wv - ref_sym.wv) / norm(ref_sym.wv) < 1e-14
             @test norm(c1.I_v - ref_sym.I_v) / norm(ref_sym.I_v) < 1e-14
+            @test Vacuum._WALL_CACHE_HITS[] == wall_hits_before   # first solve populates, does not hit
 
             # Asymmetric solve on the same wall contour populates full `blocks` without clobbering `parity_blocks`.
             c2 = compute_vacuum_response(inputs_asym, ws_mod; compute_Iv=true, wall_cache=wcache)
@@ -716,6 +721,7 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
             c4 = compute_vacuum_response(inputs_asym, ws_mod; compute_Iv=true, wall_cache=wcache)
             @test norm(c3.wv - ref_sym.wv) / norm(ref_sym.wv) < 1e-14
             @test norm(c4.wv - ref_asym.wv) / norm(ref_asym.wv) < 1e-14
+            @test Vacuum._WALL_CACHE_HITS[] > wall_hits_before   # c3/c4 reuse the cached wall blocks
 
             # Changing the wall contour clears both full and parity cache dictionaries.
             ws_mod2 = ModDeeWall(; minor_radius=0.72, center_offset=1.7, elongation=1.5, equal_arc_wall=false)
@@ -724,6 +730,181 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
             @test isempty(wcache.blocks)
             @test haskey(wcache.parity_blocks, 1)
             @test norm(c5.wv - ref_sym2.wv) / norm(ref_sym2.wv) < 1e-14
+        end
+
+        @testset "Compensated diagonal accumulation and fast-path activation" begin
+            # Cancellation-dominated sequence: a naive ascending sum loses the 1.0 terms, while
+            # the compensated accumulators recover the exact total.
+            vals = [1.0e16, 1.0, -1.0e16, 1.0, 1.0e16, -1.0e16, 1.0, 1.0]
+            @test sum(BigFloat.(vals)) == 4.0
+            naive = 0.0
+            for v in vals
+                naive += v
+            end
+            @test naive != 4.0
+            s = 0.0
+            c = 0.0
+            for v in vals
+                s, c = Vacuum._compensated_add(s, c, v)
+            end
+            @test s + c == 4.0
+            diag_buf = zeros(1)
+            comp_buf = zeros(1)
+            for v in vals
+                Vacuum._diag_add!(diag_buf, comp_buf, 1, v)
+            end
+            @test diag_buf[1] + comp_buf[1] == 4.0
+
+            # Asymmetric D-shaped plasma on a real 128-point grid: the up-down parity detector must
+            # reject it, so this exercises the general path whose diagonal sums ~mtheta terms.
+            mtheta = 128
+            θ = collect(range(0, 2π; length=mtheta + 1)[1:mtheta])
+            R = 1.7 .+ 0.35 .* cos.(θ .+ 0.15 .* sin.(θ))
+            Z = 0.55 .* sin.(θ) .+ 0.03 .* cos.(2θ)
+            inputs = VacuumInput(; x=R, z=Z, ν=zeros(mtheta), mtheta_in=mtheta, nzeta_in=1,
+                m_modes=collect(-2:2), n_modes=[2], mtheta=mtheta, nzeta=1)
+            surf = Vacuum.PlasmaGeometry(inputs)
+            @test !Vacuum._is_updown_symmetric_2d(surf, Vacuum.WallGeometry(inputs, surf, nothing))
+
+            dtheta = 2π / mtheta
+            theta_grid = range(; start=0, length=mtheta, step=dtheta)
+            spline_x = cubic_interp(theta_grid, surf.x; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+            spline_z = cubic_interp(theta_grid, surf.z; bc=PeriodicBC(; endpoint=:exclusive, period=2π))
+            dx_grid = Vector{Float64}(undef, mtheta)
+            dz_grid = Vector{Float64}(undef, mtheta)
+            deriv1(spline_x)(dx_grid, theta_grid)
+            deriv1(spline_z)(dz_grid, theta_grid)
+            stencils_left, stencils_right = Vacuum.GL8_LAGRANGE_STENCILS
+
+            # Independent BigFloat oracle for one diagonal entry: same raw Green's-function terms,
+            # summed without cancellation limits.
+            function diag_oracle(j, n)
+                gamma_prefactor = 2 * sqrt(π) * Vacuum.gamma(0.5 - n)
+                pn_cache = Vacuum.get_pn_quad_cache(n)
+                total = BigFloat(0)
+                for d in 2:(mtheta - 2)
+                    isrc = mod1(j + d, mtheta)
+                    w = Vacuum._simpson_weight(d, mtheta, dtheta)
+                    _, _, c0, _, _ = Vacuum._green_self_pair(
+                        surf.x[j], surf.z[j], surf.x[isrc], surf.z[isrc],
+                        dx_grid[isrc], dz_grid[isrc], dx_grid[j], dz_grid[j], n, gamma_prefactor, pn_cache
+                    )
+                    total -= BigFloat(w) * BigFloat(c0)
+                end
+                for (leftpanel, stencils) in ((true, stencils_left), (false, stencils_right))
+                    gauss_mid = theta_grid[j] + (leftpanel ? -dtheta : dtheta)
+                    for ig in 1:8
+                        theta_gauss = mod(gauss_mid + Vacuum.GL8.x[ig] * dtheta, 2π)
+                        _, gradG_n, gradG_0 = Vacuum.green(
+                            surf.x[j], surf.z[j], spline_x(theta_gauss), spline_z(theta_gauss),
+                            deriv1(spline_x)(theta_gauss), deriv1(spline_z)(theta_gauss), n;
+                            gamma_prefactor, pn_cache
+                        )
+                        total += BigFloat((gradG_n * stencils[ig][3] - gradG_0) * (Vacuum.GL8.w[ig] * dtheta))
+                    end
+                end
+                return Float64(total + 2)   # plasma–plasma double-layer residue
+            end
+
+            old_avx = Vacuum._RUNTIME_AVX512F[]
+            G_avx = zeros(mtheta, mtheta)
+            G_scalar = zeros(mtheta, mtheta)
+            S_tmp = zeros(mtheta, mtheta)
+            try
+                Vacuum._RUNTIME_AVX512F[] = true
+                avx_before = Vacuum._AVX_PAIR_RANGES[]
+                Vacuum.compute_2D_kernel_matrices!(G_avx, S_tmp, surf, surf, 2; threaded=false)
+                if Vacuum._COMPILE_AVX512F
+                    @test Vacuum._use_avx512f()
+                    @test Vacuum._AVX_PAIR_RANGES[] > avx_before   # vector ranges actually ran
+                end
+                Vacuum._RUNTIME_AVX512F[] = false
+                Vacuum.compute_2D_kernel_matrices!(G_scalar, S_tmp, surf, surf, 2; threaded=false)
+            finally
+                Vacuum._RUNTIME_AVX512F[] = old_avx
+            end
+
+            @test maximum(abs.(diag(G_avx) .- diag(G_scalar))) <= 1.0e-15
+            @test norm(G_avx - G_scalar) / norm(G_scalar) <= 2.0e-15
+            for j in (1, mtheta ÷ 2, mtheta ÷ 2 + 1, mtheta)
+                @test abs(G_avx[j, j] - diag_oracle(j, 2)) <= 2.0e-15
+            end
+
+            # Parity self-surface and cross-surface compensated diagonals vs general path and BigFloat oracle.
+            R_sym = 1.7 .+ 0.35 .* cos.(θ)
+            Z_sym = 0.55 .* sin.(θ)
+            inp_sym = VacuumInput(; x=R_sym, z=Z_sym, ν=zeros(mtheta), mtheta_in=mtheta, nzeta_in=1,
+                m_modes=collect(-2:2), n_modes=[2], mtheta=mtheta, nzeta=1)
+            surf_sym = Vacuum.PlasmaGeometry(inp_sym)
+            wall_sym = Vacuum.WallGeometry(inp_sym, surf_sym,
+                ModDeeWall(; minor_radius=0.65, center_offset=1.7, elongation=1.5, equal_arc_wall=false))
+            @test Vacuum._is_updown_symmetric_2d(surf_sym, wall_sym)
+
+            h_sym = mtheta ÷ 2
+            n_plus = h_sym + 1
+            n_minus = h_sym - 1
+            D_p, D_m = zeros(n_plus, n_plus), zeros(n_minus, n_minus)
+            S_p, S_m = zeros(n_plus, n_plus), zeros(n_minus, n_minus)
+            Vacuum._compute_2D_kernel_matrices_parity!(D_p, D_m, S_p, S_m, surf_sym, 2;
+                populate_greenfunction=true, is_wall=false, residue=2.0, threaded=false)
+            G_sym_full = zeros(mtheta, mtheta)
+            Vacuum.compute_2D_kernel_matrices!(G_sym_full, S_tmp, surf_sym, surf_sym, 2; threaded=false)
+            @test abs(D_p[1, 1] - G_sym_full[1, 1]) <= 2.0e-15
+            @test abs(D_p[n_plus, n_plus] - G_sym_full[n_plus, n_plus]) <= 2.0e-15
+            for j in 2:h_sym
+                @test abs(0.5 * (D_p[j, j] + D_m[j - 1, j - 1]) - G_sym_full[j, j]) <= 2.0e-15
+            end
+
+            D_cross_p = zeros(2 * n_plus, 2 * n_plus)
+            D_cross_m = zeros(2 * n_minus, 2 * n_minus)
+            S_cw_p, S_cw_m = zeros(n_plus, n_plus), zeros(n_minus, n_minus)
+            Vacuum._compute_2D_cross_blocks_parity!(D_cross_p, D_cross_m, S_cw_p, S_cw_m,
+                surf_sym, wall_sym, 2; threaded=false)
+            G_cross = zeros(2 * mtheta, 2 * mtheta)
+            S_cross = zeros(mtheta, mtheta)
+            Vacuum._compute_2D_cross_blocks!(G_cross, S_cross, surf_sym, wall_sym, 2; threaded=false)
+            D_pw_p = view(D_cross_p, 1:n_plus, (n_plus + 1):(2 * n_plus))
+            D_wp_p = view(D_cross_p, (n_plus + 1):(2 * n_plus), 1:n_plus)
+            D_pw_m = view(D_cross_m, 1:n_minus, (n_minus + 1):(2 * n_minus))
+            D_wp_m = view(D_cross_m, (n_minus + 1):(2 * n_minus), 1:n_minus)
+            @test abs(D_pw_p[1, 1] - G_cross[1, mtheta + 1]) <= 2.0e-15
+            @test abs(D_pw_p[n_plus, n_plus] - G_cross[n_plus, mtheta + n_plus]) <= 2.0e-15
+            @test abs(D_wp_p[1, 1] - G_cross[mtheta + 1, 1]) <= 2.0e-15
+            @test abs(D_wp_p[n_plus, n_plus] - G_cross[mtheta + n_plus, n_plus]) <= 2.0e-15
+            for j in 2:h_sym
+                @test abs(0.5 * (D_pw_p[j, j] + D_pw_m[j - 1, j - 1]) - G_cross[j, mtheta + j]) <= 2.0e-15
+                @test abs(0.5 * (D_wp_p[j, j] + D_wp_m[j - 1, j - 1]) - G_cross[mtheta + j, j]) <= 2.0e-15
+            end
+
+            # Independent BigFloat oracle for the cross-surface plasma-wall diagonal at j = 1.
+            let sxw = cubic_interp(theta_grid, wall_sym.x; bc=PeriodicBC(; endpoint=:exclusive, period=2π)),
+                szw = cubic_interp(theta_grid, wall_sym.z; bc=PeriodicBC(; endpoint=:exclusive, period=2π)),
+                dxw = deriv1(sxw).(theta_grid), dzw = deriv1(szw).(theta_grid),
+                sxp = cubic_interp(theta_grid, surf_sym.x; bc=PeriodicBC(; endpoint=:exclusive, period=2π)),
+                szp = cubic_interp(theta_grid, surf_sym.z; bc=PeriodicBC(; endpoint=:exclusive, period=2π)),
+                dxp = deriv1(sxp).(theta_grid), dzp = deriv1(szp).(theta_grid),
+                gp = 2 * sqrt(π) * Vacuum.gamma(0.5 - 2), pc = Vacuum.get_pn_quad_cache(2)
+                tot_pw = BigFloat(0)
+                for d in 2:(mtheta - 2)
+                    k = mod1(1 + d, mtheta)
+                    w = Vacuum._simpson_weight(d, mtheta, dtheta)
+                    _, _, c0_pw, _, _ = Vacuum._green_cross_pair(
+                        surf_sym.x[1], surf_sym.z[1], wall_sym.x[k], wall_sym.z[k],
+                        dxp[1], dzp[1], dxw[k], dzw[k], 2, gp, pc)
+                    tot_pw -= BigFloat(w) * BigFloat(c0_pw)
+                end
+                for (leftpanel, stencils) in ((true, stencils_left), (false, stencils_right))
+                    gmid = theta_grid[1] + (leftpanel ? -dtheta : dtheta)
+                    for ig in 1:8
+                        tg = mod(gmid + Vacuum.GL8.x[ig] * dtheta, 2π)
+                        _, gradG_n, gradG_0 = Vacuum.green(
+                            surf_sym.x[1], surf_sym.z[1], sxw(tg), szw(tg),
+                            deriv1(sxw)(tg), deriv1(szw)(tg), 2; gamma_prefactor=gp, pn_cache=pc)
+                        tot_pw += BigFloat((gradG_n * stencils[ig][3] - gradG_0) * (Vacuum.GL8.w[ig] * dtheta))
+                    end
+                end
+                @test abs(D_pw_p[1, 1] - Float64(-tot_pw - 2)) <= 2.0e-15
+            end
         end
     end
 

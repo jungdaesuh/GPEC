@@ -91,6 +91,18 @@ end
     # powspace grid generation
     # =========================================================================
     @testset "powspace" begin
+        @testset "scale before translating the orbit grid" begin
+            for pow in (2, 4), n in (16, 128), (lo, hi) in ((-0.167, 0.399), (0.875, 1.025))
+                x = collect(range(-1.0, 1.0; length=n))
+                raw = KF._powspace_antideriv(x, pow)
+                scale = (hi - lo) / (raw[end] - raw[1])
+                scaled = raw .* scale
+                pts, wts = KF.powspace(lo, hi, pow, n, "both")
+                @test pts == (scaled .- scaled[1]) .+ lo
+                @test wts == (abs.((x .- 1) .* (x .+ 1)) .^ pow .* scale) .* 2
+            end
+        end
+
         @testset "basic properties" begin
             for pow in 1:9
                 pts, wts = KF.powspace(0.0, 1.0, pow, 100, "both")
@@ -1451,6 +1463,23 @@ end
         bmax, bmin, theta_bmax = maximum(B), minimum(B), xs[argmax(B)]
         n_mode, q_val, chi1, ro = 1, 2.37, 1.2, 1.7
         mass, chrg, T_s = 3.3e-27, 1.6e-19, 1.6e-16
+
+        @testset "parallel velocity uses the same spline as the bounce points" begin
+            # Wrapping the scalar spline prevents shortcuts based on matching knots.
+            field = KF._surface_b_field(B_vpar)
+            for matrices in (false, true)
+                orbit(bv) = KF.compute_bounce_geometry(
+                    0.5, n_mode, q_val, bo, bmax, bmin, theta_bmax,
+                    tspl, bv, [-1, 0, 1], chi1, ro, ones(ComplexF64, 3), zeros(ComplexF64, 3),
+                    1.0, 1.0, mass, chrg, T_s, "fgar";
+                    nlmda=32, ntheta=48, do_matrices=matrices, surface_field=field)
+                geom = orbit(B_vpar)
+                ref = orbit(θ -> B_vpar(θ))
+                @test geom.total_wb == ref.total_wb
+                @test geom.wd == ref.wd
+                @test geom.fsi_wb == ref.fsi_wb
+            end
+        end
 
         # (a) Passing-orbit cache matches direct _bounce_samples! bit-for-bit (0.0 ULP)
         # across both scalar/matrix paths, contiguous & non-contiguous mfac, and distinct B_vpar.

@@ -115,6 +115,10 @@ end
 const _COMPILE_AVX512F = _detect_avx512f()
 const _RUNTIME_AVX512F = Ref{Bool}(_COMPILE_AVX512F)
 
+# Number of vectorized kernel ranges entered; the vacuum tests read it (reset first) to prove the
+# AVX-512 path ran on real input instead of only the scalar tail.
+const _AVX_PAIR_RANGES = Threads.Atomic{Int}(0)
+
 @inline _use_avx512f() = _COMPILE_AVX512F && _RUNTIME_AVX512F[]
 
 @inline _vb8(x::Float64) = ntuple(_ -> VecElement(x), Val(8))
@@ -247,6 +251,47 @@ end
 
 @inline function _vsum8(v::_Vec8)
     return ((v[1].value + v[2].value) + (v[3].value + v[4].value)) + ((v[5].value + v[6].value) + (v[7].value + v[8].value))
+end
+
+# ── Compensated diagonal accumulation ────────────────────────────────────────
+# A self-surface or cross-surface diagonal subtracts mtheta-3 smooth-kernel terms of magnitude
+# O(1..100) that cancel to O(1), so the diagonal is the one matrix entry where naive summation
+# loses 4–6e-15. Two-sum (Knuth) keeps the exact rounding residual separately: contiguous
+# vector/scalar sweeps accumulate into per-row (sum, compensation) buffers and the final merge
+# folds the residuals back in. In the self-surface hot AVX lane loops, the scattered reverse
+# `diag[isrc]` contribution is left direct because compensating it inside that inner loop cost
+# ~15% of kernel time for no measurable accuracy gain; the cross-parity lane loops compensate
+# their `diag_wp` updates directly via `_diag_add!`.
+
+@inline function _two_sum(a::Float64, b::Float64)::Tuple{Float64,Float64}
+    s = a + b
+    bb = s - a
+    return s, (a - (s - bb)) + (b - bb)
+end
+
+# Neumaier-style accumulation of a running (sum, compensation) pair.
+@inline function _compensated_add(sum::Float64, comp::Float64, x::Float64)::Tuple{Float64,Float64}
+    s, e = _two_sum(sum, x)
+    return s, comp + e
+end
+
+# Accumulate one diagonal subtraction into a per-row (sum, compensation) buffer pair.
+@inline function _diag_add!(diag::Vector{Float64}, diag_comp::Vector{Float64}, i::Int, x::Float64)
+    @inbounds begin
+        s, e = _two_sum(diag[i], x)
+        diag[i] = s
+        diag_comp[i] += e
+    end
+    return nothing
+end
+
+# Fold one (sum, compensation) buffer into the running (sum, compensation) total.
+@inline function _diag_merge!(s::Float64, c::Float64, diag::Vector{Float64}, diag_comp::Vector{Float64}, i::Int)::Tuple{Float64,Float64}
+    @inbounds begin
+        s, c = _compensated_add(s, c, diag[i])
+        s, c = _compensated_add(s, c, diag_comp[i])
+    end
+    return s, c
 end
 
 @inline function _vpow_int8(x::_Vec8, n::Int)
@@ -432,10 +477,11 @@ function compute_2D_kernel_matrices!(
         # chunk ID, not threadid(), and using default :dynamic scheduling so nested @threads is safe).
         nt = use_threads ? min(Threads.nthreads(), mtheta) : 1
         diag_bufs = [zeros(Float64, mtheta) for _ in 1:nt]
+        diag_comp_bufs = [zeros(Float64, mtheta) for _ in 1:nt]
         half = fld(mtheta, 2)
         maxd = iseven(mtheta) ? half - 1 : half
 
-        @inline function self_pair!(j::Int, d::Int, diag::Vector{Float64})
+        @inline function self_pair!(j::Int, d::Int, diag::Vector{Float64}, diag_comp::Vector{Float64})
             isrc = mod1(j + d, mtheta)
             k = d - 1
             krev = mtheta - d - 1
@@ -452,12 +498,12 @@ function compute_2D_kernel_matrices!(
             end
             grad_greenfunction_block[j, isrc] += cn * w
             grad_greenfunction_block[isrc, j] += cn_rev * wrev
-            diag[j] -= c0 * w
+            _diag_add!(diag, diag_comp, j, -c0 * w)
             diag[isrc] -= c0_rev * wrev
             return nothing
         end
 
-        @inline function self_pair_range!(j::Int, d1::Int, d2::Int, isrc_off::Int, diag::Vector{Float64})
+        @inline function self_pair_range!(j::Int, d1::Int, d2::Int, isrc_off::Int, diag::Vector{Float64}, diag_comp::Vector{Float64})
             d = d1
             if _use_avx512f()
                 x_obs = x_obs_all[j]
@@ -465,6 +511,8 @@ function compute_2D_kernel_matrices!(
                 dx_rev = dx_dtheta_grid[j]
                 dz_rev = dz_dtheta_grid[j]
                 diag_j = 0.0
+                diag_j_comp = 0.0
+                d + 7 <= d2 && Threads.atomic_add!(_AVX_PAIR_RANGES, 1)
                 @inbounds while d + 7 <= d2
                     i0 = d + isrc_off
                     G_n, cn, c0, cn_rev, c0_rev = _green_pair_vec8(
@@ -479,7 +527,7 @@ function compute_2D_kernel_matrices!(
                     cnr_w = _vmul8(cn_rev, wrev_vec)
                     c0_w = _vmul8(c0, w_vec)
                     c0r_w = _vmul8(c0_rev, wrev_vec)
-                    diag_j -= _vsum8(c0_w)
+                    diag_j, diag_j_comp = _compensated_add(diag_j, diag_j_comp, -_vsum8(c0_w))
                     if populate_greenfunction
                         gw = _vmul8(G_n, _vmul8(w_vec, _vb8(inv_2pi)))
                         gwr = _vmul8(G_n, _vmul8(wrev_vec, _vb8(inv_2pi)))
@@ -501,23 +549,23 @@ function compute_2D_kernel_matrices!(
                     end
                     d += 8
                 end
-                @inbounds diag[j] += diag_j
+                _diag_add!(diag, diag_comp, j, diag_j + diag_j_comp)
             end
             while d <= d2
-                self_pair!(j, d, diag)
+                self_pair!(j, d, diag, diag_comp)
                 d += 1
             end
             return nothing
         end
 
-        @inline function self_row!(j::Int, diag::Vector{Float64})
-            maxd >= 2 && self_pair!(j, 2, diag)
+        @inline function self_row!(j::Int, diag::Vector{Float64}, diag_comp::Vector{Float64})
+            maxd >= 2 && self_pair!(j, 2, diag, diag_comp)
             if maxd >= 3
                 d_split = mtheta - j
                 d_a2 = min(maxd, d_split)
-                d_a2 >= 3 && self_pair_range!(j, 3, d_a2, j, diag)
+                d_a2 >= 3 && self_pair_range!(j, 3, d_a2, j, diag, diag_comp)
                 d_b1 = max(3, d_split + 1)
-                d_b1 <= maxd && self_pair_range!(j, d_b1, maxd, j - mtheta, diag)
+                d_b1 <= maxd && self_pair_range!(j, d_b1, maxd, j - mtheta, diag, diag_comp)
             end
             return nothing
         end
@@ -525,16 +573,18 @@ function compute_2D_kernel_matrices!(
         if use_threads
             Threads.@threads for tid in 1:nt
                 local diag_t = diag_bufs[tid]
+                local diag_comp_t = diag_comp_bufs[tid]
                 local j_start = fld((tid - 1) * mtheta, nt) + 1
                 local j_end = fld(tid * mtheta, nt)
                 for j in j_start:j_end
-                    self_row!(j, diag_t)
+                    self_row!(j, diag_t, diag_comp_t)
                 end
             end
         else
             local diag_s = diag_bufs[1]
+            local diag_comp_s = diag_comp_bufs[1]
             for j in 1:mtheta
-                self_row!(j, diag_s)
+                self_row!(j, diag_s, diag_comp_s)
             end
         end
 
@@ -544,25 +594,27 @@ function compute_2D_kernel_matrices!(
                 nt_half = min(nt, half)
                 Threads.@threads for tid in 1:nt_half
                     local diag_t = diag_bufs[tid]
+                    local diag_comp_t = diag_comp_bufs[tid]
                     local j_start = fld((tid - 1) * half, nt_half) + 1
                     local j_end = fld(tid * half, nt_half)
                     for j in j_start:j_end
-                        self_pair!(j, half, diag_t)
+                        self_pair!(j, half, diag_t, diag_comp_t)
                     end
                 end
             else
                 for j in 1:half
-                    self_pair!(j, half, diag_bufs[1])
+                    self_pair!(j, half, diag_bufs[1], diag_comp_bufs[1])
                 end
             end
         end
 
         @inbounds for j in 1:mtheta
             diag_sum = 0.0
-            for buf in diag_bufs
-                diag_sum += buf[j]
+            diag_comp = 0.0
+            for i in eachindex(diag_bufs)
+                diag_sum, diag_comp = _diag_merge!(diag_sum, diag_comp, diag_bufs[i], diag_comp_bufs[i], j)
             end
-            grad_greenfunction_block[j, j] += diag_sum
+            grad_greenfunction_block[j, j] += diag_sum + diag_comp
         end
 
         # Phase 2: singular quadrature, one independent row per observer.
@@ -1497,12 +1549,14 @@ Each `(j_plasma, k_wall)` pair calls `_pn_pair_2007` once and feeds both directi
 
     @inline function simpson_cross_range!(j::Int, d1::Int, d2::Int, k_off::Int)
         d = d1
-        if _use_avx512f()
+        if _use_avx512f() && d + 7 <= d2
+            Threads.atomic_add!(_AVX_PAIR_RANGES, 1)
             xp = x_plasma_all[j]
             zp = z_plasma_all[j]
             dxp = dxp_grid[j]
             dzp = dzp_grid[j]
             c0_pw_acc = 0.0
+            c0_pw_comp = 0.0
             @inbounds while d + 7 <= d2
                 k0 = d + k_off
                 G_n, cn_pw, c0_pw, cn_wp, c0_wp = _green_pair_vec8(
@@ -1518,7 +1572,7 @@ Each `(j_plasma, k_wall)` pair calls `_pn_pair_2007` once and feeds both directi
                 cn_wp_w = _vmul8(cn_wp, w_wp)
                 c0_wp_w = _vmul8(c0_wp, w_wp)
                 g_wp = _vmul8(G_n, _vmul8(w_wp, _vb8(inv_2pi)))
-                c0_pw_acc -= _vsum8(c0_pw_w)
+                c0_pw_acc, c0_pw_comp = _compensated_add(c0_pw_acc, c0_pw_comp, -_vsum8(c0_pw_w))
                 for lane in 1:8
                     k = k0 + lane - 1
                     dwp = mtheta - (d + lane - 1)
@@ -1529,7 +1583,7 @@ Each `(j_plasma, k_wall)` pair calls `_pn_pair_2007` once and feeds both directi
                 end
                 d += 8
             end
-            @inbounds grad_greenfunction[j, mtheta+j] += c0_pw_acc
+            @inbounds grad_greenfunction[j, mtheta+j] += c0_pw_acc + c0_pw_comp
         end
         while d <= d2
             simpson_cross!(j, d)
@@ -1563,9 +1617,12 @@ Each `(j_plasma, k_wall)` pair calls `_pn_pair_2007` once and feeds both directi
     end
 
     @inbounds for k in 1:mtheta
+        diag_sum = 0.0
+        diag_comp = 0.0
         for dwp in 2:dmax
-            grad_greenfunction[mtheta+k, k] -= c0_wp_buf[dwp, k]
+            diag_sum, diag_comp = _compensated_add(diag_sum, diag_comp, -c0_wp_buf[dwp, k])
         end
+        grad_greenfunction[mtheta+k, k] += diag_sum + diag_comp
     end
 
     # ── Singular 8-point Gauss quadrature, one independent row per surface ──
@@ -1740,8 +1797,9 @@ function _compute_2D_kernel_matrices_parity!(
     use_threads = threaded && Utilities._use_threads()
     nt = use_threads ? min(Threads.nthreads(), n_plus) : 1
     diag_bufs = [zeros(Float64, n_plus) for _ in 1:nt]
+    diag_comp_bufs = [zeros(Float64, n_plus) for _ in 1:nt]
 
-    @inline function upper_pair_scalar!(j::Int, k::Int, diag::Vector{Float64})
+    @inline function upper_pair_scalar!(j::Int, k::Int, diag::Vector{Float64}, diag_comp::Vector{Float64})
         w = _simpson_weight(k - j, mtheta, dtheta)
         G_n, cn, c0, cn_rev, c0_rev = _green_self_pair(
             x_all[j], z_all[j], x_all[k], z_all[k],
@@ -1757,8 +1815,8 @@ function _compute_2D_kernel_matrices_parity!(
                     S_plus[1, n_plus] += g
                     S_plus[n_plus, 1] += g
                 end
-                diag[1] -= c0 * w
-                diag[n_plus] -= c0_rev * w
+                _diag_add!(diag, diag_comp, 1, -c0 * w)
+                _diag_add!(diag, diag_comp, n_plus, -c0_rev * w)
             else
                 D_plus_block[1, k] += _PARITY_SQRT2 * cn * w
                 D_plus_block[k, 1] += _PARITY_SQRT2 * cn_rev * w
@@ -1767,8 +1825,8 @@ function _compute_2D_kernel_matrices_parity!(
                     S_plus[1, k] += g
                     S_plus[k, 1] += g
                 end
-                diag[1] -= 2.0 * c0 * w
-                diag[k] -= c0_rev * w
+                _diag_add!(diag, diag_comp, 1, -2.0 * c0 * w)
+                _diag_add!(diag, diag_comp, k, -c0_rev * w)
             end
         elseif k == n_plus
             D_plus_block[j, n_plus] += _PARITY_SQRT2 * cn * w
@@ -1778,8 +1836,8 @@ function _compute_2D_kernel_matrices_parity!(
                 S_plus[j, n_plus] += g
                 S_plus[n_plus, j] += g
             end
-            diag[j] -= c0 * w
-            diag[n_plus] -= 2.0 * c0_rev * w
+            _diag_add!(diag, diag_comp, j, -c0 * w)
+            _diag_add!(diag, diag_comp, n_plus, -2.0 * c0_rev * w)
         else
             cw = cn * w
             crw = cn_rev * w
@@ -1794,19 +1852,21 @@ function _compute_2D_kernel_matrices_parity!(
                 S_plus[k, j] += g
                 S_minus[k-1, j-1] += g
             end
-            diag[j] -= c0 * w
-            diag[k] -= c0_rev * w
+            _diag_add!(diag, diag_comp, j, -c0 * w)
+            _diag_add!(diag, diag_comp, k, -c0_rev * w)
         end
         return nothing
     end
 
-    @inline function upper_row!(j::Int, diag::Vector{Float64})
+    @inline function upper_row!(j::Int, diag::Vector{Float64}, diag_comp::Vector{Float64})
         k_first = j + 2
-        k_first <= n_plus && upper_pair_scalar!(j, k_first, diag)
+        k_first <= n_plus && upper_pair_scalar!(j, k_first, diag, diag_comp)
         k = j + 3
         if _use_avx512f() && k + 7 <= h
+            Threads.atomic_add!(_AVX_PAIR_RANGES, 1)
             xj = x_all[j]; zj = z_all[j]; dxj = dx_grid[j]; dzj = dz_grid[j]
             diag_j = 0.0
+            diag_j_comp = 0.0
             is_fixed_j = (j == 1)
             @inbounds while k + 7 <= h
                 G_n, cn, c0, cn_rev, c0_rev = _green_pair_vec8(
@@ -1820,7 +1880,7 @@ function _compute_2D_kernel_matrices_parity!(
                 c0w = _vmul8(c0, w_vec)
                 c0rw = _vmul8(c0_rev, w_vec)
                 if is_fixed_j
-                    diag_j -= 2.0 * _vsum8(c0w)
+                    diag_j, diag_j_comp = _compensated_add(diag_j, diag_j_comp, -2.0 * _vsum8(c0w))
                     cw_s = _vmul8(_vb8(_PARITY_SQRT2), cw)
                     crw_s = _vmul8(_vb8(_PARITY_SQRT2), crw)
                     if populate_greenfunction
@@ -1842,7 +1902,7 @@ function _compute_2D_kernel_matrices_parity!(
                         end
                     end
                 else
-                    diag_j -= _vsum8(c0w)
+                    diag_j, diag_j_comp = _compensated_add(diag_j, diag_j_comp, -_vsum8(c0w))
                     if populate_greenfunction
                         gw = _vmul8(G_n, _vmul8(w_vec, _vb8(inv_2pi)))
                         for lane in 1:8
@@ -1875,13 +1935,13 @@ function _compute_2D_kernel_matrices_parity!(
                 end
                 k += 8
             end
-            @inbounds diag[j] += diag_j
+            _diag_add!(diag, diag_comp, j, diag_j + diag_j_comp)
         end
         while k <= h
-            upper_pair_scalar!(j, k, diag)
+            upper_pair_scalar!(j, k, diag, diag_comp)
             k += 1
         end
-        k_first < n_plus && upper_pair_scalar!(j, n_plus, diag)
+        k_first < n_plus && upper_pair_scalar!(j, n_plus, diag, diag_comp)
         return nothing
     end
 
@@ -1889,17 +1949,18 @@ function _compute_2D_kernel_matrices_parity!(
     if use_threads
         Threads.@threads for tid in 1:nt
             local diag_t = diag_bufs[tid]
+            local diag_comp_t = diag_comp_bufs[tid]
             for j in tid:nt:(h-1)
-                upper_row!(j, diag_t)
+                upper_row!(j, diag_t, diag_comp_t)
             end
         end
     else
         for j in 1:(h-1)
-            upper_row!(j, diag_bufs[1])
+            upper_row!(j, diag_bufs[1], diag_comp_bufs[1])
         end
     end
 
-    @inline function lower_row!(j::Int, diag::Vector{Float64})
+    @inline function lower_row!(j::Int, diag::Vector{Float64}, diag_comp::Vector{Float64})
         # Self-reflected pair (j, σ(j))
         k_self = mtheta + 2 - j
         w_self = _simpson_weight(k_self - j, mtheta, dtheta)
@@ -1912,7 +1973,7 @@ function _compute_2D_kernel_matrices_parity!(
                 S_plus[j, j] += g0
                 S_minus[j-1, j-1] -= g0
             end
-            diag[j] -= c00 * w_self
+            _diag_add!(diag, diag_comp, j, -c00 * w_self)
         end
 
         # Off-diagonal upper-lower pairs: k_low in (h+2):(mtheta+1-j) maps to k' = mtheta + 2 - k_low in (j+1):h.
@@ -1920,8 +1981,10 @@ function _compute_2D_kernel_matrices_parity!(
         k_hi = mtheta + 1 - j
         k = k_lo
         if _use_avx512f() && k + 7 <= k_hi
+            Threads.atomic_add!(_AVX_PAIR_RANGES, 1)
             xj = x_all[j]; zj = z_all[j]; dxj = dx_grid[j]; dzj = dz_grid[j]
             diag_j = 0.0
+            diag_j_comp = 0.0
             @inbounds while k + 7 <= k_hi
                 G_n, cn, c0, cn_rev, c0_rev = _green_pair_vec8(
                     xj, zj, dxj, dzj,
@@ -1933,7 +1996,7 @@ function _compute_2D_kernel_matrices_parity!(
                 crw = _vmul8(cn_rev, w_vec)
                 c0w = _vmul8(c0, w_vec)
                 c0rw = _vmul8(c0_rev, w_vec)
-                diag_j -= _vsum8(c0w)
+                diag_j, diag_j_comp = _compensated_add(diag_j, diag_j_comp, -_vsum8(c0w))
                 if populate_greenfunction
                     gw = _vmul8(G_n, _vmul8(w_vec, _vb8(inv_2pi)))
                     for lane in 1:8
@@ -1965,7 +2028,7 @@ function _compute_2D_kernel_matrices_parity!(
                 end
                 k += 8
             end
-            @inbounds diag[j] += diag_j
+            _diag_add!(diag, diag_comp, j, diag_j + diag_j_comp)
         end
         @inbounds while k <= k_hi
             kp = mtheta + 2 - k
@@ -1988,8 +2051,8 @@ function _compute_2D_kernel_matrices_parity!(
                 S_plus[kp, j] += g
                 S_minus[kp-1, j-1] -= g
             end
-            diag[j] -= c0 * w
-            diag[kp] -= c0_rev * w
+            _diag_add!(diag, diag_comp, j, -c0 * w)
+            _diag_add!(diag, diag_comp, kp, -c0_rev * w)
             k += 1
         end
         return nothing
@@ -1999,21 +2062,24 @@ function _compute_2D_kernel_matrices_parity!(
     if use_threads
         Threads.@threads for tid in 1:nt
             local diag_t = diag_bufs[tid]
+            local diag_comp_t = diag_comp_bufs[tid]
             for j in (1+tid):nt:h
-                lower_row!(j, diag_t)
+                lower_row!(j, diag_t, diag_comp_t)
             end
         end
     else
         for j in 2:h
-            lower_row!(j, diag_bufs[1])
+            lower_row!(j, diag_bufs[1], diag_comp_bufs[1])
         end
     end
 
     @inbounds for j in 1:n_plus
         diag_sum = 0.0
-        for buf in diag_bufs
-            diag_sum += buf[j]
+        diag_comp = 0.0
+        for i in eachindex(diag_bufs)
+            diag_sum, diag_comp = _diag_merge!(diag_sum, diag_comp, diag_bufs[i], diag_comp_bufs[i], j)
         end
+        diag_sum += diag_comp
         D_plus_block[j, j] += diag_sum
         if 2 <= j <= h
             D_minus_block[j-1, j-1] += diag_sum
@@ -2162,8 +2228,9 @@ function _compute_2D_cross_blocks_parity!(
     use_threads = threaded && Utilities._use_threads()
     nt = use_threads ? min(Threads.nthreads(), n_plus) : 1
     diag_wp_bufs = [zeros(Float64, n_plus) for _ in 1:nt]
+    diag_wp_comp_bufs = [zeros(Float64, n_plus) for _ in 1:nt]
 
-    @inline function cross_fixed_scalar!(j::Int, k::Int, diag_wp::Vector{Float64})
+    @inline function cross_fixed_scalar!(j::Int, k::Int, diag_wp::Vector{Float64}, diag_wp_comp::Vector{Float64})
         d = mod(k - j, mtheta)
         w = _simpson_weight(d, mtheta, dtheta)
         G_n, cn_pw, c0_pw, cn_wp, c0_wp = _green_cross_pair(
@@ -2176,22 +2243,24 @@ function _compute_2D_cross_blocks_parity!(
             D_pw_p[j, j] -= c0_pw * w
             D_wp_p[k, j] += cn_wp * w
             S_plus[k, j] += G_n * (w * inv_2pi)
-            diag_wp[k] -= c0_wp * w
+            _diag_add!(diag_wp, diag_wp_comp, k, -c0_wp * w)
         else
             D_pw_p[j, k] += _PARITY_SQRT2 * cn_pw * w
             D_pw_p[j, j] -= 2.0 * c0_pw * w
             D_wp_p[k, j] += _PARITY_SQRT2 * cn_wp * w
             S_plus[k, j] += _PARITY_SQRT2 * G_n * (w * inv_2pi)
-            diag_wp[k] -= c0_wp * w
+            _diag_add!(diag_wp, diag_wp_comp, k, -c0_wp * w)
         end
         return nothing
     end
 
-    @inline function cross_fixed_range!(j::Int, k1::Int, k2::Int, diag_wp::Vector{Float64})
+    @inline function cross_fixed_range!(j::Int, k1::Int, k2::Int, diag_wp::Vector{Float64}, diag_wp_comp::Vector{Float64})
         k = k1
         if _use_avx512f() && k + 7 <= k2
+            Threads.atomic_add!(_AVX_PAIR_RANGES, 1)
             xp = xp_all[j]; zp = zp_all[j]; dxp = dxp_grid[j]; dzp = dzp_grid[j]
             diag_pw_j = 0.0
+            diag_pw_comp = 0.0
             @inbounds while k + 7 <= k2
                 G_n, cn_pw, c0_pw, cn_wp, c0_wp = _green_pair_vec8(
                     xp, zp, dxp, dzp,
@@ -2204,26 +2273,26 @@ function _compute_2D_cross_blocks_parity!(
                 c0pw_w = _vmul8(c0_pw, w_vec)
                 c0wp_w = _vmul8(c0_wp, w_vec)
                 g_s = _vmul8(G_n, _vmul8(w_vec, _vb8(_PARITY_SQRT2 * inv_2pi)))
-                diag_pw_j -= 2.0 * _vsum8(c0pw_w)
+                diag_pw_j, diag_pw_comp = _compensated_add(diag_pw_j, diag_pw_comp, -2.0 * _vsum8(c0pw_w))
                 for lane in 1:8
                     kk = k + lane - 1
                     D_pw_p[j, kk] += cnpw_s[lane].value
                     D_wp_p[kk, j] += cnwp_s[lane].value
                     S_plus[kk, j] += g_s[lane].value
-                    diag_wp[kk] -= c0wp_w[lane].value
+                    _diag_add!(diag_wp, diag_wp_comp, kk, -c0wp_w[lane].value)
                 end
                 k += 8
             end
-            @inbounds D_pw_p[j, j] += diag_pw_j
+            @inbounds D_pw_p[j, j] += diag_pw_j + diag_pw_comp
         end
         while k <= k2
-            cross_fixed_scalar!(j, k, diag_wp)
+            cross_fixed_scalar!(j, k, diag_wp, diag_wp_comp)
             k += 1
         end
         return nothing
     end
 
-    @inline function cross_paired_scalar!(j::Int, k::Int, diag_wp::Vector{Float64})
+    @inline function cross_paired_scalar!(j::Int, k::Int, diag_wp::Vector{Float64}, diag_wp_comp::Vector{Float64})
         d = mod(k - j, mtheta)
         w = _simpson_weight(d, mtheta, dtheta)
         G_n, cn_pw, c0_pw, cn_wp, c0_wp = _green_cross_pair(
@@ -2239,7 +2308,7 @@ function _compute_2D_cross_blocks_parity!(
                 D_pw_p[j, k] += _PARITY_SQRT2 * cn_pw * w
                 D_wp_p[k, j] += _PARITY_SQRT2 * cn_wp * w
                 S_plus[k, j] += _PARITY_SQRT2 * G_n * (w * inv_2pi)
-                diag_wp[k] -= 2.0 * c0_wp * w
+                _diag_add!(diag_wp, diag_wp_comp, k, -2.0 * c0_wp * w)
             elseif k <= h
                 pw_v = cn_pw * w
                 wp_v = cn_wp * w
@@ -2250,7 +2319,7 @@ function _compute_2D_cross_blocks_parity!(
                 D_wp_m[k-1, j-1] += wp_v
                 S_plus[k, j] += g_v
                 S_minus[k-1, j-1] += g_v
-                diag_wp[k] -= c0_wp * w
+                _diag_add!(diag_wp, diag_wp_comp, k, -c0_wp * w)
             else
                 kp = mtheta + 2 - k
                 pw_v = cn_pw * w
@@ -2262,17 +2331,19 @@ function _compute_2D_cross_blocks_parity!(
                 D_wp_m[kp-1, j-1] -= wp_v
                 S_plus[kp, j] += g_v
                 S_minus[kp-1, j-1] -= g_v
-                diag_wp[kp] -= c0_wp * w
+                _diag_add!(diag_wp, diag_wp_comp, kp, -c0_wp * w)
             end
         end
         return nothing
     end
 
-    @inline function cross_paired_range!(j::Int, k1::Int, k2::Int, is_lower::Bool, diag_wp::Vector{Float64})
+    @inline function cross_paired_range!(j::Int, k1::Int, k2::Int, is_lower::Bool, diag_wp::Vector{Float64}, diag_wp_comp::Vector{Float64})
         k = k1
         if _use_avx512f() && k + 7 <= k2
+            Threads.atomic_add!(_AVX_PAIR_RANGES, 1)
             xp = xp_all[j]; zp = zp_all[j]; dxp = dxp_grid[j]; dzp = dzp_grid[j]
             diag_pw_j = 0.0
+            diag_pw_comp = 0.0
             @inbounds while k + 7 <= k2
                 G_n, cn_pw, c0_pw, cn_wp, c0_wp = _green_pair_vec8(
                     xp, zp, dxp, dzp,
@@ -2285,7 +2356,7 @@ function _compute_2D_cross_blocks_parity!(
                 cnwp_w = _vmul8(cn_wp, w_vec)
                 c0wp_w = _vmul8(c0_wp, w_vec)
                 g_w = _vmul8(G_n, _vmul8(w_vec, _vb8(inv_2pi)))
-                diag_pw_j -= _vsum8(c0pw_w)
+                diag_pw_j, diag_pw_comp = _compensated_add(diag_pw_j, diag_pw_comp, -_vsum8(c0pw_w))
                 if is_lower
                     for lane in 1:8
                         kp = mtheta + 2 - (k + lane - 1)
@@ -2298,7 +2369,7 @@ function _compute_2D_cross_blocks_parity!(
                         D_wp_m[kp-1, j-1] -= wp_v
                         S_plus[kp, j] += g_v
                         S_minus[kp-1, j-1] -= g_v
-                        diag_wp[kp] -= c0wp_w[lane].value
+                        _diag_add!(diag_wp, diag_wp_comp, kp, -c0wp_w[lane].value)
                     end
                 else
                     for lane in 1:8
@@ -2312,53 +2383,54 @@ function _compute_2D_cross_blocks_parity!(
                         D_wp_m[kk-1, j-1] += wp_v
                         S_plus[kk, j] += g_v
                         S_minus[kk-1, j-1] += g_v
-                        diag_wp[kk] -= c0wp_w[lane].value
+                        _diag_add!(diag_wp, diag_wp_comp, kk, -c0wp_w[lane].value)
                     end
                 end
                 k += 8
             end
             @inbounds begin
-                D_pw_p[j, j] += diag_pw_j
-                D_pw_m[j-1, j-1] += diag_pw_j
+                diag_pw_total = diag_pw_j + diag_pw_comp
+                D_pw_p[j, j] += diag_pw_total
+                D_pw_m[j-1, j-1] += diag_pw_total
             end
         end
         while k <= k2
-            cross_paired_scalar!(j, k, diag_wp)
+            cross_paired_scalar!(j, k, diag_wp, diag_wp_comp)
             k += 1
         end
         return nothing
     end
 
-    @inline function cross_parity_row!(j::Int, diag_wp::Vector{Float64})
+    @inline function cross_parity_row!(j::Int, diag_wp::Vector{Float64}, diag_wp_comp::Vector{Float64})
         if j == 1
-            3 <= n_plus && cross_fixed_scalar!(1, 3, diag_wp)
-            4 <= h && cross_fixed_range!(1, 4, h, diag_wp)
-            n_plus > 3 && cross_fixed_scalar!(1, n_plus, diag_wp)
+            3 <= n_plus && cross_fixed_scalar!(1, 3, diag_wp, diag_wp_comp)
+            4 <= h && cross_fixed_range!(1, 4, h, diag_wp, diag_wp_comp)
+            n_plus > 3 && cross_fixed_scalar!(1, n_plus, diag_wp, diag_wp_comp)
         elseif j == n_plus
-            cross_fixed_scalar!(n_plus, 1, diag_wp)
-            2 <= h - 2 && cross_fixed_range!(n_plus, 2, h - 2, diag_wp)
-            h - 1 >= 2 && cross_fixed_scalar!(n_plus, h - 1, diag_wp)
+            cross_fixed_scalar!(n_plus, 1, diag_wp, diag_wp_comp)
+            2 <= h - 2 && cross_fixed_range!(n_plus, 2, h - 2, diag_wp, diag_wp_comp)
+            h - 1 >= 2 && cross_fixed_scalar!(n_plus, h - 1, diag_wp, diag_wp_comp)
         else
-            j >= 3 && cross_paired_scalar!(j, 1, diag_wp)
-            2 <= j - 3 && cross_paired_range!(j, 2, j - 3, false, diag_wp)
-            j - 2 >= 2 && cross_paired_scalar!(j, j - 2, diag_wp)
+            j >= 3 && cross_paired_scalar!(j, 1, diag_wp, diag_wp_comp)
+            2 <= j - 3 && cross_paired_range!(j, 2, j - 3, false, diag_wp, diag_wp_comp)
+            j - 2 >= 2 && cross_paired_scalar!(j, j - 2, diag_wp, diag_wp_comp)
 
-            j + 2 <= h && cross_paired_scalar!(j, j + 2, diag_wp)
-            j + 3 <= h && cross_paired_range!(j, j + 3, h, false, diag_wp)
-            j <= h - 1 && cross_paired_scalar!(j, n_plus, diag_wp)
+            j + 2 <= h && cross_paired_scalar!(j, j + 2, diag_wp, diag_wp_comp)
+            j + 3 <= h && cross_paired_range!(j, j + 3, h, false, diag_wp, diag_wp_comp)
+            j <= h - 1 && cross_paired_scalar!(j, n_plus, diag_wp, diag_wp_comp)
 
             k_lo = h + 2
             k_hi = mtheta
             if k_lo <= k_hi
                 if j == h
-                    cross_paired_scalar!(j, k_lo, diag_wp)
+                    cross_paired_scalar!(j, k_lo, diag_wp, diag_wp_comp)
                     k_lo += 1
                 end
                 if j == 2 && k_lo <= k_hi
-                    cross_paired_scalar!(j, k_hi, diag_wp)
+                    cross_paired_scalar!(j, k_hi, diag_wp, diag_wp_comp)
                     k_hi -= 1
                 end
-                k_lo <= k_hi && cross_paired_range!(j, k_lo, k_hi, true, diag_wp)
+                k_lo <= k_hi && cross_paired_range!(j, k_lo, k_hi, true, diag_wp, diag_wp_comp)
             end
         end
         return nothing
@@ -2367,21 +2439,24 @@ function _compute_2D_cross_blocks_parity!(
     if use_threads
         Threads.@threads for tid in 1:nt
             local diag_t = diag_wp_bufs[tid]
+            local diag_comp_t = diag_wp_comp_bufs[tid]
             for j in tid:nt:n_plus
-                cross_parity_row!(j, diag_t)
+                cross_parity_row!(j, diag_t, diag_comp_t)
             end
         end
     else
         for j in 1:n_plus
-            cross_parity_row!(j, diag_wp_bufs[1])
+            cross_parity_row!(j, diag_wp_bufs[1], diag_wp_comp_bufs[1])
         end
     end
 
     @inbounds for k in 1:n_plus
         diag_sum = 0.0
-        for buf in diag_wp_bufs
-            diag_sum += buf[k]
+        diag_comp = 0.0
+        for i in eachindex(diag_wp_bufs)
+            diag_sum, diag_comp = _diag_merge!(diag_sum, diag_comp, diag_wp_bufs[i], diag_wp_comp_bufs[i], k)
         end
+        diag_sum += diag_comp
         D_wp_p[k, k] += diag_sum
         if 2 <= k <= h
             D_wp_m[k-1, k-1] += diag_sum

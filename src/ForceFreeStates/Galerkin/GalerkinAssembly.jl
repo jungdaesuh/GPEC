@@ -159,18 +159,14 @@ function gal_gauss_quad!(cell::GalCell, mats::MatrixSplines, profiles, intr::For
             for jp in 0:np
                 pbj = pb[jp+1]
                 qbj = qb[jp+1]
-                # Diagonal Hermite block (ip == jp): accumulate lower triangle only, preserving
-                # exact `(w * qbj) * pbj` vs `(w * pbj) * qbj` multiplication order.
-                w_ff = w * qbj * qbj
-                w_kp = w * qbj * pbj
-                w_kc = w * pbj * qbj
-                w_gg = w * pbj * pbj
-                if !(w_ff == 0.0 && w_kp == 0.0 && w_kc == 0.0 && w_gg == 0.0)
+                # Keep the reference contraction order. Preweighting the basis terms
+                # perturbs the stiffness matrix before the resonant solve.
+                if !iszero(w) && !(iszero(pbj) && iszero(qbj))
                     for jpert in 1:N
                         for ipert in jpert:N
                             cell_mat[ipert, jpert, jp+1, jp+1] +=
-                                F[ipert, jpert] * w_ff + K[ipert, jpert] * w_kp +
-                                Kadj[ipert, jpert] * w_kc + G[ipert, jpert] * w_gg
+                                w * (F[ipert, jpert] * qbj * qbj + K[ipert, jpert] * qbj * pbj +
+                                     Kadj[ipert, jpert] * pbj * qbj + G[ipert, jpert] * pbj * pbj)
                         end
                     end
                 end
@@ -178,15 +174,11 @@ function gal_gauss_quad!(cell::GalCell, mats::MatrixSplines, profiles, intr::For
                 for ip in (jp+1):np
                     pbi = pb[ip+1]
                     qbi = qb[ip+1]
-                    w_ff = w * qbi * qbj
-                    w_kp = w * qbi * pbj
-                    w_kc = w * pbi * qbj
-                    w_gg = w * pbi * pbj
-                    (w_ff == 0.0 && w_kp == 0.0 && w_kc == 0.0 && w_gg == 0.0) && continue
+                    (iszero(w) || (iszero(pbi) && iszero(qbi)) || (iszero(pbj) && iszero(qbj))) && continue
                     for jpert in 1:N, ipert in 1:N
                         cell_mat[ipert, jpert, ip+1, jp+1] +=
-                            F[ipert, jpert] * w_ff + K[ipert, jpert] * w_kp +
-                            Kadj[ipert, jpert] * w_kc + G[ipert, jpert] * w_gg
+                            w * (F[ipert, jpert] * qbi * qbj + K[ipert, jpert] * qbi * pbj +
+                                 Kadj[ipert, jpert] * pbi * qbj + G[ipert, jpert] * pbi * pbj)
                     end
                 end
             end
@@ -200,15 +192,13 @@ function gal_gauss_quad!(cell::GalCell, mats::MatrixSplines, profiles, intr::For
                 end
             end
             for jp in 0:np, ip in 0:np
-                w_ff = w * qb[ip+1] * qb[jp+1]
-                w_kp = w * qb[ip+1] * pb[jp+1]
-                w_kc = w * pb[ip+1] * qb[jp+1]
-                w_gg = w * pb[ip+1] * pb[jp+1]
-                node_finite && w_ff == 0.0 && w_kp == 0.0 && w_kc == 0.0 && w_gg == 0.0 && continue
+                node_finite && (iszero(w) || (iszero(pb[ip+1]) && iszero(qb[ip+1])) || (iszero(pb[jp+1]) && iszero(qb[jp+1]))) && continue
                 for jpert in 1:N, ipert in 1:N
                     cell_mat[ipert, jpert, ip+1, jp+1] +=
-                        F[ipert, jpert] * w_ff + K[ipert, jpert] * w_kp +
-                        Kadj[ipert, jpert] * w_kc + G[ipert, jpert] * w_gg
+                        w * (
+                            F[ipert, jpert] * qb[ip+1] * qb[jp+1] + K[ipert, jpert] * qb[ip+1] * pb[jp+1] +
+                            Kadj[ipert, jpert] * pb[ip+1] * qb[jp+1] + G[ipert, jpert] * pb[ip+1] * pb[jp+1]
+                        )
                 end
             end
         end
