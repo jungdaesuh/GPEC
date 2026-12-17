@@ -55,12 +55,14 @@ end
     @test pos.verdict.identifiable
     @test pos.verdict.reason == :converged_full_rank
     @test pos.verdict.rel_sv_min > 1e-6
+    @test pos.verdict.fine_rel_sv_min == pos.verdict.rel_sv_min
     @test pos.verdict.convergence < 1e-3
     @test pos.offset_error < 1e-2
 
     neg = synthetic_control(:negative)
     @test !neg.verdict.identifiable
-    @test neg.verdict.reason == :vanishing_nominal_resonant_spectrum
+    @test neg.verdict.reason == :vanishing_nominal_projected_overlap
+    @test isnan(neg.verdict.fine_rel_sv_min)
 
     # A nominal signal whose derivatives are at the subtraction-noise floor must be rejected
     # even though its 2x2 matrix is numerically nonsingular.
@@ -89,8 +91,159 @@ end
     ]
     gv = classify_identifiability(grid_recs)
     @test !gv.identifiable && gv.reason === :roundoff_dominated_rank
-    @test isfinite(gv.convergence) && gv.convergence > 0
+    @test isapprox(gv.convergence, 0.6; rtol=1e-12)
     @test isapprox(gv.rel_sv_min, 5e-18 * 1e-3 / 1e-4; rtol=1e-12)
+
+    @test classify_identifiability(grid_recs[1:1]).reason === :roundoff_dominated_rank
+    @test classify_identifiability([merge(grid_recs[1], (; nzeta=0)), grid_recs[2]]).reason === :invalid_evidence
+
+    # A tie in sample count cannot determine which coarser matrix to compare.
+    grid_record(mt, nz, scale) = fd_record(1e-3, 1.0, scale, scale * im, 0.0; kind=:grid, mtheta=mt, nzeta=nz)
+    a, b, c = grid_record(64, 64, 2.0), grid_record(128, 32, 1.0), grid_record(128, 64, 1.0)
+    @test classify_identifiability([b, c, b]).identifiable
+    for rows in ([a, b, c], [b, a, c], [a, b, a, c], [c, b, a])
+        @test classify_identifiability(rows).reason === :invalid_evidence
+    end
+
+    # The fine matrix can be full rank and close to a singular coarse matrix.
+    singular = fd_record(1e-2, 1.0, 1.0, 0.0im, 0.0)
+    resolved = fd_record(1e-3, 1.0, 1.0, 1e-3im, 0.0)
+    for rows in ([singular, resolved], [resolved, singular])
+        weak = classify_identifiability(rows)
+        @test !weak.identifiable && weak.reason === :roundoff_dominated_rank
+        @test weak.convergence < 0.002 && weak.rel_sv_min == 0
+        @test isapprox(weak.fine_rel_sv_min, 1e-6; rtol=1e-12)
+        for req_conv in (true, false)
+            @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", rows, weak; require_convergence=req_conv)
+        end
+    end
+
+    # A 4-step sweep where the second-finest sample fails rank must not mask a resolved finest sample.
+    mask4 = [
+        fd_record(1e-1, 1.0, 1.0, 1e-3im, 0.0),
+        fd_record(1e-2, 1.0, 1.0, 1e-3im, 0.0),
+        fd_record(1e-3, 1.0, 1.0, 0.0im, 0.0),
+        fd_record(1e-4, 1.0, 1.0, 1e-2im, 0.0)
+    ]
+    for rows in (mask4, [mask4[3], mask4[1], mask4[4], mask4[2]])
+        v4 = classify_identifiability(rows)
+        @test !v4.identifiable && v4.reason === :roundoff_dominated_rank
+        @test v4.rel_sv_min == 0 && isapprox(v4.fine_rel_sv_min, 1e-6; rtol=1e-12) && isfinite(v4.convergence)
+        for req_conv in (true, false)
+            @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", rows, v4; require_convergence=req_conv)
+        end
+    end
+
+    # Outer frozen-deck gate: accept genuine unresolved sweeps and reject resolved, single-step-when-convergence-required,
+    # degenerate, or verdict/record-mismatched sweeps.
+    @test _check_unresolved_d3d_c_sweep("test_deck", "grid", grid_recs, gv; require_convergence=true) === nothing
+    coarse_ok_fine_fail = [fd_record(1e-2, 1.0, 1.0, 1e-3im, 0.0), fd_record(1e-3, 1.0, 1.0, 0.0im, 0.0)]
+    v_cf = classify_identifiability(coarse_ok_fine_fail)
+    @test !v_cf.identifiable && v_cf.reason === :roundoff_dominated_rank && v_cf.rel_sv_min == 0 && v_cf.fine_rel_sv_min == 0 && isfinite(v_cf.convergence)
+    @test _check_unresolved_d3d_c_sweep("test_deck", "shift", coarse_ok_fine_fail, v_cf; require_convergence=true) === nothing
+
+    quick_grid = grid_recs[1:1]
+    quick_grid_v = classify_identifiability(quick_grid)
+    @test isnan(quick_grid_v.convergence) && isapprox(quick_grid_v.fine_rel_sv_min, 1e-18 * 1e-3 / 1e-4; rtol=1e-12)
+    @test _check_unresolved_d3d_c_sweep("test_deck", "grid", quick_grid, quick_grid_v; require_convergence=false) === nothing
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", quick_grid, quick_grid_v; require_convergence=true)
+
+    quick_grid_resolved = [fd_record(1e-3, 1.0, 1.0, 1e-3im, 0.0; kind=:grid, mtheta=64, nzeta=16)]
+    quick_grid_resolved_v = classify_identifiability(quick_grid_resolved)
+    @test quick_grid_resolved_v.reason === :insufficient_evidence && isapprox(quick_grid_resolved_v.fine_rel_sv_min, 1e-6; rtol=1e-12)
+    for req_conv in (false, true)
+        @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", quick_grid_resolved, quick_grid_resolved_v; require_convergence=req_conv)
+    end
+
+    empty_v = classify_identifiability(Any[])
+    @test empty_v.reason === :no_records && isnan(empty_v.fine_rel_sv_min)
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", Any[], empty_v; require_convergence=false)
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", Any[], v_cf; require_convergence=false)
+
+    invalid_grid = [merge(grid_recs[1], (; nzeta=0)), grid_recs[2]]
+    invalid_grid_v = classify_identifiability(invalid_grid)
+    @test invalid_grid_v.reason === :invalid_evidence && isnan(invalid_grid_v.fine_rel_sv_min)
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", invalid_grid, invalid_grid_v; require_convergence=false)
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", invalid_grid, gv; require_convergence=false)
+    empty_rel_sv = [merge(grid_recs[1], (; rel_sv=Float64[]))]
+    @test classify_identifiability(empty_rel_sv).reason === :invalid_evidence
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", empty_rel_sv, v_cf; require_convergence=false)
+
+    for bad_rel in ([NaN, 0.0], [Inf, 0.0])
+        bad_recs = [merge(grid_recs[1], (; rel_sv=bad_rel))]
+        bad_v = classify_identifiability(bad_recs)
+        @test bad_v.reason === :roundoff_dominated_rank && isnan(bad_v.rel_sv_min) && isnan(bad_v.fine_rel_sv_min)
+        @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", bad_recs, bad_v; require_convergence=false)
+        @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", bad_recs, v_cf; require_convergence=false)
+        coarse_bad = [merge(grid_recs[1], (; rel_sv=bad_rel)), grid_recs[2]]
+        coarse_bad_v = classify_identifiability(coarse_bad)
+        @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", coarse_bad, coarse_bad_v; require_convergence=true)
+    end
+    ovf_fine = fd_record(1e-2, 1e-10, 1e301, 0.0, 0.0)
+    ovf_v = classify_identifiability([ovf_fine])
+    @test ovf_v.reason === :roundoff_dominated_rank && isnan(ovf_v.rel_sv_min) && isnan(ovf_v.fine_rel_sv_min)
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", [ovf_fine], ovf_v; require_convergence=false)
+    ovf_pair = [ovf_fine, fd_record(1e-3, 1e-10, 1e-16, 0.0, 0.0)]
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", ovf_pair, classify_identifiability(ovf_pair); require_convergence=true)
+
+    # Mismatched verdict/records pairs must fail even when fine_rel_sv_min coincides.
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", [singular, resolved], v_cf; require_convergence=true)
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "grid", grid_recs, v_cf; require_convergence=true)
+    zeros_mismatch = [fd_record(1e-2, 1.0, 0.0, 0.0, 0.0), fd_record(1e-3, 1.0, 0.0, 0.0, 0.0)]
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", zeros_mismatch, v_cf; require_convergence=true)
+    vanish_mismatch = [fd_record(1e-2, 1e-15, 0.0, 0.0, 0.0), fd_record(1e-3, 1e-15, 0.0, 0.0, 0.0)]
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", vanish_mismatch, v_cf; require_convergence=true)
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", coarse_ok_fine_fail, merge(v_cf, (; rel_sv_min=1e-9)); require_convergence=true)
+    mask_1e7 = [fd_record(1e-2, 1.0, 1.0, 0.0im, 0.0), fd_record(1e-3, 1.0, 1.0, 1e-4im, 0.0)]
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", mask_1e7, classify_identifiability(mask_1e7); require_convergence=true, rank_tol=1e-6)
+
+    # Exact rank_tol boundary: <= _DEFAULT_RANK_TOL passes, strictly above throws.
+    @test _DEFAULT_RANK_TOL == 1e-8
+    at_tol = [fd_record(1e-2, 1.0, 1.0, 0.0im, 0.0), fd_record(1e-3, 1.0, 1.0, 1e-5im, 0.0)]
+    @test _check_unresolved_d3d_c_sweep("test_deck", "shift", at_tol, classify_identifiability(at_tol); require_convergence=true) === nothing
+    above_tol = [fd_record(1e-2, 1.0, 1.0, 0.0im, 0.0), fd_record(1e-3, 1.0, 1.0, nextfloat(1e-5, 2) * im, 0.0)]
+    @test_throws ErrorException _check_unresolved_d3d_c_sweep("test_deck", "shift", above_tol, classify_identifiability(above_tol); require_convergence=true)
+
+    coarse, fine = [fd_record(h, 1.0, 1.0, 1.0im, 0.0) for h in (1e-2, 1e-3)]
+    valid = classify_identifiability([coarse, fine, fine])
+    @test valid.identifiable && valid.convergence == 0.0
+    @test classify_identifiability([fine]).reason === :insufficient_evidence
+    @test classify_identifiability([fine, fine]).reason === :insufficient_evidence
+    @test classify_identifiability([coarse, fine, swap_recs[2]]).reason === :invalid_evidence
+
+    @test classify_identifiability([merge(coarse, (; linearity=0.03)), fine]).reason === :nonlinear_finite_difference
+    for bad in ((; kind=:tilt), (; h=0.0), (; h=NaN), (; nominal=Inf), (; b0=NaN), (; Sx=Inf), (; Sy=NaN), (; linearity=NaN), (; linearity=-1.0))
+        verdict = classify_identifiability([merge(coarse, bad), fine])
+        @test !verdict.identifiable && verdict.reason === :invalid_evidence
+    end
+
+    # A change well below machine epsilon in absolute units still halves the response.
+    tiny = [fd_record(h, 1.01e-12, 2e-18, 4e-18im, 0.0) for h in (0.5, 0.1)]
+    tiny_v = classify_identifiability(tiny)
+    @test tiny_v.identifiable && tiny_v.convergence == 0.0
+    @test isapprox(tiny_v.rel_sv_min, 2e-18 * 0.1 / 1.01e-12; rtol=1e-12)
+    for scale in (1.0, 1e18)
+        pair = [fd_record(h, scale * 1.01e-12, scale * a, scale * 2 * a * im, 0.0) for (h, a) in ((0.5, 4e-18), (0.1, 2e-18))]
+        changed = classify_identifiability(pair)
+        @test !changed.identifiable && changed.reason === :nonconvergent_step_size
+        @test isapprox(changed.convergence, 0.5; rtol=1e-12)
+        @test isapprox(changed.rel_sv_min, tiny_v.rel_sv_min; rtol=1e-12)
+    end
+
+    zeros_pair = [fd_record(h, 1.01e-12, 0.0, 0.0, 0.0) for h in (0.5, 0.1)]
+    both_zero = classify_identifiability(zeros_pair)
+    @test both_zero.reason === :roundoff_dominated_rank && isnan(both_zero.convergence)
+    one_zero = classify_identifiability([zeros_pair[1], tiny[2]])
+    @test one_zero.reason === :roundoff_dominated_rank && one_zero.convergence == 1.0
+
+    for scale in (1.0, 1e-18)
+        slope_recs = [fd_record(h, 1.0, scale * h, 0.0, 0.0) for h in (1e-2, 1e-3, 1e-4)]
+        @test isapprox(_loglog_step_slope(slope_recs), 1.0; rtol=1e-12)
+    end
+    @test isnan(_loglog_step_slope(zeros_pair))
+    @test isnan(_loglog_step_slope([fine]))
+    # The rounded mean of seven identical log steps can differ from each sample.
+    @test isnan(_loglog_step_slope(fill(fd_record(1e-5, 1.0, 1.0, 1.0im, 0.0), 7)))
 
     # An exact centered hoop has zero n = 1 moment, so an n = 1 nominal source is undefined.
     hoop = points_moment(loop_points(; radius=1.0, center=(0.0, 0.0, 0.0), n=256))

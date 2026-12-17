@@ -231,9 +231,10 @@ end
     zeta_g = collect(range(0; length=nzeta, step=2π / nzeta))
     R_arr = 1.7 .+ 0.4 .* cos.(theta_g)
     Z_arr = 0.5 .* sin.(theta_g)
-    bgrid = ForcingTerms.BoundaryGrid(mtheta, nzeta, collect(R_arr), collect(Z_arr), zeta_g, zeros(mtheta), zeros(mtheta), zeros(mtheta))
+    bgrid = ForcingTerms.BoundaryGrid(mtheta, nzeta, collect(R_arr), collect(Z_arr), zeta_g,
+        0.05 .* sin.(theta_g), -0.4 * 2π .* sin.(theta_g), 0.5 * 2π .* cos.(theta_g))
     obs_R = [bgrid.R[i] for j in 1:nzeta for i in 1:mtheta]
-    obs_phi = [bgrid.phi_grid[j] for j in 1:nzeta for i in 1:mtheta]
+    obs_phi = [bgrid.phi_grid[j] + bgrid.phi_offset[i] for j in 1:nzeta for i in 1:mtheta]
     obs_Z = [bgrid.Z[i] for j in 1:nzeta for i in 1:mtheta]
     fg_pos = ForcingTerms.CoilForcingGrid(bgrid, obs_R, obs_phi, obs_Z)
     @test fg_pos.grid === bgrid
@@ -244,6 +245,41 @@ end
     fg_view = ForcingTerms.CoilForcingGrid(bgrid, @view(obs_R[:]), @view(obs_phi[:]), @view(obs_Z[:]))
     @test fg_view.obs_x == fg_pos.obs_x && fg_view.obs_y == fg_pos.obs_y
     @test_throws DimensionMismatch ForcingTerms.CoilForcingGrid(bgrid, obs_R[1:end-1], obs_phi, obs_Z)
+
+    fg_full = ForcingTerms.CoilForcingGrid(bgrid, @view(obs_R[:]), obs_phi, obs_Z, fg_pos.obs_x, fg_pos.obs_y, fg_pos.cos_phi, fg_pos.sin_phi)
+    @test fg_full.obs_R == obs_R && fg_full.obs_phi === obs_phi
+    @test ForcingTerms._refreshed_coil_forcing_grid(fg_full) === fg_full
+
+    cs = ForcingTerms.read_coil_dat(joinpath(COIL_DIR, "d3d_c.dat"))
+    cs.currents .= [1000.0, 500.0, -500.0, -1000.0, -500.0, 500.0]
+    amps(fg, thr) = [m.amplitude for m in ForcingTerms.coil_forcing_modes(cs, fg, 1, -4, 4; threaded=thr)]
+    @test ForcingTerms._refreshed_coil_forcing_grid(fg_pos) === fg_pos
+    baseline = amps(fg_pos, false)
+    @test maximum(abs, baseline) > 0
+
+    # Boundary and observation coordinates can change independently. Heights bypass the cache.
+    changes = ((bgrid.phi_offset, 0.2, obs_phi, 0.2), (bgrid.R, 0.05, obs_R, 0.05),
+        (bgrid.R, 0.05, obs_R, -0.03), (bgrid.Z, 0.0, obs_Z, 0.03))
+    for thr in (false, true), (boundary, db, obs, delta) in changes
+        saved_boundary, saved_obs = copy(boundary), copy(obs)
+        boundary .+= db
+        obs .+= delta
+        @test (ForcingTerms._refreshed_coil_forcing_grid(fg_pos) === fg_pos) == (obs === obs_Z)
+        fresh = ForcingTerms.CoilForcingGrid(bgrid, obs_R, obs_phi, obs_Z)
+        ref = amps(fresh, thr)
+        @test maximum(abs, ref) > 0
+        @test maximum(abs, ref .- baseline) > 1e-12 * maximum(abs, baseline)
+        @test maximum(abs, amps(fg_pos, thr) .- ref) <= 1e-12 * maximum(abs, ref)
+        boundary .= saved_boundary
+        obs .= saved_obs
+        @test ForcingTerms._refreshed_coil_forcing_grid(fg_pos) === fg_pos
+        @test amps(fg_pos, thr) == baseline
+    end
+    for obs in (obs_R, obs_phi, obs_Z)
+        last_value = pop!(obs)
+        @test_throws DimensionMismatch amps(fg_pos, false)
+        push!(obs, last_value)
+    end
 
     # Keyword equilibrium constructor matches 4-arg positional constructor on the same grid.
     equil_dir = joinpath(@__DIR__, "..", "examples", "Solovev_ideal_example")

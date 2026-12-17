@@ -301,7 +301,10 @@ The plasma-boundary sampling that every coil-field evaluation for one equilibriu
 toroidal mode number shares: the `BoundaryGrid` at the control surface and its observation
 points laid out in cylindrical `(R, φ, Z)` together with precomputed Cartesian `(x, y)` and
 `(cos φ, sin φ)` for Biot-Savart evaluation. Build it once and evaluate any number of coil
-sets against it with [`coil_forcing_modes`](@ref).
+sets against it with [`coil_forcing_modes`](@ref). The cylindrical observation vectors may
+be updated between evaluations. A change to radius or angle causes a local rebuild for
+that call. Treat the derived arrays and snapshots as read-only and keep the grid stable
+while evaluations are running.
 
 ## Fields
 
@@ -310,6 +313,7 @@ sets against it with [`coil_forcing_modes`](@ref).
     SFL toroidal offset applied
   - `obs_x`, `obs_y`, `cos_phi`, `sin_phi` - precomputed Cartesian coordinates and toroidal trig
     factors matching `(obs_R, obs_phi)`
+  - `snap_obs_R`, `snap_obs_phi` - copies of the observation coordinates used to compute the cached arrays
 """
 struct CoilForcingGrid
     grid::BoundaryGrid
@@ -320,6 +324,8 @@ struct CoilForcingGrid
     obs_y::Vector{Float64}
     cos_phi::Vector{Float64}
     sin_phi::Vector{Float64}
+    snap_obs_R::Vector{Float64}
+    snap_obs_phi::Vector{Float64}
 end
 
 # Preserve the 4-argument positional constructor for callers constructing a grid directly.
@@ -347,6 +353,20 @@ function CoilForcingGrid(
         obs_y[i] = obs_R_v[i] * sp
     end
     return CoilForcingGrid(grid, obs_R_v, obs_phi_v, obs_Z_v, obs_x, obs_y, cos_phi, sin_phi)
+end
+
+# Preserve the converting constructor for callers supplying precomputed arrays.
+function CoilForcingGrid(grid, obs_R, obs_phi, obs_Z, obs_x, obs_y, cos_phi, sin_phi)
+    return CoilForcingGrid(grid, obs_R, obs_phi, obs_Z, obs_x, obs_y, cos_phi, sin_phi, copy(obs_R), copy(obs_phi))
+end
+
+# Only radius and angle feed the cache. Rebuild locally so concurrent readers can share the grid.
+function _refreshed_coil_forcing_grid(fg::CoilForcingGrid)
+    nobs = fg.grid.mtheta * fg.grid.nzeta
+    length(fg.obs_R) == nobs && length(fg.obs_phi) == nobs && length(fg.obs_Z) == nobs ||
+        throw(DimensionMismatch("CoilForcingGrid: observations must have mtheta*nzeta=$nobs entries"))
+    isequal(fg.obs_R, fg.snap_obs_R) && isequal(fg.obs_phi, fg.snap_obs_phi) && return fg
+    return CoilForcingGrid(fg.grid, fg.obs_R, fg.obs_phi, fg.obs_Z)
 end
 
 # Task-local reusable buffers for repeated `coil_forcing_modes` calls on one `CoilForcingGrid`.
@@ -423,6 +443,7 @@ function coil_forcing_modes(
     threaded::Bool=true,
     _scratch::Union{Nothing,_CoilForcingScratch}=nothing
 )
+    forcing_grid = _refreshed_coil_forcing_grid(forcing_grid)
     sc = _scratch === nothing ? _CoilForcingScratch(forcing_grid) : _scratch
     _compute_biot_savart_precomputed!(
         sc.B_R, nothing, sc.B_Z,

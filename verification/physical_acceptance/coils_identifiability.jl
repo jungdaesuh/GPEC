@@ -2,11 +2,13 @@
 #
 # Read-only diagnostics for the frozen DIII-D-like decks. The module measures the actual
 # conductor geometry and currents (no symmetry assumption), then sweeps the finite-difference
-# step and angular resolution of the public ErrorFields linearization. A coil set is called
-# identifiable only when its nominal resonant spectrum is nonzero, its in-plane sensitivity
-# matrix has a rank above the subtraction-roundoff floor, and that matrix converges as the
-# step is reduced. The synthetic controls use the same detector on an analytic toroidal
-# Fourier moment, so the positive and negative branches are exercised without a solver.
+# step and angular resolution of the public ErrorFields linearization. On the frozen decks this
+# diagnostic checks one projected dominant-mode overlap (`δ = V₁ᴴ b̃ / B_T0`, as distinct from
+# the full `(m, n)` control-surface resonant spectrum `b̃` in `CoilSensitivities`). A coil set
+# is called identifiable only when that nominal projected overlap is nonzero, its in-plane
+# sensitivity matrix has a rank above the subtraction-roundoff floor, and that matrix converges
+# as the step is reduced. The synthetic controls use the same detector on an analytic `n = 1`
+# toroidal Fourier moment, so the positive and negative branches are exercised without a solver.
 
 using LinearAlgebra
 using Printf
@@ -14,6 +16,7 @@ using Printf
 import GeneralizedPerturbedEquilibrium
 
 const _COIL_EPS = eps(Float64)
+const _DEFAULT_RANK_TOL = 1e-8
 
 """
     toroidal_moment(cs, n=1) -> ComplexF64
@@ -80,12 +83,17 @@ end
 """
     fd_record(h, b0, Sx, Sy, linearity; kind=:shift) -> NamedTuple
 
-One finite-difference evaluation of the resonant spectrum. `rel_sv` is the singular-value
-scale `σ * h / |b0|`: a smooth derivative is O(1), while subtraction noise grows as `1/h`
-and appears as a tiny `rel_sv` even though its absolute norm grows.
+One finite-difference evaluation of one projected dominant-mode overlap `δ = V₁ᴴ b̃ / B_T0`
+(as distinct from the full `(m, n)` control-surface resonant spectrum `b̃` in
+`CoilSensitivities`), or of an analytic `n = 1` toroidal Fourier moment in the synthetic
+controls. `rel_sv` is the singular-value scale `σ * h / |b0|` measuring the undivided change
+relative to `|b0|`: for a smooth `O(1)` derivative `rel_sv` scales as `O(h)`, whereas
+subtraction noise grows as `σ ~ O(ε |b0| / h)` so `rel_sv` stays near `O(ε)` even though `σ`
+grows as `1/h`.
 """
 function fd_record(h::Real, b0::Number, Sx::Number, Sy::Number, linearity::Real;
     kind::Symbol=:shift, mtheta::Int=0, nzeta::Int=0)
+    # Magnitude of one projected dominant-mode overlap (or synthetic n = 1 moment), not the full spectrum.
     nominal = abs(b0)
     M = inplane_matrix(Sx, Sy)
     rel_sv = nominal > 0 ? M.σ .* Float64(h) ./ nominal : fill(Inf, 2)
@@ -96,63 +104,100 @@ function fd_record(h::Real, b0::Number, Sx::Number, Sy::Number, linearity::Real;
         noise_floor=64 * _COIL_EPS * nominal / Float64(h))
 end
 
+# Equal sample counts do not order grids with different aspect ratios.
+_fd_order(r) = (-r.h, r.mtheta * r.nzeta)
+
+# A step sweep holds the grid fixed, and a grid sweep holds the step fixed.
+function _valid_fd_records(records)
+    first_record = first(records)
+    first_record.kind in (:shift, :tilt, :grid) || return false
+    for r in records
+        r.kind === first_record.kind || return false
+        isfinite(r.h) && r.h > 0 || return false
+        isfinite(r.b0) && isfinite(r.nominal) && r.nominal >= 0 || return false
+        isfinite(r.Sx) && isfinite(r.Sy) || return false
+        isfinite(r.linearity) && r.linearity >= 0 || return false
+        !isempty(r.rel_sv) || return false
+        if r.kind === :grid
+            r.h == first_record.h || return false
+            r.mtheta isa Int && r.nzeta isa Int && r.mtheta > 0 && r.nzeta > 0 || return false
+        else
+            r.mtheta == first_record.mtheta && r.nzeta == first_record.nzeta || return false
+        end
+    end
+    return allunique(_fd_order(r) for r in records)
+end
+
 """
     classify_identifiability(records; rank_tol=1e-8, convergence_tol=2e-2,
                              linearity_tol=2e-2) -> NamedTuple
 
-Decide whether a coil set's in-plane response is identifiable from its finite-difference
-records (ordered from the largest to the smallest step). The three rejection modes are:
-a vanishing nominal resonant spectrum (axisymmetric or nominally null source), a singular
-value below the roundoff scale, and a derivative that does not converge.
+Require finite, consistent evidence at two distinct settings of one sweep. Reject a
+vanishing nominal projected overlap (or synthetic moment), unresolved rank, lack of
+convergence between the finest two settings, or excessive nonlinearity on either in-plane
+axis. Both matrices must resolve both directions. For a rank failure, `rel_sv_min` reports
+the finest failing sample and `fine_rel_sv_min` reports the finest sample in the sweep.
 """
-function classify_identifiability(records; rank_tol::Real=1e-8,
+function classify_identifiability(records; rank_tol::Real=_DEFAULT_RANK_TOL,
     convergence_tol::Real=2e-2, linearity_tol::Real=2e-2)
     isempty(records) && return (; identifiable=false, reason=:no_records,
-        convergence=NaN, worst_linearity=NaN, rel_sv_min=NaN)
-    nominal = records[1].nominal
-    nominal <= 1e-12 && return (; identifiable=false,
-        reason=:vanishing_nominal_resonant_spectrum, convergence=NaN,
-        worst_linearity=records[1].linearity, rel_sv_min=NaN)
+        convergence=NaN, worst_linearity=NaN, rel_sv_min=NaN, fine_rel_sv_min=NaN)
+    # Collapse exact repeats so conflicting measurements at one setting cannot mask a change.
+    ordered = unique(records)
+    _valid_fd_records(ordered) || return (; identifiable=false,
+        reason=:invalid_evidence, convergence=NaN, worst_linearity=NaN,
+        rel_sv_min=NaN, fine_rel_sv_min=NaN)
+    worst_linearity = maximum(r.linearity for r in ordered)
+    any(r -> r.nominal <= 1e-12, ordered) && return (; identifiable=false,
+        reason=:vanishing_nominal_projected_overlap, convergence=NaN,
+        worst_linearity, rel_sv_min=NaN, fine_rel_sv_min=NaN)
 
     # Order coarsest -> finest by (smaller h, then larger angular resolution mtheta*nzeta).
-    ordered = sort(collect(records); by=r -> (-r.h, r.mtheta * r.nzeta))
+    sort!(ordered; by=_fd_order)
     fine = ordered[end]
-    worst_linearity = maximum(r.linearity for r in ordered)
+    fine_rel_sv_min = all(isfinite, fine.rel_sv) ? minimum(fine.rel_sv) : NaN
 
-    # Compare the actual 2×2 response matrices (Frobenius relative difference of [Sx Sy]) on the
-    # finest two distinct (h, mtheta, nzeta) settings so column swaps/rotations are detected, and
-    # always compute convergence separately from the rank check.
+    # Compare both complex columns even when rank fails. Two zero matrices have no relative scale.
     convergence = NaN
-    for i in (length(ordered) - 1):-1:1
-        r1, r2 = ordered[i], ordered[i + 1]
-        (r1.h == r2.h && r1.mtheta == r2.mtheta && r1.nzeta == r2.nzeta) && continue
-        diff_norm = hypot(r2.Sx - r1.Sx, r2.Sy - r1.Sy)
-        scale_norm = max(hypot(r2.Sx, r2.Sy), hypot(r1.Sx, r1.Sy), _COIL_EPS)
-        convergence = diff_norm / scale_norm
-        break
+    if length(ordered) >= 2
+        coarse = ordered[end-1]
+        diff_norm = hypot(fine.Sx - coarse.Sx, fine.Sy - coarse.Sy)
+        scale_norm = max(hypot(fine.Sx, fine.Sy), hypot(coarse.Sx, coarse.Sy))
+        convergence = scale_norm > 0 ? diff_norm / scale_norm : NaN
     end
 
-    rel_sv_min = minimum(fine.rel_sv)
-    if !all(isfinite, fine.rel_sv) || rel_sv_min <= rank_tol
-        return (; identifiable=false, reason=:roundoff_dominated_rank,
-            convergence, worst_linearity, rel_sv_min)
+    # Small matrix differences alone cannot establish rank along a weak direction.
+    for i in length(ordered):-1:max(1, length(ordered) - 1)
+        r = ordered[i]
+        r_rel_sv_min = all(isfinite, r.rel_sv) ? minimum(r.rel_sv) : NaN
+        if !isfinite(r_rel_sv_min) || r_rel_sv_min <= rank_tol || !isfinite(r.condition_number)
+            return (; identifiable=false, reason=:roundoff_dominated_rank,
+                convergence, worst_linearity, rel_sv_min=r_rel_sv_min, fine_rel_sv_min)
+        end
     end
-    if isfinite(convergence) && convergence > convergence_tol
+    rel_sv_min = fine_rel_sv_min
+    length(ordered) >= 2 || return (; identifiable=false, reason=:insufficient_evidence,
+        convergence, worst_linearity, rel_sv_min, fine_rel_sv_min)
+    if !isfinite(convergence) || convergence > convergence_tol
         return (; identifiable=false, reason=:nonconvergent_step_size,
-            convergence, worst_linearity, rel_sv_min)
+            convergence, worst_linearity, rel_sv_min, fine_rel_sv_min)
     end
     if worst_linearity > linearity_tol
         return (; identifiable=false, reason=:nonlinear_finite_difference,
-            convergence, worst_linearity, rel_sv_min)
+            convergence, worst_linearity, rel_sv_min, fine_rel_sv_min)
     end
     return (; identifiable=true, reason=:converged_full_rank, convergence,
-        worst_linearity, rel_sv_min)
+        worst_linearity, rel_sv_min, fine_rel_sv_min)
 end
 
 function _loglog_step_slope(records)
     length(records) >= 2 || return NaN
+    all(r -> isfinite(r.h) && r.h > 0, records) || return NaN
+    norms = [hypot(r.Sx, r.Sy) for r in records]
+    all(n -> isfinite(n) && n > 0, norms) || return NaN
     x = [log(r.h) for r in records]
-    y = [log(max(hypot(r.Sx, r.Sy), _COIL_EPS)) for r in records]
+    all(==(first(x)), x) && return NaN
+    y = log.(norms)
     xb = sum(x) / length(x)
     yb = sum(y) / length(y)
     den = sum((x .- xb) .^ 2)
@@ -255,11 +300,12 @@ function _projected_derivatives(ctx, coil, cfg, ctrl)
     sens = GeneralizedPerturbedEquilibrium.ErrorFields.compute_coil_sensitivities(
         [coil], ctx.rc, ctx.equil, cfg, ctrl; psi=ctx.psilim, b_t0=ctx.b_t0)
     table = GeneralizedPerturbedEquilibrium.ErrorFields.sensitivity_table(sens, ctx.dom)
+    # Single projected dominant-mode overlap δ = V₁ᴴ b̃ / B_T0, not the full (m, n) spectrum b̃ in sens.
     return (; b0=table.delta_as_designed[1],
         Sx=table.shift_sensitivity_per_m[1, 1], Sy=table.shift_sensitivity_per_m[2, 1],
         Tx=table.tilt_sensitivity_per_deg[1, 1], Ty=table.tilt_sensitivity_per_deg[2, 1],
-        shift_linearity=sens.shift_linearity_residual[1, 1],
-        tilt_linearity=sens.tilt_linearity_residual[1, 1], sens)
+        shift_linearity=max(sens.shift_linearity_residual[1, 1], sens.shift_linearity_residual[2, 1]),
+        tilt_linearity=max(sens.tilt_linearity_residual[1, 1], sens.tilt_linearity_residual[2, 1]), sens)
 end
 
 function _coil_from_sets(sets, name)
@@ -312,6 +358,37 @@ function _sweep_coil(ctx, coil, name; quick::Bool)
         grid_scaling=_loglog_step_slope(grid_records))
 end
 
+# Verify both the sweep verdict and the finest record in `records` remain roundoff-dominated
+# (`<= rank_tol`), so a failing coarser sample cannot mask a resolved finest sample. Throws
+# `ErrorException` on verdict/record mismatch, invalid/nonfinite evidence, or missing convergence.
+function _check_unresolved_d3d_c_sweep(deck, lbl, records, verdict; require_convergence::Bool, rank_tol::Real=_DEFAULT_RANK_TOL)
+    ordered = unique(records)
+    (!isempty(ordered) && _valid_fd_records(ordered)) ||
+        error("coils: d3d_c $lbl in $deck has empty or invalid records (verdict=$verdict)")
+    sort!(ordered; by=_fd_order)
+    fine = ordered[end]
+    all(r -> !isempty(r.rel_sv) && all(isfinite, r.rel_sv), ordered) ||
+        error("coils: d3d_c $lbl in $deck has nonfinite rel_sv in sweep records (verdict=$verdict, fine_rel_sv=$(fine.rel_sv))")
+    expected = classify_identifiability(ordered; rank_tol)
+    isequal(verdict, expected) ||
+        error("coils: d3d_c $lbl verdict in $deck does not match sweep records (verdict=$verdict, expected=$expected)")
+
+    fine_min = minimum(fine.rel_sv)
+    (
+        !verdict.identifiable && verdict.reason === :roundoff_dominated_rank &&
+        isfinite(verdict.rel_sv_min) && verdict.rel_sv_min <= rank_tol &&
+        isfinite(verdict.fine_rel_sv_min) && verdict.fine_rel_sv_min <= rank_tol
+    ) ||
+        error("coils: d3d_c $lbl verdict in $deck changed from expected roundoff_dominated_rank (verdict=$verdict, fine_rel_sv=$(fine.rel_sv))")
+    if require_convergence
+        (length(ordered) >= 2 && isfinite(verdict.convergence)) ||
+            error("coils: d3d_c $lbl convergence was not evaluated in $deck (verdict=$verdict, fine_rel_sv=$(fine.rel_sv))")
+    end
+    (fine_min <= rank_tol && verdict.fine_rel_sv_min == fine_min) ||
+        error("coils: d3d_c $lbl finest sample in $deck failed unresolved-rank gate (verdict=$verdict, fine_rel_sv=$(fine.rel_sv))")
+    return nothing
+end
+
 """
     run_coils_identifiability(case_root; quick=false) -> NamedTuple
 
@@ -343,7 +420,7 @@ function run_coils_identifiability(case_root::AbstractString; quick::Bool=false)
      positive.offset_error < 1e-2) ||
         error("coils: synthetic positive control failed identifiability gate ($(positive.verdict))")
     (!negative.verdict.identifiable &&
-     negative.verdict.reason === :vanishing_nominal_resonant_spectrum) ||
+     negative.verdict.reason === :vanishing_nominal_projected_overlap) ||
         error("coils: synthetic negative control failed axisymmetric rejection gate ($(negative.verdict))")
 
     for deck in deck_names
@@ -360,16 +437,11 @@ function run_coils_identifiability(case_root::AbstractString; quick::Bool=false)
         d3d_s_idx === nothing && error("coils: missing sweep for d3d_c in $deck")
         d3d_s = data.sweeps[d3d_s_idx]
         all(r -> isfinite(r.nominal) && r.nominal > 1e-6, d3d_s.shift_records) ||
-            error("coils: d3d_c nominal resonant spectrum vanished or became non-finite in $deck")
-        for (lbl, v) in (("shift", d3d_s.shift_verdict), ("tilt", d3d_s.tilt_verdict),
-                         ("grid", d3d_s.grid_verdict))
-            (!v.identifiable && v.reason === :roundoff_dominated_rank &&
-             get(v, :rel_sv_min, Inf) <= 1e-8) ||
-                error("coils: d3d_c $lbl verdict in $deck changed from expected roundoff_dominated_rank ($v)")
-            if lbl != "grid" || !quick
-                isfinite(v.convergence) ||
-                    error("coils: d3d_c $lbl convergence was not evaluated in $deck ($v)")
-            end
+            error("coils: d3d_c nominal projected dominant-mode overlap vanished or became non-finite in $deck")
+        for (lbl, records, verdict) in (("shift", d3d_s.shift_records, d3d_s.shift_verdict),
+            ("tilt", d3d_s.tilt_records, d3d_s.tilt_verdict),
+            ("grid", d3d_s.grid_records, d3d_s.grid_verdict))
+            _check_unresolved_d3d_c_sweep(deck, lbl, records, verdict; require_convergence=(lbl != "grid" || !quick))
         end
 
         f1a_s_idx = findfirst(s -> lowercase(s.name) == "f1a", data.sweeps)
@@ -381,8 +453,8 @@ function run_coils_identifiability(case_root::AbstractString; quick::Bool=false)
                 error("coils: F1A axisymmetric comparison coil is not axisymmetric in $deck ($f1a_m)")
             f1a_s = data.sweeps[f1a_s_idx]
             (!f1a_s.shift_verdict.identifiable &&
-             f1a_s.shift_verdict.reason === :vanishing_nominal_resonant_spectrum) ||
-                error("coils: F1A shift verdict failed axisymmetric vanishing-spectrum gate ($f1a_s)")
+             f1a_s.shift_verdict.reason === :vanishing_nominal_projected_overlap) ||
+                error("coils: F1A shift verdict failed axisymmetric vanishing-projected-overlap gate ($f1a_s)")
         end
     end
 
