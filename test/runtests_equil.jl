@@ -1,6 +1,11 @@
 using Statistics
 using TOML
 
+const _HAS_ODE_ROSENBROCK_EQUIL = Base.find_package("OrdinaryDiffEqRosenbrock") !== nothing
+if _HAS_ODE_ROSENBROCK_EQUIL
+    import OrdinaryDiffEqRosenbrock
+end
+
 @testset "Equilibrium Unit Tests" begin
 
     # --- Directory Configuration ---
@@ -82,6 +87,42 @@ using TOML
         @test all(>(0), B_nodes)
     end
 
+    @testset "DirectByInversion near-axis zoom" begin
+        # psilow below the zoom threshold exercises the dedicated axis-centered zoom grid
+        # (n_near_axis_fill > 0), including the β_r/β_z grid-sizing branch. A coarser global
+        # grid than the default resolution_factor=4 keeps psilow inside that threshold.
+        zoom_config = GeneralizedPerturbedEquilibrium.Equilibrium.EquilibriumConfig(;
+            eq_filename=joinpath(data_dir, "EQDSK_COCOS_02"),
+            eq_type="efit_by_inversion",
+            jac_type="boozer",
+            grid_type="core_edge_packed",
+            mpsi=32,
+            mtheta=64,
+            psilow=1e-4,
+            psihigh=0.99
+        )
+        zoom_input = GeneralizedPerturbedEquilibrium.Equilibrium.run_input(zoom_config, nothing)
+        logger = Test.TestLogger(; min_level=Base.CoreLogging.Info)
+        eq_zoom = Base.CoreLogging.with_logger(logger) do
+            GeneralizedPerturbedEquilibrium.Equilibrium.equilibrium_solver_by_inversion(
+                zoom_input; resolution_factor=0.5)
+        end
+        @test any(log -> log.message isa AbstractString && occursin("zoomed core grid", log.message), logger.logs)
+        @test any(log -> log.message isa AbstractString && occursin("by zoomed core grid", log.message), logger.logs)
+        @test eq_zoom isa GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium
+        @test isapprox(eq_zoom.ro, plasma_eq_efit.ro, atol=1e-3)
+        @test isapprox(eq_zoom.zo, plasma_eq_efit.zo, atol=1e-3)
+        @test all(isfinite, eq_zoom.profiles.q_spline.y)
+        @test all(isfinite, eq_zoom.profiles.F_spline.y)
+        @test all(isfinite, eq_zoom.profiles.P_spline.y)
+        @test all(isfinite, eq_zoom.rzphi_rsquared.nodal_derivs.partials)
+        @test all(isfinite, eq_zoom.rzphi_offset.nodal_derivs.partials)
+        @test all(isfinite, eq_zoom.rzphi_jac.nodal_derivs.partials)
+        B_nodes_zoom = eq_zoom.eqfun_B.nodal_derivs.partials[1, :, :]
+        @test all(isfinite, B_nodes_zoom)
+        @test all(>(0), B_nodes_zoom)
+    end
+
     @testset "Round-trip check sees inter-knot ringing" begin
         flagged(k, m) = GeneralizedPerturbedEquilibrium.Equilibrium._roundtrip_verdict(k, m) !== :ok
         @test !flagged(4.10e-6, 5.02e-6) && !flagged(3.57e-6, 4.19e-6)  # clean psihigh 0.995, 0.999
@@ -161,7 +202,7 @@ using TOML
     end
 
     @testset "an equilibrium ODE solve that stops early is an error" begin
-        using OrdinaryDiffEq
+        using OrdinaryDiffEqVerner
         check = GeneralizedPerturbedEquilibrium.Equilibrium.check_equil_solve
         prob = ODEProblem((u, p, t) -> u, 1.0, (0.0, 10.0))
         sol = solve(prob, Vern9())
@@ -171,7 +212,7 @@ using TOML
         terminated = solve(prob, Vern9(); callback=ContinuousCallback((u, t, integrator) -> t - 0.5, terminate!))
         @test check(terminated, "test") === terminated
         # Only Success and Terminated count as finished; other "successful" codes are nonlinear-solver exits.
-        stalled = OrdinaryDiffEq.SciMLBase.solution_new_retcode(sol, ReturnCode.StalledSuccess)
+        stalled = OrdinaryDiffEqVerner.SciMLBase.solution_new_retcode(sol, ReturnCode.StalledSuccess)
         @test_throws r"retcode StalledSuccess" check(stalled, "test")
 
         # A trial shaping solve that stops early must come out of the ν root-find, not become its ν = qa/qc fallback.
@@ -309,8 +350,10 @@ using TOML
         fresh = Eq.PlasmaEquilibrium(cfg("ifile", "i33x65.ifile"); override_psi_nodes=nodes)
         @test reformed.rzphi_xs == fresh.rzphi_xs == nodes
         @test map(reformed.profiles.q_spline, nodes) == map(fresh.profiles.q_spline, nodes)
-        @test all(reformed.rzphi_rsquared(pt) == fresh.rzphi_rsquared(pt) && reformed.rzphi_jac(pt) == fresh.rzphi_jac(pt)
-                  for pt in ((0.1, 0.0), (0.5, 0.3), (0.9, 0.7)))
+        for pt in ((0.1, 0.0), (0.5, 0.3), (0.9, 0.7))
+            @test reformed.rzphi_rsquared(pt) == fresh.rzphi_rsquared(pt)
+            @test reformed.rzphi_jac(pt) == fresh.rzphi_jac(pt)
+        end
 
         # The trailing FF′ and p′ records are ignored: a file without them reads the same
         table(file) = Eq.read_ifile(cfg("ifile", file)).ingest.sq_fs
@@ -550,6 +593,77 @@ using TOML
         @test 1 < jmin < length(q_rs)
         @test q_rs[jmin] < 2 < min(q_rs[1], q_rs[end])
         @test isapprox(q_rs[1], 2.4; rtol=0.05)
+
+        @testset "Self-contained 5-variable Rosenbrock23: guards, accuracy, and oracle parity" begin
+            Eq = GeneralizedPerturbedEquilibrium.Equilibrium
+            SV5 = Eq.SVector{5,Float64}
+
+            # The accepted 1e-12 caller tolerance needs the former OrdinaryDiffEq attempt budget to reach the edge.
+            tight_tol_result = Eq.lar_run(Eq.EquilibriumConfig(; flux_surface_rtol=1e-12), Eq.LargeAspectRatioConfig())
+            @test tight_tol_result isa Eq.InverseRunInput
+            @test isapprox(tight_tol_result.rz_in_xs[end], 1.0; atol=1e-12)
+
+            # All 5 state variables and save_everystep trajectory are preserved.
+            r0_c, y0_c = Eq.lar_init_conditions(1e-4, hollow_input)
+            sol_c = Eq._lar_rosenbrock23_solve(Eq._lar_rhs, SV5(y0_c...), (r0_c, hollow_input.a), hollow_input;
+                reltol=1e-7, abstol=1e-8)
+            @test sol_c.retcode == Eq.ReturnCode.Success
+            @test length(sol_c.t) == length(sol_c.u) && length(sol_c.t) > 20
+            @test length(sol_c.u[1]) == 5
+            @test Eq.check_equil_solve(sol_c, "lar-test") === sol_c
+
+            # Guard coverage: maxiters, dtmin, dt NaN/non-positive, non-finite u0, invalid tol, zero span.
+            lin_rhs(u, _, t) = SV5(-50.0 * (u[1] - cos(t)) - sin(t), -u[2], u[3] * 0.5, -2.0 * u[4] + t, 1.0)
+            u0_lin = SV5(1.0, 1.0, 1.0, 0.0, 0.0)
+            sol_maxit = Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-9, abstol=1e-10, maxiters=1)
+            @test sol_maxit.retcode == Eq.ReturnCode.MaxIters
+            @test_throws r"retcode MaxIters" Eq.check_equil_solve(sol_maxit, "lar-maxiters")
+
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, SV5(NaN, 0.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9).retcode == Eq.ReturnCode.Unstable
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9, dt=NaN).retcode == Eq.ReturnCode.DtNaN
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9, dt=0.0).retcode == Eq.ReturnCode.DtLessThanMin
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9, dt=0.5, dtmin=0.5).retcode == Eq.ReturnCode.DtLessThanMin
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing;
+                reltol=NaN, abstol=1e-9).retcode == Eq.ReturnCode.DtNaN
+            @test Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (1.0, 1.0), nothing;
+                reltol=1e-8, abstol=1e-9).retcode == Eq.ReturnCode.Success
+
+            # Analytic 5D stiff non-autonomous ODE convergence.
+            sol_lin = Eq._lar_rosenbrock23_solve(lin_rhs, u0_lin, (0.0, 1.0), nothing; reltol=1e-9, abstol=1e-10)
+            @test sol_lin.retcode == Eq.ReturnCode.Success
+            exact_lin = SV5(cos(1.0), exp(-1.0), exp(0.5), 0.25 * (1.0 + exp(-2.0)), 1.0)
+            @test maximum(abs.(sol_lin.u[end] .- exact_lin)) < 1e-6
+
+            # Differential parity vs OrdinaryDiffEqRosenbrock.Rosenbrock23(; autodiff=false) when test extra is available.
+            if _HAS_ODE_ROSENBROCK_EQUIL
+                for (rtol, lcfg) in (
+                    (1e-7, lar_input),
+                    (1e-10, Eq.LargeAspectRatioConfig(; r0=10.0, a=1.0, q0=1.5, beta0=1e-3, p_pres=1.001, p_sig=1.5, sigma_type="default", mtheta=64, ma=64)),
+                    (1e-10, Eq.LargeAspectRatioConfig(; r0=5.0, a=1.0, q0=1.2, beta0=5e-3, p_pres=2.5, p_sig=2.0, sigma_type="wesson", mtheta=64, ma=64)),
+                    (1e-10, hollow_input),
+                    (1e-12, Eq.LargeAspectRatioConfig())
+                )
+                    r0_t, y0_t = Eq.lar_init_conditions(1e-4, lcfg)
+                    atol_t = Eq.equil_abstol(rtol)
+                    prob_ref = Eq.ODEProblem((du, u, p, r) -> Eq.lar_der(du, r, u, p), y0_t, (r0_t, lcfg.a), lcfg)
+                    sol_ref = Eq.solve(prob_ref, OrdinaryDiffEqRosenbrock.Rosenbrock23(; autodiff=false);
+                        reltol=rtol, abstol=atol_t, dense=false)
+                    sol_own = Eq._lar_rosenbrock23_solve(Eq._lar_rhs, SV5(y0_t...), (r0_t, lcfg.a), lcfg;
+                        reltol=rtol, abstol=atol_t)
+                    @test sol_own.retcode == Eq.ReturnCode.Success
+                    @test length(sol_own.t) == length(sol_ref.t)
+                    @test maximum(abs.(sol_own.u[end] .- sol_ref.u[end])) < 1e-11
+                end
+            else
+                loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
+                @test !("OrdinaryDiffEqRosenbrock" in loaded)
+            end
+        end
     end
 
     @testset "Solovev Equilibrium" begin
@@ -794,11 +908,971 @@ using TOML
         end
     end
 
+    @testset "pooled direct field-line integration is bit-exact" begin
+        # The pooled tracer reuses one ODE integrator per worker across surfaces; the reference path
+        # traces each surface with the standalone (unpooled) `direct_fieldline_int`.
+        GPEC = GeneralizedPerturbedEquilibrium
+        Eq = GPEC.Equilibrium
+        ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+        inputs["Equilibrium"]["mtheta"] = 64
+        config = GPEC.equilibrium_config(inputs, ex)
+        raw_pooled = Eq.run_input(config, nothing)
+        raw_ref = Eq.run_input(config, nothing)
+        nodes = collect(range(raw_pooled.config.psilow, raw_pooled.psihigh_resolved; length=9))
+
+        Eq._reset_direct_reinit_hits!()
+        pooled = Eq.equilibrium_solver(raw_pooled; override_psi_nodes=nodes)
+        hits = Eq._DIRECT_REINIT_HITS[]
+
+        unpooled(args...) = Eq.direct_fieldline_int(args...)
+        reference = Eq.equilibrium_solver(raw_ref, unpooled; override_psi_nodes=nodes)
+
+        @test pooled.ro == reference.ro && pooled.zo == reference.zo
+        @test pooled.profiles.q_spline.y == reference.profiles.q_spline.y
+        @test pooled.profiles.F_spline.y == reference.profiles.F_spline.y
+        @test pooled.profiles.P_spline.y == reference.profiles.P_spline.y
+        @test pooled.profiles.dVdpsi_spline.y == reference.profiles.dVdpsi_spline.y
+        @test pooled.rzphi_rsquared.nodal_derivs.partials == reference.rzphi_rsquared.nodal_derivs.partials
+        @test pooled.rzphi_offset.nodal_derivs.partials == reference.rzphi_offset.nodal_derivs.partials
+        @test pooled.rzphi_nu.nodal_derivs.partials == reference.rzphi_nu.nodal_derivs.partials
+        @test pooled.rzphi_jac.nodal_derivs.partials == reference.rzphi_jac.nodal_derivs.partials
+        @test pooled.eqfun_B.nodal_derivs.partials == reference.eqfun_B.nodal_derivs.partials
+        @test pooled.eqfun_metric1.nodal_derivs.partials == reference.eqfun_metric1.nodal_derivs.partials
+        @test pooled.eqfun_metric2.nodal_derivs.partials == reference.eqfun_metric2.nodal_derivs.partials
+
+        # All but the first surface on each worker took the reinit! fast path.
+        @test hits > 0
+        @test hits >= length(pooled.profiles.xs) - Threads.nthreads()
+
+        # Directly trace two distinct surfaces on ONE pooled worker and verify bit-exact match
+        # against fresh unpooled `direct_fieldline_int` (guards reused `k_store` dense-output stages).
+        ro, zo, _, rs2 = Eq.direct_position!(raw_pooled)
+        mtheta = raw_pooled.config.mtheta
+        theta_nodes = range(0.0, 1.0; length=mtheta + 1)
+        worker = Eq._direct_trace_worker(raw_pooled, ro, zo, mtheta)
+        Eq._reset_direct_reinit_hits!()
+        for psi_val in (0.50, 0.85)
+            s_pooled, bf_pooled = Eq._direct_trace_surface!(worker, psi_val, raw_pooled, ro, zo, rs2, theta_nodes)
+            s_pooled_copy = copy(s_pooled)
+            s_fresh, bf_fresh = Eq.direct_fieldline_int(psi_val, raw_pooled, ro, zo, rs2, theta_nodes)
+            @test s_pooled_copy == s_fresh
+            @test bf_pooled.f == bf_fresh.f && bf_pooled.p == bf_fresh.p
+        end
+        @test Eq._DIRECT_REINIT_HITS[] == 1
+
+        # A trace that throws discards its worker and does not poison the next solve.
+        bad_tracer(args...) = error("synthetic mid-trace failure")
+        @test_throws ErrorException Eq.equilibrium_solver(Eq.run_input(config, nothing), bad_tracer; override_psi_nodes=nodes)
+        Eq._reset_direct_reinit_hits!()
+        again = Eq.equilibrium_solver(Eq.run_input(config, nothing); override_psi_nodes=nodes)
+        @test again.profiles.q_spline.y == pooled.profiles.q_spline.y
+        @test Eq._DIRECT_REINIT_HITS[] > 0
+    end
+
     @testset "field-line ODE failure is an error, not silent truncation" begin
-        # Checked in the source, since a non-closing field line is costly to synthesize; the EFIT
-        # testsets above are the control that neither guard false-fires.
-        src = read(joinpath(dirname(@__DIR__), "src", "Equilibrium", "Axisymmetric", "Direct.jl"), String)
-        @test occursin("sol.retcode != ReturnCode.Success", src)
-        @test occursin("isapprox(sol.t[end], 2π", src)
+        GPEC = GeneralizedPerturbedEquilibrium
+        Eq = GPEC.Equilibrium
+
+        # Direct `_direct_check_solution` guard checks: every non-`:Success` retcode (even if
+        # `t_end == 2π`, isolating the retcode guard from the endpoint guard) and any truncated
+        # `:Success` trace (`t_end < 2π`) must throw rather than return partial data.
+        tr_bad = Eq._DirectVern9Trace(4)
+        for code in (:MaxIters, :DtLessThanMin, :DtNaN, :Unstable)
+            tr_bad.retcode = code
+            tr_bad.nsteps = 1
+            tr_bad.ts[1] = 0.0
+            tr_bad.ts[2] = 2π
+            err = try
+                Eq._direct_check_solution(tr_bad, 0.95)
+                nothing
+            catch e
+                e
+            end
+            @test err isa ErrorException
+            msg = sprint(showerror, err)
+            @test occursin("did not close", msg)
+            @test occursin("retcode $code", msg)
+        end
+
+        tr_trunc = Eq._DirectVern9Trace(4)
+        tr_trunc.retcode = :Success
+        tr_trunc.nsteps = 1
+        tr_trunc.ts[1] = 0.0
+        tr_trunc.ts[2] = 3.0
+        err_trunc = try
+            Eq._direct_check_solution(tr_trunc, 0.95)
+            nothing
+        catch e
+            e
+        end
+        @test err_trunc isa ErrorException
+        @test occursin("instead of 2*pi", sprint(showerror, err_trunc))
+
+        tr_ok = Eq._DirectVern9Trace(4)
+        tr_ok.retcode = :Success
+        tr_ok.nsteps = 1
+        tr_ok.ts[1] = 0.0
+        tr_ok.ts[2] = 2π
+        @test Eq._direct_check_solution(tr_ok, 0.5) === nothing
+
+        # Analytic tokamak-like X-point flux function ψ(R,Z) = 1 - (R - 2)² - Z² + 3(R - 2)Z²:
+        # magnetic axis at (2, 0) with ψ = 1, X-points at R = 7/3, Z = ±√2/3 with ψ_norm = 1/9.
+        # Surfaces inside the separatrix (psifac < 1/9) close cleanly, whereas open surfaces
+        # outside the separatrix (psifac = 0.5 > 1/9) escape and must error through BOTH
+        # standalone `direct_fieldline_int` and pooled `_direct_trace_surface!`.
+        ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+        inputs["Equilibrium"]["mtheta"] = 32
+        cfg = GPEC.equilibrium_config(inputs, ex)
+        raw_base = Eq.run_input(cfg, nothing)
+
+        xs_x = collect(range(1.0, 3.0; length=33))
+        ys_x = collect(range(-1.0, 1.0; length=33))
+        psi_x = [1.0 - (r - 2.0)^2 - z^2 + 3.0 * (r - 2.0) * z^2 for r in xs_x, z in ys_x]
+        psi_itp = cubic_interp((xs_x, ys_x), psi_x; bc=CubicFit(), extrap=ExtendExtrap())
+        raw_x = Eq.DirectRunInput(
+            raw_base.config, raw_base.sq_in, psi_itp, xs_x, ys_x,
+            1.0, 3.0, -1.0, 1.0, 1.0, 1, 1, raw_base.ingest, 0.99
+        )
+        theta_nodes = range(0.0, 1.0; length=33)
+
+        # Control: closed surface inside the X-point separatrix succeeds on both entry points.
+        s_closed, _ = Eq.direct_fieldline_int(0.05, raw_x, 2.0, 0.0, 3.0, theta_nodes)
+        @test isapprox(s_closed[end, 1], 2π; atol=1e-12)
+        worker_x = Eq._direct_trace_worker(raw_x, 2.0, 0.0, 32)
+        s_closed_p, _ = Eq._direct_trace_surface!(worker_x, 0.05, raw_x, 2.0, 0.0, 3.0, theta_nodes)
+        @test s_closed_p == s_closed
+
+        # Fault: open surface outside the separatrix errors loudly instead of silently truncating.
+        err_standalone = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            try
+                Eq.direct_fieldline_int(0.5, raw_x, 2.0, 0.0, 3.0, theta_nodes)
+                nothing
+            catch e
+                e
+            end
+        end
+        @test err_standalone isa ErrorException
+        @test occursin("did not close", sprint(showerror, err_standalone))
+
+        err_pooled = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            try
+                Eq._direct_trace_surface!(worker_x, 0.5, raw_x, 2.0, 0.0, 3.0, theta_nodes)
+                nothing
+            catch e
+                e
+            end
+        end
+        @test err_pooled isa ErrorException
+        @test occursin("did not close", sprint(showerror, err_pooled))
+    end
+
+    @testset "Self-contained Vern9 stepper: tableau, guards, accuracy, zero-alloc, and parity" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+        Eq = GPEC.Equilibrium
+        SV4 = Eq.SVector{4,Float64}
+
+        # All 396 embedded Verner-9(8) constants match OrdinaryDiffEqVerner bit-for-bit.
+        ode_mod = parentmodule(typeof(Eq.Vern9()))
+        tab_main = ode_mod.Vern9Tableau(Float64, Float64)
+        tab_extra = ode_mod.Vern9ExtraStages(Float64, Float64)
+        tab_interp = ode_mod.Vern9InterpolationCoefficients(Float64)
+
+        checked = 0
+        for (k, val) in enumerate(Eq._VERN9_C)
+            @test val === getfield(tab_main, Symbol(:c, k))
+            checked += 1
+        end
+        for (s, val) in zip((1, 8, 9, 10, 11, 12, 13, 14, 15), Eq._VERN9_B)
+            @test val === getfield(tab_main, Symbol(:b, s))
+            checked += 1
+        end
+        for (s, val) in zip((1, 8, 9, 10, 11, 12, 13, 14, 15, 16), Eq._VERN9_BTILDE)
+            @test val === getfield(tab_main, Symbol(:btilde, s))
+            checked += 1
+        end
+        @test Eq._VERN9_A0201 === tab_main.a0201
+        checked += 1
+        main_rows = (
+            (3, (1, 2), Eq._VERN9_A03),
+            (4, (1, 3), Eq._VERN9_A04),
+            (5, (1, 3, 4), Eq._VERN9_A05),
+            (6, (1, 4, 5), Eq._VERN9_A06),
+            (7, (1, 4, 5, 6), Eq._VERN9_A07),
+            (8, (1, 6, 7), Eq._VERN9_A08),
+            (9, (1, 6, 7, 8), Eq._VERN9_A09),
+            (10, (1, 6, 7, 8, 9), Eq._VERN9_A10),
+            (11, (1, 6, 7, 8, 9, 10), Eq._VERN9_A11),
+            (12, (1, 6, 7, 8, 9, 10, 11), Eq._VERN9_A12),
+            (13, (1, 6, 7, 8, 9, 10, 11, 12), Eq._VERN9_A13),
+            (14, (1, 6, 7, 8, 9, 10, 11, 12, 13), Eq._VERN9_A14),
+            (15, (1, 6, 7, 8, 9, 10, 11, 12, 13, 14), Eq._VERN9_A15),
+            (16, (1, 6, 7, 8, 9, 10, 11, 12, 13), Eq._VERN9_A16)
+        )
+        for (i, js, row) in main_rows
+            @test length(row) == length(js)
+            for (j, val) in zip(js, row)
+                sym = Symbol(:a, lpad(i, 2, '0'), lpad(j, 2, '0'))
+                @test val === getfield(tab_main, sym)
+                checked += 1
+            end
+        end
+        for (s, val) in zip(17:26, Eq._VERN9_C_EXTRA)
+            @test val === getfield(tab_extra, Symbol(:c, s))
+            checked += 1
+        end
+        extra_rows = (
+            (17, (1, 8, 9, 10, 11, 12, 13, 14, 15), Eq._VERN9_A17),
+            (18, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17), Eq._VERN9_A18),
+            (19, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18), Eq._VERN9_A19),
+            (20, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19), Eq._VERN9_A20),
+            (21, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20), Eq._VERN9_A21),
+            (22, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21), Eq._VERN9_A22),
+            (23, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21), Eq._VERN9_A23),
+            (24, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21), Eq._VERN9_A24),
+            (25, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21), Eq._VERN9_A25),
+            (26, (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21), Eq._VERN9_A26)
+        )
+        for (i, js, row) in extra_rows
+            @test length(row) == length(js)
+            for (j, val) in zip(js, row)
+                sym = Symbol(:a, lpad(i, 2, '0'), lpad(j, 2, '0'))
+                @test val === getfield(tab_extra, sym)
+                checked += 1
+            end
+        end
+        @test Eq._VERN9_R011 === tab_interp.r011
+        checked += 1
+        interp_stages = (1, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)
+        for (col, s) in enumerate(interp_stages)
+            for (row_idx, deg) in enumerate(2:9)
+                sym = Symbol(:r, lpad(s, 2, '0'), deg)
+                @test Eq._VERN9_R[row_idx, col] === getfield(tab_interp, sym)
+                checked += 1
+            end
+        end
+        @test checked == 396
+        @test Eq._VERN9_HAS_ODE_INTERP isa Bool
+        @test Eq._VERN9_HAS_ODE_INTERP === true
+
+        # Step-guard behavioral tests (maxiters, dtmin, NaN/Inf state/dt/RHS/refine).
+        tr = Eq._DirectVern9Trace(16)
+        osc_rhs(u, p, t) = SV4(u[2], -u[1], 0.0, 1.0)
+        fast_rhs(u, p, t) = SV4(50.0 * u[2], -50.0 * u[1], 0.0, 1.0)
+        nan_k1_rhs(u, p, t) = SV4(NaN, 0.0, 0.0, 0.0)
+        nan_late_rhs(u, p, t) = t > 0.05 ? SV4(NaN, 0.0, 0.0, 0.0) : SV4(u[2], -u[1], 0.0, 1.0)
+        blowup_rhs(u, p, t) = SV4(u[1]^2, 0.0, 0.0, 0.0)
+        nan_refine(u, t, p) = SV4(u[1], NaN, u[3], u[4])
+
+        Eq._direct_vern9_solve!(tr, osc_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 20π), nothing;
+            reltol=1e-12, abstol=1e-14, dt=0.1, maxiters=2)
+        @test tr.retcode === :MaxIters
+        @test tr.nsteps <= 2
+
+        Eq._direct_vern9_solve!(tr, fast_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 2.0), nothing;
+            reltol=1e-12, abstol=1e-14, dt=0.5, dtmin=0.5)
+        @test tr.retcode === :DtLessThanMin
+
+        Eq._direct_vern9_solve!(tr, osc_rhs, SV4(NaN, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=0.1)
+        @test tr.retcode === :Unstable
+
+        Eq._direct_vern9_solve!(tr, osc_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=NaN)
+        @test tr.retcode === :DtNaN
+
+        Eq._direct_vern9_solve!(tr, osc_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=0.0)
+        @test tr.retcode === :DtLessThanMin
+
+        Eq._direct_vern9_solve!(tr, osc_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=-0.1)
+        @test tr.retcode === :DtLessThanMin
+
+        Eq._direct_vern9_solve!(tr, nan_k1_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=0.1)
+        @test tr.retcode === :Unstable
+
+        Eq._direct_vern9_solve!(tr, nan_late_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=0.1, maxiters=200)
+        @test tr.retcode !== :Success
+
+        Eq._direct_vern9_solve!(tr, blowup_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 2.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=0.1, maxiters=500)
+        @test tr.retcode !== :Success
+
+        Eq._direct_vern9_solve!(tr, osc_rhs, SV4(1.0, 0.0, 0.0, 0.0), (0.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=0.1, refine=nan_refine)
+        @test tr.retcode === :Unstable
+
+        Eq._direct_vern9_solve!(tr, osc_rhs, SV4(1.0, 0.0, 0.0, 0.0), (1.0, 1.0), nothing;
+            reltol=1e-10, abstol=1e-12, dt=0.1)
+        @test tr.retcode === :Success
+        @test tr.nsteps == 0
+
+        # 4D coupled nonlinear ODE accuracy + self-contained FMA dense interpolant + geometric growth.
+        nl_rhs(u, p, t) = SV4(u[2], -u[1], u[3] * (1.0 - u[3]), 1.0 / (1.0 + t * t))
+        nl_exact(t) = SV4(cos(t), -sin(t), 1.0 / (1.0 + exp(-t)), atan(t))
+        u0_nl = SV4(1.0, 0.0, 0.5, 0.0)
+
+        tr_small = Eq._DirectVern9Trace(2)
+        tr_large = Eq._DirectVern9Trace(256)
+        Eq._direct_vern9_solve!(tr_small, nl_rhs, u0_nl, (0.0, 2.0), nothing;
+            reltol=1e-13, abstol=1e-15, dt=0.2)
+        Eq._direct_vern9_solve!(tr_large, nl_rhs, u0_nl, (0.0, 2.0), nothing;
+            reltol=1e-13, abstol=1e-15, dt=0.2)
+        @test tr_small.retcode === :Success
+        @test tr_small.nsteps == tr_large.nsteps
+        @test tr_small.cap >= tr_small.nsteps > 2
+        n_nl = tr_small.nsteps
+        @test tr_small.ts[1:(n_nl + 1)] == tr_large.ts[1:(n_nl + 1)]
+        @test tr_small.u_saved[:, 1:(n_nl + 1)] == tr_large.u_saved[:, 1:(n_nl + 1)]
+        @test tr_small.k_main[:, :, 1:n_nl] == tr_large.k_main[:, :, 1:n_nl]
+
+        u_end_nl = SV4(tr_large.u_saved[1, n_nl + 1], tr_large.u_saved[2, n_nl + 1],
+            tr_large.u_saved[3, n_nl + 1], tr_large.u_saved[4, n_nl + 1])
+        @test maximum(abs.(u_end_nl .- nl_exact(2.0))) < 1e-13
+
+        max_dense_err = 0.0
+        ts_nl = @view tr_large.ts[1:(n_nl + 1)]
+        for tq in range(0.0, 2.0; length=41)
+            lo = clamp(searchsortedlast(ts_nl, tq), 1, n_nl)
+            Eq._vern9_materialize_extra!(tr_large, lo, nl_rhs, nothing)
+            u_q = Eq._vern9_interp_all(tr_large, lo, tq)
+            for c in 1:4
+                @test Eq._vern9_interp_comp(tr_large, lo, tq, c) === u_q[c]
+            end
+            max_dense_err = max(max_dense_err, maximum(abs.(u_q .- nl_exact(tq))))
+        end
+        @test max_dense_err < 1e-12
+
+        # The Vern9 single-step kernel is the single-ULP-sensitive seam: one fixed step must match
+        # OrdinaryDiffEqVerner.perform_step! bit-for-bit, including explicit t-dependent stages.
+        let t0 = 0.123, hstep = 0.037
+            kstep_rhs(u, p, t) = SV4(u[2] + sin(t), -u[1] + cos(3t), u[3] * (1.0 - u[3]), 1.0 / (1.0 + t * t))
+            u0_step = SV4(0.4, -0.2, 0.7, 0.1)
+            k1_step = kstep_rhs(u0_step, nothing, t0)
+            tr_step = Eq._DirectVern9Trace(2)
+            u_step, utilde_step = Eq._direct_vern9_step!(
+                tr_step.k_main, 1, kstep_rhs, u0_step, t0, hstep, nothing, k1_step)
+            @test all(isfinite, u_step) && all(isfinite, utilde_step)
+            @test all(isfinite, @view tr_step.k_main[:, :, 1])
+            prob_step = Eq.ODEProblem(
+                (du, u, p, t) -> (d = kstep_rhs(SV4(u[1], u[2], u[3], u[4]), p, t); du .= d),
+                collect(u0_step), (t0, t0 + hstep))
+            sol_step = Eq.solve(prob_step, Eq.Vern9(); dt=hstep, adaptive=false,
+                save_everystep=false, dense=false)
+            @test sol_step.retcode == Eq.ReturnCode.Success
+            @test collect(u_step) == sol_step.u[end]
+        end
+
+        # Differential parity vs OrdinaryDiffEqVerner.Vern9() (including near-separatrix psifac = 0.9999),
+        # covering both `_ode_interpolant!` dispatch and the self-contained FMA fallback, plus zero-alloc.
+        ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+        inputs["Equilibrium"]["mtheta"] = 64
+        cfg = GPEC.equilibrium_config(inputs, ex)
+        raw = Eq.run_input(cfg, nothing)
+        ro, zo, _, rs2 = Eq.direct_position!(raw)
+        mtheta = raw.config.mtheta
+        theta_nodes = range(0.0, 1.0; length=mtheta + 1)
+        sq_in_deriv = deriv1(raw.sq_in)
+        rtol = raw.config.flux_surface_rtol
+
+        function ode_vern9_surface_oracle(pf::Float64)
+            bf = Eq.DirectBField()
+            r, z = Eq._direct_start_point!(bf, sq_in_deriv, pf, raw, ro, zo, rs2)
+            u0 = [0.0, sqrt((r - ro)^2 + (z - zo)^2), 0.0, 0.0]
+            params = Eq.FieldLineDerivParams(
+                ro, zo, raw.psi_in, raw.sq_in, sq_in_deriv, raw.psio,
+                cfg.power_bp, cfg.power_b, cfg.power_r, cfg.power_rc,
+                Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1), Ref(bf.psi)
+            )
+            refine_cb!(integrator) = (integrator.u[2] = Eq.direct_refine(
+                integrator.u[2], integrator.t, integrator.p.psi0[], integrator.p))
+            cb = Eq.DiscreteCallback((u, t, integrator) -> true, refine_cb!; save_positions=(true, false))
+            prob = Eq.ODEProblem(Eq.direct_fieldline_der!, u0, (0.0, 2π), params)
+            sol = Eq.solve(prob, Eq.Vern9(); callback=cb, reltol=rtol, abstol=Eq.equil_abstol(rtol),
+                dt=2π / 200, adaptive=true, dense=true)
+            @test sol.retcode == Eq.ReturnCode.Success
+            n = length(sol.t)
+            y_out = Matrix{Float64}(undef, n, 5)
+            for k in 1:n
+                y_out[k, 1] = sol.t[k]
+                y_out[k, 2] = sol.u[k][1]
+                y_out[k, 3] = sol.u[k][2]
+                y_out[k, 4] = sol.u[k][3]
+                y_out[k, 5] = sol.u[k][4]
+            end
+            state_row(u, t, lo) = (t, u[1], u[2], u[3], u[4])
+            return Eq.sample_trace_at_sfl_angles(sol, y_out, 4, theta_nodes, state_row)
+        end
+
+        worker = Eq._direct_trace_worker(raw, ro, zo, mtheta)
+        samples_self = Matrix{Float64}(undef, length(theta_nodes), 5)
+        @test Eq._vern9_pair2_mode() in (Int8(0), Int8(1), Int8(2))
+        for pf in (0.15, 0.85, 0.9999)
+            s_oracle = ode_vern9_surface_oracle(pf)
+            s_ode, _ = Eq._direct_trace_surface!(worker, pf, raw, ro, zo, rs2, theta_nodes)
+            @test s_ode == s_oracle
+            Eq._direct_sample_sfl!(samples_self, worker.trace, Eq._direct_fieldline_rhs,
+                worker.params, theta_nodes; use_ode_interp=false)
+            scale = max(maximum(abs, s_ode), 1.0)
+            @test maximum(abs.(samples_self .- s_ode)) / scale < 1e-12
+            @test samples_self[end, :] == s_ode[end, :]
+        end
+        # Verify the default production fallback emits a warning when `_ode_interpolant!` is unavailable.
+        samples_warn = similar(samples_self)
+        @test_logs (:warn, r"_ode_interpolant!") Eq._direct_sample_sfl!(
+            samples_warn, worker.trace, Eq._direct_fieldline_rhs, worker.params, theta_nodes;
+            has_ode_interp=false)
+        @test samples_warn == samples_self
+
+        # Regression check on Solovev (`pf = 0.0001` catches stage-2 `t + a` CSE parity against
+        # `Vern9()` where `fma(c1, h, t) != c1 * h + t`, and `pf = 0.0535` catches extra dense
+        # stages `k17..k26` parity): verify bit-exact SFL surface and extra-stage parity.
+        let
+            # Direct stage-2 `t + a` CSE parity check at a (t, h) where `fma(c1, h, t) !== c1 * h + t`.
+            t1_k2 = 0.031415926535897934
+            h2_k2 = 0.052463689103465015
+            c1_k2 = Eq._VERN9_C[1]
+            @test fma(c1_k2, h2_k2, t1_k2) !== (c1_k2 * h2_k2 + t1_k2)
+            t_k2_seen = Ref(NaN)
+            let ncalls = Ref(0)
+                rhs_k2(u, p, t) = (ncalls[] += 1; ncalls[] == 1 && (t_k2_seen[] = t); SV4(0.1, -0.2, 0.3, -0.4))
+                Eq._direct_vern9_step_stages(rhs_k2, SV4(0.1, 0.2, 0.3, 0.4), t1_k2, h2_k2, nothing,
+                    SV4(0.1, -0.2, 0.3, -0.4), Val(Int(Eq._vern9_pair2_mode())), Val(Eq._vern9_jit_fma()))
+            end
+            @test t_k2_seen[] === (t1_k2 + h2_k2 * Eq._VERN9_A0201)
+
+            sol_eq_cfg = Eq.EquilibriumConfig(;
+                eq_type="sol", mpsi=32, mtheta=64, psilow=0.0001, psihigh=0.9995,
+                grid_type="core_edge_packed", jac_type="pest", flux_surface_rtol=1e-7
+            )
+            sol_raw = Eq.run_input(sol_eq_cfg, Eq.SolovevConfig(; mr=64, mz=64, ma=64, elongation=1.6, a=0.33, r0=1.0, q0=1.9))
+            ro_s, zo_s, _, rs2_s = Eq.direct_position!(sol_raw)
+            sq_ds = deriv1(sol_raw.sq_in)
+            w_sol = Eq._direct_trace_worker(sol_raw, ro_s, zo_s, mtheta)
+            for pf_s in (0.0001, 0.053455816692601)
+                bf_s = Eq.DirectBField()
+                r_s, z_s = Eq._direct_start_point!(bf_s, sq_ds, pf_s, sol_raw, ro_s, zo_s, rs2_s)
+                u0_s = [0.0, sqrt((r_s - ro_s)^2 + (z_s - zo_s)^2), 0.0, 0.0]
+                p_so = Eq.FieldLineDerivParams(
+                    ro_s, zo_s, sol_raw.psi_in, sol_raw.sq_in, sq_ds, sol_raw.psio,
+                    sol_eq_cfg.power_bp, sol_eq_cfg.power_b, sol_eq_cfg.power_r, sol_eq_cfg.power_rc,
+                    Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1), Ref(bf_s.psi)
+                )
+                cb_s = Eq.DiscreteCallback(
+                    (u, t, integrator) -> true,
+                    integrator -> (integrator.u[2] = Eq.direct_refine(integrator.u[2], integrator.t, integrator.p.psi0[], integrator.p));
+                    save_positions=(true, false)
+                )
+                sol_s = Eq.solve(Eq.ODEProblem(Eq.direct_fieldline_der!, u0_s, (0.0, 2π), p_so), Eq.Vern9();
+                    callback=cb_s, reltol=1e-7, abstol=Eq.equil_abstol(1e-7), dt=2π / 200, adaptive=true, dense=true)
+                @test sol_s.retcode == Eq.ReturnCode.Success
+                n_s = length(sol_s.t)
+                y_out_s = Matrix{Float64}(undef, n_s, 5)
+                for k in 1:n_s
+                    y_out_s[k, 1] = sol_s.t[k]
+                    y_out_s[k, 2] = sol_s.u[k][1]
+                    y_out_s[k, 3] = sol_s.u[k][2]
+                    y_out_s[k, 4] = sol_s.u[k][3]
+                    y_out_s[k, 5] = sol_s.u[k][4]
+                end
+                s_sol_oracle = Eq.sample_trace_at_sfl_angles(sol_s, y_out_s, 4, theta_nodes, (u, t, lo) -> (t, u[1], u[2], u[3], u[4]))
+                s_sol_ode, _ = Eq._direct_trace_surface!(w_sol, pf_s, sol_raw, ro_s, zo_s, rs2_s, theta_nodes)
+                @test s_sol_ode == s_sol_oracle
+                # Verify k17..k26 extra stages match Vern9()'s lazy dense stages bit-for-bit on every step.
+                tr_s = w_sol.trace
+                @test tr_s.nsteps > 0
+                @test tr_s.nsteps == n_s - 1
+                tr_s.ode_ws.loaded_step = 0
+                checked_steps = 0
+                for step in 1:tr_s.nsteps
+                    t0_s = tr_s.ts[step]
+                    h_s = tr_s.ts[step + 1] - t0_s
+                    _ = sol_s(t0_s + 0.37 * h_s)
+                    @test length(sol_s.k[step + 1]) == 20
+                    Eq._vern9_load_ode_ws_extra!(tr_s.ode_ws, tr_s, step, Eq._direct_fieldline_rhs, w_sol.params)
+                    for j in 1:10
+                        @test tr_s.ode_ws.k_vec[10 + j] == sol_s.k[step + 1][10 + j]
+                    end
+                    checked_steps += 1
+                end
+                @test checked_steps == tr_s.nsteps
+            end
+        end
+
+        # Pass callees as specialized `::F` positional arguments (no captured closure, no kwarg tuple,
+        # no unspecialized `Function` dynamic dispatch) so `@optlevel 0` in `test/runtests.jl` does
+        # not allocate wrapper/closure/dispatch boxes on Julia 1.11 or 1.13.
+        function measure_trace_and_sample_alloc(fn::F, tr_buf, s_buf, u0, p, pf::Float64, tol::Float64, tnodes) where {F}
+            fn(tr_buf, s_buf, u0, p, pf, tol, tnodes)
+            return @allocated fn(tr_buf, s_buf, u0, p, pf, tol, tnodes)
+        end
+        function measure_sample_alloc(sample_fn::F1, s_buf, tr_buf, rhs_fn::F2, p, tnodes) where {F1,F2}
+            sample_fn(s_buf, tr_buf, rhs_fn, p, tnodes)
+            return @allocated sample_fn(s_buf, tr_buf, rhs_fn, p, tnodes)
+        end
+        function measure_extra_alloc(extra_fn::F1, ws_buf, tr_buf, lo::Int, rhs_fn::F2, p) where {F1,F2}
+            ws_buf.loaded_step = 0
+            extra_fn(ws_buf, tr_buf, lo, rhs_fn, p)
+            ws_buf.loaded_step = 0
+            return @allocated extra_fn(ws_buf, tr_buf, lo, rhs_fn, p)
+        end
+
+        r85, z85 = Eq._direct_start_point!(worker.bfield, worker.params.sq_in_deriv, 0.85, raw, ro, zo, rs2)
+        worker.params.psi0[] = worker.bfield.psi
+        u0_85 = SV4(0.0, sqrt((r85 - ro)^2 + (z85 - zo)^2), 0.0, 0.0)
+        # Warm up capacity & JIT before measuring steady-state zero allocations.
+        measure_trace_and_sample_alloc(Eq._direct_vern9_trace_and_sample!, worker.trace, worker.samples,
+            u0_85, worker.params, 0.85, rtol, theta_nodes)
+        @test measure_trace_and_sample_alloc(Eq._direct_vern9_trace_and_sample!, worker.trace, worker.samples,
+            u0_85, worker.params, 0.85, rtol, theta_nodes) == 0
+        @test measure_extra_alloc(Eq._vern9_load_ode_ws_extra!, worker.trace.ode_ws, worker.trace, 1,
+            Eq._direct_fieldline_rhs, worker.params) == 0
+        @test measure_sample_alloc(Eq._direct_sample_sfl_ode!, worker.samples, worker.trace,
+            Eq._direct_fieldline_rhs, worker.params, theta_nodes) == 0
+        @test measure_sample_alloc(Eq._direct_sample_sfl_self!, samples_self, worker.trace,
+            Eq._direct_fieldline_rhs, worker.params, theta_nodes) == 0
+
+        # Explicit mode-0 (unfused non-FMA) path coverage: finite, accurate, and 0 B allocated.
+        let
+            tr_m0 = worker.trace
+            tr_m0.extra_step = 0
+            tr_m0.ode_ws.loaded_step = 0
+            tr_m0.ode_ws.end_sfl_step = 0
+            tr_m0.nsteps = 0
+            tr_m0.ts[1] = 0.0
+            tr_m0.sfl[1] = u0_85[4]
+            Eq._vern9_store_sv4!(tr_m0.u_saved, 1, u0_85)
+            Eq._direct_vern9_solve_loop!(
+                tr_m0, Eq._direct_fieldline_rhs, u0_85, 0.0, 2π, worker.params,
+                rtol, Eq.equil_abstol(rtol), 2π / 200, 0.0, Eq._VERN9_MAXITERS,
+                Eq._direct_vern9_refine_rfac, Val(0)
+            )
+            @test tr_m0.retcode == :Success && tr_m0.nsteps > 0
+            Eq._vern9_materialize_extra_mode!(tr_m0, 1, Eq._direct_fieldline_rhs, worker.params, Val(0))
+            @test tr_m0.extra_step == 1
+            @test all(isfinite, tr_m0.k_extra)
+            s_ref_85 = ode_vern9_surface_oracle(0.85)
+            @test isapprox(tr_m0.u_saved[2, tr_m0.nsteps + 1], s_ref_85[end, 3]; rtol=1e-7)
+            @test isapprox(tr_m0.u_saved[4, tr_m0.nsteps + 1], s_ref_85[end, 5]; rtol=1e-7)
+            u_st0, ut_st0 = Eq._direct_vern9_step!(
+                tr_m0.k_main, 1, Eq._direct_fieldline_rhs, u0_85, 0.0, 2π / 200,
+                worker.params, Eq._direct_fieldline_rhs(u0_85, worker.params, 0.0), Val(0)
+            )
+            @test all(isfinite, u_st0) && all(isfinite, ut_st0)
+            function measure_vern9_m0_alloc(
+                fn::F1, tr_buf, rhs_fn::F2, u0, p, tol::Float64, ab::Float64, ref_fn::F3
+            ) where {F1,F2,F3}
+                fn(tr_buf, rhs_fn, u0, 0.0, 2π, p, tol, ab, 2π / 200, 0.0, Eq._VERN9_MAXITERS, ref_fn, Val(0))
+                return @allocated fn(tr_buf, rhs_fn, u0, 0.0, 2π, p, tol, ab, 2π / 200, 0.0, Eq._VERN9_MAXITERS, ref_fn, Val(0))
+            end
+            @test measure_vern9_m0_alloc(
+                Eq._direct_vern9_solve_loop!, tr_m0, Eq._direct_fieldline_rhs, u0_85,
+                worker.params, rtol, Eq.equil_abstol(rtol), Eq._direct_vern9_refine_rfac
+            ) == 0
+        end
+
+        # Inline _direct_brent matches Roots.Brent bit-for-bit across smooth and steep brackets.
+        for (fn, br) in (
+            (x -> x^3 - 2.0 * x - 5.0, (2.0, 3.0)),
+            (x -> sin(x) - 0.5, (0.0, 1.5)),
+            (x -> exp(10.0 * (x - 0.3)) - 1.0, (0.0, 1.0)),
+            (x -> x - 0.5, (0.5, 1.0)),
+            (x -> x - 1.0, (0.5, 1.0)),
+        )
+            @test Eq._direct_brent(fn, br[1], br[2]) === Eq.find_zero(fn, br, Eq.Roots.Brent())
+        end
+        @test_throws ArgumentError Eq._direct_brent(x -> x^2 + 1.0, 0.0, 1.0)
+        @test_throws ArgumentError Eq._direct_brent(x -> x, 1.0, 1.0)
+    end
+
+    @testset "Inline direct_refine is bit-exact vs Roots.Newton with zero allocations" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+        Eq = GPEC.Equilibrium
+        ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        cfg = Eq.EquilibriumConfig(;
+            eq_filename=joinpath(ex, "TkMkr_D3Dlike_Hmode.geqdsk"),
+            eq_type="efit", jac_type="hamada", grid_type="core_edge_packed",
+            psilow=1e-4, psihigh=0.995, mpsi=64, mtheta=64
+        )
+        rp = Eq.run_input(cfg, nothing)
+        eq = Eq.equilibrium_solver(rp)
+        ro, zo, psio = eq.ro, eq.zo, eq.psio
+        params_ref = Eq.FieldLineDerivParams(
+            ro, zo, rp.psi_in, rp.sq_in, deriv1(rp.sq_in),
+            psio, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+        params_inline = Eq.FieldLineDerivParams(
+            ro, zo, rp.psi_in, rp.sq_in, deriv1(rp.sq_in),
+            psio, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+
+        # Reference Roots.Newton using value_gradient (isolates inline Newton loop parity to 0 ULP)
+        # and reference Roots.Newton using direct_get_bfield! (checks FMA-vs-SSE2 bound).
+        function ref_direct_refine_vg(rfac::Float64, eta::Float64, psi0::Float64, p::Eq.FieldLineDerivParams)::Float64
+            sin_eta, cos_eta = sincos(eta)
+            function fg(rfac_inner)
+                r = p.ro + rfac_inner * cos_eta
+                z = p.zo + rfac_inner * sin_eta
+                val, (psir, psiz) = FastInterpolations.value_gradient(p.psi_in, (r, z); hint=p.psi_hint)
+                fx = val - psi0
+                return (fx, fx / (psir * cos_eta + psiz * sin_eta))
+            end
+            return Eq.find_zero(fg, rfac, Eq.Roots.Newton();
+                atol=1e-12 * abs(psi0), rtol=1e-12, maxevals=50)
+        end
+
+        function ref_direct_refine_bf(rfac::Float64, eta::Float64, psi0::Float64, p::Eq.FieldLineDerivParams)::Float64
+            sin_eta, cos_eta = sincos(eta)
+            function f(rfac_inner)
+                r = p.ro + rfac_inner * cos_eta
+                z = p.zo + rfac_inner * sin_eta
+                Eq.direct_get_bfield!(p.bfield, r, z, p.psi_in, p.sq_in,
+                    p.sq_in_deriv, p.psio; derivs=0, hint=p.psi_hint,
+                    sq_hint=p.sq_hint, need_profiles=false)
+                return p.bfield.psi - psi0
+            end
+            function fp(rfac_inner)
+                r = p.ro + rfac_inner * cos_eta
+                z = p.zo + rfac_inner * sin_eta
+                Eq.direct_get_bfield!(p.bfield, r, z, p.psi_in, p.sq_in,
+                    p.sq_in_deriv, p.psio; derivs=1, hint=p.psi_hint,
+                    sq_hint=p.sq_hint, need_profiles=false)
+                return p.bfield.psir * cos_eta + p.bfield.psiz * sin_eta
+            end
+            return Eq.find_zero((f, fp), rfac, Eq.Roots.Newton();
+                atol=1e-12 * abs(psi0), rtol=1e-12, maxevals=50)
+        end
+
+        # Pass refine_fn as a concrete argument (no captured closure) so @optlevel 0 in test/runtests.jl
+        # does not box the callee or params.
+        function measure_refine_alloc(refine_fn, rf::Float64, eta::Float64, psi0::Float64, p)
+            refine_fn(rf, eta, psi0, p)
+            return @allocated refine_fn(rf, eta, psi0, p)
+        end
+
+        # 144 real off-surface points across near-axis, mid-radius, and near-separatrix surfaces,
+        # covering both tiny Vern9-scale perturbations (0, 1e-13, 1e-12) and large (±1e-4) offsets.
+        pts = NTuple{3,Float64}[]
+        perts = (0.0, 1e-13, 1e-12, -1e-11, 1e-4, -1e-4)
+        for ipsi in (2, 16, 32, 48, 60, 65)
+            pf = eq.rzphi_xs[ipsi]
+            psi0 = psio * (1.0 - pf)
+            for k in 1:4
+                th = (k - 1) / 4 + 0.03 * ipsi / 65
+                r2 = eq.rzphi_rsquared((pf, th))
+                off = eq.rzphi_offset((pf, th))
+                eta = 2π * (th + off)
+                r_base = sqrt(r2)
+                for pert in perts
+                    push!(pts, (r_base * (1.0 + pert), eta, psi0))
+                end
+            end
+        end
+        @test length(pts) == 144
+
+        # Warm up helper specialization before allocation check
+        measure_refine_alloc(Eq.direct_refine, pts[1]..., params_inline)
+        max_dr = 0.0
+        max_dr_bf = 0.0
+        max_alloc = 0
+        for (rf, eta, psi0) in pts
+            r_ref = ref_direct_refine_vg(rf, eta, psi0, params_ref)
+            r_ref_bf = ref_direct_refine_bf(rf, eta, psi0, params_ref)
+            r_new = Eq.direct_refine(rf, eta, psi0, params_inline)
+            max_dr = max(max_dr, abs(r_new - r_ref))
+            max_dr_bf = max(max_dr_bf, abs(r_new - r_ref_bf))
+            max_alloc = max(max_alloc, measure_refine_alloc(Eq.direct_refine, rf, eta, psi0, params_inline))
+        end
+        @test max_dr == 0.0
+        @test max_dr_bf <= 4 * eps(Float64)
+        @test max_alloc == 0
+
+        # Edge cases matching Roots.Newton semantics:
+        # 1. Non-finite inputs fail loudly with Roots.ConvergenceFailed.
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(NaN, 0.0, psio * 0.5, params_inline)
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(Inf, 0.0, psio * 0.5, params_inline)
+
+        # 2. Zero derivative on a flat cubic spline: non-zero residual fails loudly, exact zero returns rfac.
+        flat_xs = collect(range(0.0, 4.0; length=6))
+        flat_ys = collect(range(-2.0, 2.0; length=6))
+        flat_psi = cubic_interp((flat_xs, flat_ys), fill(1.5, 6, 6); extrap=ExtendExtrap())
+        flat_params = Eq.FieldLineDerivParams(
+            2.0, 0.0, flat_psi, rp.sq_in, deriv1(rp.sq_in),
+            1.5, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(0.3, 0.5, 1.0, flat_params)
+        @test Eq.direct_refine(0.3, 0.5, 1.5, flat_params) == 0.3
+
+        # 3. Unreachable root on a positive convex quadratic (always >= 1.0, target 0.0): max-iter fails loudly.
+        quad_psi = cubic_interp((flat_xs, flat_ys), [1.0 + (x - 2.0)^2 + y^2 for x in flat_xs, y in flat_ys]; extrap=ExtendExtrap())
+        quad_params = Eq.FieldLineDerivParams(
+            2.0, 0.0, quad_psi, rp.sq_in, deriv1(rp.sq_in),
+            1.0, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(0.5, 0.0, 0.0, quad_params)
+    end
+
+    @testset "Construction guards dead equilibrium_gse! on diagnose flags" begin
+        Eq = GeneralizedPerturbedEquilibrium.Equilibrium
+        g65_src = joinpath(@__DIR__, "test_data", "TokaMaker_ifile", "g65.geqdsk")
+
+        mktempdir() do tmpdir
+            g65_copy = joinpath(tmpdir, "g65.geqdsk")
+            cp(g65_src, g65_copy)
+            cfg = Eq.EquilibriumConfig(;
+                eq_filename=g65_copy, eq_type="efit", jac_type="hamada",
+                grid_type="core_edge_packed", mpsi=16, mtheta=32, psilow=0.01, psihigh=0.99
+            )
+            eq = Eq.PlasmaEquilibrium(cfg)
+
+            # Default flags are false/false: no GSE HDF5 files should be written during construction.
+            @test !eq.params.diagnose_src
+            @test !eq.params.diagnose_maxima
+            for fname in ("gsec.h5", "gse.h5", "gsei.h5")
+                @test !isfile(joinpath(tmpdir, fname))
+            end
+
+            # Helper spy verifying exact invocation condition for all 4 flag combinations.
+            function run_guard_spy(diagnose_src::Bool, diagnose_maxima::Bool)
+                eq.params.diagnose_src = diagnose_src
+                eq.params.diagnose_maxima = diagnose_maxima
+                calls = Ref(0)
+                seen_eq = Ref{Any}(nothing)
+                ret = Eq._maybe_run_equilibrium_gse!(eq, e -> (calls[] += 1; seen_eq[] = e; :ran))
+                return calls[], seen_eq[], ret
+            end
+
+            # (c) false/false skips equilibrium_gse!
+            c_ff, s_ff, r_ff = run_guard_spy(false, false)
+            @test c_ff == 0
+            @test s_ff === nothing
+            @test r_ff === nothing
+
+            # (a) diagnose_src=true invokes equilibrium_gse!
+            c_tf, s_tf, r_tf = run_guard_spy(true, false)
+            @test c_tf == 1
+            @test s_tf === eq
+            @test r_tf === :ran
+
+            # (b) diagnose_maxima=true independently invokes equilibrium_gse!
+            c_ft, s_ft, r_ft = run_guard_spy(false, true)
+            @test c_ft == 1
+            @test s_ft === eq
+            @test r_ft === :ran
+
+            # Both true also invokes once
+            c_tt, s_tt, r_tt = run_guard_spy(true, true)
+            @test c_tt == 1
+            @test s_tt === eq
+            @test r_tt === :ran
+
+            # Bit-identical PlasmaEquilibrium proof: calling equilibrium_gse!(eq) directly with
+            # false/false mutates ZERO fields of `eq` or `eq.params`.
+            eq.params.diagnose_src = false
+            eq.params.diagnose_maxima = false
+            snap_params = [deepcopy(getfield(eq.params, f)) for f in fieldnames(Eq.EquilibriumParameters)]
+            snap_q = copy(eq.profiles.q_spline.y)
+            snap_F = copy(eq.profiles.F_spline.y)
+            snap_P = copy(eq.profiles.P_spline.y)
+            snap_dV = copy(eq.profiles.dVdpsi_spline.y)
+            snap_r2 = copy(eq.rzphi_rsquared.nodal_derivs.partials)
+            snap_off = copy(eq.rzphi_offset.nodal_derivs.partials)
+            snap_nu = copy(eq.rzphi_nu.nodal_derivs.partials)
+            snap_jac = copy(eq.rzphi_jac.nodal_derivs.partials)
+            snap_B = copy(eq.eqfun_B.nodal_derivs.partials)
+            snap_m1 = copy(eq.eqfun_metric1.nodal_derivs.partials)
+            snap_m2 = copy(eq.eqfun_metric2.nodal_derivs.partials)
+            snap_axis = (eq.ro, eq.zo, eq.psio)
+
+            gse_res = Eq.equilibrium_gse!(eq)
+            @test all(isfinite, gse_res.error)
+            @test [getfield(eq.params, f) for f in fieldnames(Eq.EquilibriumParameters)] == snap_params
+            @test eq.profiles.q_spline.y == snap_q
+            @test eq.profiles.F_spline.y == snap_F
+            @test eq.profiles.P_spline.y == snap_P
+            @test eq.profiles.dVdpsi_spline.y == snap_dV
+            @test eq.rzphi_rsquared.nodal_derivs.partials == snap_r2
+            @test eq.rzphi_offset.nodal_derivs.partials == snap_off
+            @test eq.rzphi_nu.nodal_derivs.partials == snap_nu
+            @test eq.rzphi_jac.nodal_derivs.partials == snap_jac
+            @test eq.eqfun_B.nodal_derivs.partials == snap_B
+            @test eq.eqfun_metric1.nodal_derivs.partials == snap_m1
+            @test eq.eqfun_metric2.nodal_derivs.partials == snap_m2
+            @test (eq.ro, eq.zo, eq.psio) == snap_axis
+
+            # Real E2E diagnostic write when diagnose_src=true (no mock): writes gsec/gse/gsei.h5.
+            eq.params.diagnose_src = true
+            eq.params.diagnose_maxima = false
+            gse_written = Eq._maybe_run_equilibrium_gse!(eq)
+            @test gse_written !== nothing
+            @test all(isfinite, gse_written.error)
+            for fname in ("gsec.h5", "gse.h5", "gsei.h5")
+                @test isfile(joinpath(tmpdir, fname))
+            end
+        end
+    end
+
+    @testset "DirectByInversion nodal classify_topology and pooled contour resample" begin
+        Eq = GeneralizedPerturbedEquilibrium.Equilibrium
+
+        # Reference classify_topology via full grid interpolation.
+        function ref_classify_topology(rp::Eq.DirectRunInput, psio::Float64; xpt_threshold::Float64=0.05)
+            R_grid, Z_grid = rp.psi_in_xs, rp.psi_in_ys
+            nZ = length(Z_grid)
+            mid_Z = nZ ÷ 2
+            min_lo = minimum(rp.psi_in((R, Z_grid[j])) for j in 1:mid_Z, R in R_grid)
+            min_hi = minimum(rp.psi_in((R, Z_grid[j])) for j in (mid_Z+1):nZ, R in R_grid)
+            lo = min_lo / psio < xpt_threshold
+            hi = min_hi / psio < xpt_threshold
+            return lo && hi ? :double_null : lo ? :sn_lower : hi ? :sn_upper : :limited
+        end
+
+        shipped = (
+            joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example", "TkMkr_D3Dlike_Hmode.geqdsk"),
+            joinpath(@__DIR__, "test_data", "CHEASE_test_data", "EQDSK_COCOS_02"),
+            joinpath(@__DIR__, "test_data", "TokaMaker_ifile", "g65.geqdsk"),
+        )
+        for gf in shipped
+            rp = Eq.run_input(Eq.EquilibriumConfig(; eq_filename=gf, eq_type="efit"), nothing)
+            Eq.direct_position!(rp)
+            @test Eq.classify_topology(rp, rp.psio) == ref_classify_topology(rp, rp.psio)
+        end
+
+        # Mismatched grid fallback (psi_in_xs/ys narrower than psi_in.grids) still matches oracle.
+        rp_g65 = Eq.run_input(Eq.EquilibriumConfig(; eq_filename=shipped[3], eq_type="efit"), nothing)
+        Eq.direct_position!(rp_g65)
+        rp_sub = Eq.DirectRunInput(
+            rp_g65.config, rp_g65.sq_in, rp_g65.psi_in,
+            rp_g65.psi_in_xs[2:end-1], rp_g65.psi_in_ys[2:end-1],
+            rp_g65.rmin, rp_g65.rmax, rp_g65.zmin, rp_g65.zmax,
+            rp_g65.psio, rp_g65.bt_sign, rp_g65.ip_sign, nothing
+        )
+        @test Eq.classify_topology(rp_sub, rp_sub.psio) == ref_classify_topology(rp_sub, rp_sub.psio)
+
+        # Pooled _ContourResampleScratch across surfaces with non-monotone vertex counts
+        # (small -> large -> small) must be bit-exact vs fresh unpooled calls with zero aliasing.
+        rp_d = Eq.run_input(Eq.EquilibriumConfig(; eq_filename=shipped[2], eq_type="efit"), nothing)
+        ro, zo, _, _ = Eq.direct_position!(rp_d)
+        ψ_grid = rp_d.psi_in.nodal_derivs.partials[1, :, :]
+        theta_grid = collect(range(0.0, 1.0; length=65))
+        scratch = Eq._ContourResampleScratch()
+        R_pool = Matrix{Float64}(undef, 3, length(theta_grid))
+        Z_pool = Matrix{Float64}(undef, 3, length(theta_grid))
+        R_fresh = Matrix{Float64}(undef, 3, length(theta_grid))
+        Z_fresh = Matrix{Float64}(undef, 3, length(theta_grid))
+        nv_seen = Int[]
+        for (row, pf) in enumerate((0.15, 0.90, 0.20))
+            cl = Eq.Ctr.contour(rp_d.psi_in_xs, rp_d.psi_in_ys, ψ_grid, rp_d.psio * (1.0 - pf))
+            curve = Eq.select_plasma_contour(Eq.Ctr.lines(cl), ro, zo)
+            @test curve !== nothing
+            push!(nv_seen, length(Eq.Ctr.vertices(curve)))
+            Eq.resample_contour_to_theta_grid!(@view(R_pool[row, :]), @view(Z_pool[row, :]), curve, ro, zo, theta_grid, scratch)
+            Eq.resample_contour_to_theta_grid!(@view(R_fresh[row, :]), @view(Z_fresh[row, :]), curve, ro, zo, theta_grid)
+        end
+        @test nv_seen[1] < nv_seen[2] && nv_seen[2] > nv_seen[3]
+        @test R_pool == R_fresh
+        @test Z_pool == Z_fresh
+    end
+
+    @testset "GFile _read_1d_gfile_format parity and edge-case fuzzing" begin
+        Eq = GeneralizedPerturbedEquilibrium.Equilibrium
+
+        # Baseline join-based parser for bit-exact differential verification on shipped g-files.
+        function baseline_read_1d(lines_block::AbstractVector{<:AbstractString}, num_values::Int)
+            data_str = join(lines_block)
+            field_width = 16
+            parsed = Float64[]
+            num_read = 0
+            safe_len = (length(data_str) ÷ field_width) * field_width
+            for i in 1:field_width:safe_len
+                num_read >= num_values && break
+                val_str = strip(@view(data_str[i:(i+field_width-1)]))
+                if !isempty(val_str)
+                    push!(parsed, parse(Float64, val_str))
+                    num_read += 1
+                end
+            end
+            return parsed
+        end
+
+        shipped_gfiles = (
+            joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example", "TkMkr_D3Dlike_Hmode.geqdsk"),
+            joinpath(@__DIR__, "..", "examples", "efit_fixedbdy_separatrix_example", "eq_eps0.0500000_k1.000_d0.000.geqdsk"),
+            joinpath(@__DIR__, "test_data", "TokaMaker_ifile", "g65.geqdsk"),
+            joinpath(@__DIR__, "test_data", "CHEASE_test_data", "EQDSK_COCOS_02"),
+        )
+        for gf in shipped_gfiles
+            lines = readlines(gf)
+            parts = split(lines[1])
+            nw = parse(Int, parts[end-1])
+            nh = parse(Int, parts[end])
+            @test Eq._read_1d_gfile_format(@view(lines[2:5]), 20) == baseline_read_1d(lines[2:5], 20)
+            idx = 6
+            for npts in (nw, nw, nw, nw, nw * nh, nw)
+                nlines = cld(npts, 5)
+                blk = @view lines[idx:(idx+nlines-1)]
+                @test Eq._read_1d_gfile_format(blk, npts) == baseline_read_1d(blk, npts)
+                idx += nlines
+            end
+        end
+
+        # Dense Fortran 5e16.9 scientific notation with abutting negative values and zero separating spaces.
+        dense_lines = [
+            " 1.234567890E-01-2.345678900E-02 3.456789010E+00-4.567890120E-03-5.678901230E-12",
+            "-1.234567890E-01-2.345678900E-02  1.23456789E-01 -2.34567890E-02 0.000000000E+00",
+        ]
+        dense_vals = @test_logs Eq._read_1d_gfile_format(dense_lines, 10)
+        @test dense_vals == [
+            1.234567890e-01, -2.345678900e-02, 3.456789010e+00, -4.567890120e-03, -5.678901230e-12,
+            -1.234567890e-01, -2.345678900e-02, 1.23456789e-01, -2.34567890e-02, 0.0,
+        ]
+        @test Eq._read_1d_gfile_format(dense_lines, 7) == dense_vals[1:7]
+
+        # Blank 16-char fields are silently skipped; malformed non-blank fields warn and skip.
+        blank_line = ["                " * " 2.500000000E+00" * "                "]
+        @test (@test_logs Eq._read_1d_gfile_format(blank_line, 1)) == [2.5]
+        bad_line = [" 1.000000000E+00   not_a_float  -3.000000000E+00"]
+        bad_vals = @test_logs (:warn, r"Parsing error for substring: 'not_a_float'") Eq._read_1d_gfile_format(bad_line, 2)
+        @test bad_vals == [1.0, -3.0]
+
+        # Non-ASCII line does not throw StringIndexError; skips malformed UTF-8 field and parses valid neighbor.
+        utf8_line = ["   αβγδεζηθικλμ -4.250000000E+00"]
+        utf8_vals = @test_logs (:warn, r"Parsing error") Eq._read_1d_gfile_format(utf8_line, 1)
+        @test utf8_vals == [-4.25]
+
+        # Truncated lines / short reads warn and return exact trimmed length (zero undef tail).
+        trunc_vals = @test_logs (:warn, r"Expected 3 values, but only read 1") Eq._read_1d_gfile_format(
+            [" 1.500000000E+00-2.34567"], 3
+        )
+        @test length(trunc_vals) == 1 && trunc_vals[1] == 1.5
+
+        empty_vals = @test_logs (:warn, r"Expected 2 values, but only read 0") Eq._read_1d_gfile_format(String[], 2)
+        @test isempty(empty_vals)
+        @test isempty(@test_logs Eq._read_1d_gfile_format(dense_lines, 0))
+
+        # Missing trailing newline on a real g-file parses bit-identically; truncated g-file errors loudly.
+        g65_path = shipped_gfiles[3]
+        ref_ingest = Eq.read_efit(Eq.EquilibriumConfig(; eq_filename=g65_path, eq_type="efit")).ingest
+        mktempdir() do tmpdir
+            raw_bytes = read(g65_path)
+            no_nl_path = joinpath(tmpdir, "g65_no_trailing_nl.geqdsk")
+            write(no_nl_path, rstrip(String(raw_bytes), ('\n', '\r')))
+            no_nl_ingest = Eq.read_efit(Eq.EquilibriumConfig(; eq_filename=no_nl_path, eq_type="efit")).ingest
+            @test no_nl_ingest.sq_fs == ref_ingest.sq_fs
+            @test no_nl_ingest.psi_rz == ref_ingest.psi_rz
+            @test no_nl_ingest.psio == ref_ingest.psio
+            @test no_nl_ingest.bt_sign == ref_ingest.bt_sign
+            @test no_nl_ingest.ip_sign == ref_ingest.ip_sign
+
+            # Truncated g-file (chopped mid-psi block) must fail loudly rather than return garbage.
+            trunc_path = joinpath(tmpdir, "g65_truncated.geqdsk")
+            write(trunc_path, join(readlines(g65_path)[1:40], "\n"))
+            @test_throws Exception Eq.read_efit(Eq.EquilibriumConfig(; eq_filename=trunc_path, eq_type="efit"))
+        end
     end
 end

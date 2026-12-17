@@ -715,6 +715,74 @@ include("display_check.jl")
                 @test sort(abs.(only(reference.scan_data).Δ)) ≈ sort(abs.(only(api.scan_data).Δ)) rtol = 1e-8
             end
 
+            # SLAYER opt-in pole polishing reaches the same polished poles from both [Tearing.search]
+            # in a gpec.toml deck and `solve(TearingProblem(...), SLAYERModel(); config=...)`.
+            mktempdir() do dir
+                sl_dir = joinpath(@__DIR__, "..", "examples", "DIIID-like_SLAYER_example")
+                sl_deck = TOML.parsefile(joinpath(sl_dir, "gpec.toml"))
+                sl_deck["Equilibrium"]["eq_filename"] = abspath(joinpath(sl_dir, sl_deck["Equilibrium"]["eq_filename"]))
+                sl_deck["Equilibrium"]["kinetic_file"] = abspath(joinpath(sl_dir, sl_deck["Equilibrium"]["kinetic_file"]))
+                sl_deck["Equilibrium"]["mtheta"] = 128
+                sl_deck["Equilibrium"]["psi_accuracy"] = 0.02
+                delete!(sl_deck, "LocalStability")
+                delete!(sl_deck, "Ballooning")
+                delete!(sl_deck["Tearing"], "CriticalResonantField")
+                sl_deck["ForceFreeStates"]["qhigh"] = 2.5
+                sl_deck["ForceFreeStates"]["truncate_at_rational_offset"] = false
+                sl_deck["Tearing"]["search"] = Dict{String,Any}(
+                    "scan_mode" => "amr",
+                    "Q_re_range" => [-2.0, 2.0],
+                    "Q_im_range" => [-0.5, 3.0],
+                    "nre" => 15,
+                    "nim" => 12,
+                    "amr_passes" => 2,
+                    "pole_threshold_adaptive" => true,
+                    "filter_above_poles" => true,
+                    "filter_outside_re" => true,
+                    "polish_roots" => true,
+                    "polish_poles" => true,
+                    "store_scan" => false,
+                )
+                sl_deck["Run"] = Dict{String,Any}("verbose" => false)
+                open(joinpath(dir, "gpec.toml"), "w") do io
+                    TOML.print(io, sl_deck)
+                end
+                deck_run = GPEC.main([dir]; write_output=false)
+                deck_tr = deck_run.tearing
+                @test deck_tr.config.polish_poles === true
+
+                cfg_on = TearingConfig(; scan_mode=:amr, Q_re_range=(-2.0, 2.0), Q_im_range=(-0.5, 3.0),
+                    nre=15, nim=12, amr_passes=2, pole_threshold_adaptive=true,
+                    filter_above_poles=true, filter_outside_re=true, polish_roots=true, polish_poles=true)
+                cfg_off = TearingConfig(; scan_mode=:amr, Q_re_range=(-2.0, 2.0), Q_im_range=(-0.5, 3.0),
+                    nre=15, nim=12, amr_passes=2, pole_threshold_adaptive=true,
+                    filter_above_poles=true, filter_outside_re=true, polish_roots=true, polish_poles=false)
+                prob_sl = TearingProblem(deck_run.ffs)
+                api_on = solve(prob_sl, SLAYERModel(); config=cfg_on)
+                api_off = solve(prob_sl, SLAYERModel(); config=cfg_off)
+
+                @test isequal(deck_tr.Q_root, api_on.Q_root)
+                @test isequal(deck_tr.gamma, api_on.gamma) && isequal(deck_tr.omega, api_on.omega)
+                @test length(deck_tr.per_surface_extraction) == length(api_on.per_surface_extraction)
+                for (d_ex, a_ex) in zip(deck_tr.per_surface_extraction, api_on.per_surface_extraction)
+                    @test d_ex.poles ≈ a_ex.poles rtol = 1e-12
+                end
+                # Confirm default polish_poles=false stays distinct and produces an observable pole shift
+                # relative to both deck_tr and api_on (so silently dropping forwarding in both paths fails).
+                @test api_off.config.polish_poles === false
+                @test length(api_on.per_surface_extraction) == length(api_off.per_surface_extraction)
+                @test any(ex -> !isempty(ex.poles), api_on.per_surface_extraction)
+                max_pole_shift = 0.0
+                for (on_ex, off_ex) in zip(api_on.per_surface_extraction, api_off.per_surface_extraction)
+                    isempty(on_ex.poles) && continue
+                    @test length(on_ex.poles) == length(off_ex.poles)
+                    for p_on in on_ex.poles
+                        max_pole_shift = max(max_pole_shift, minimum(abs(p_on - p_off) for p_off in off_ex.poles))
+                    end
+                end
+                @test max_pole_shift > 1e-3
+            end
+
             # A forward solve has no Δ′ to match against, so the deck stops at parse time instead of after the solve.
             mktempdir() do dir
                 deck_dir = _stage_deck(dir; extra_sections=Dict{String,Any}("Match" => Dict{String,Any}("ideal" => true)))
@@ -812,6 +880,63 @@ include("display_check.jl")
                 raised = GPEC.main([dir])
                 @test raised.pe.psi_grid[1] > ntv_deck["Equilibrium"]["psilow"]
                 @test minimum(raised.kinetic.total.method_results["fgar"].psi_grid) >= raised.pe.psi_grid[1]
+            end
+        end
+
+        @testset "opt-in Forward, Ballooning, and KineticForces numerical keywords" begin
+            # [Forward] decouple_toroidal_modes & ode_solver deck vs API parity.
+            mktempdir() do dir
+                deck_dir = _stage_deck(dir;
+                    ffs_overrides=Dict{String,Any}("nn" => [1, 2], "vac_flag" => false),
+                    extra_sections=Dict{String,Any}(
+                        "Forward" => merge(deck["Forward"], Dict{String,Any}(
+                            "decouple_toroidal_modes" => true, "ode_solver" => "vern8")),
+                        "LocalStability" => Dict{String,Any}("theta_k" => 0.0, "alpha_boundary_scan" => true),
+                        "Ballooning" => Dict{String,Any}("fast_eval" => true, "fast_alpha_scan" => true),
+                    ))
+                deck_in = TOML.parsefile(joinpath(deck_dir, "gpec.toml"))
+                alg_deck = GPEC.force_balance_algorithm(deck_in)
+                @test alg_deck isa Forward
+                @test alg_deck.decouple_toroidal_modes == true
+                @test alg_deck.ode_solver === :vern8
+                bal_deck = GPEC.local_stability_from_deck(deck_in).algorithm
+                @test bal_deck isa Ballooning
+                @test bal_deck.fast_eval == true
+                @test bal_deck.fast_alpha_scan == true
+
+                reference = GPEC.main([deck_dir])
+                api_ffs = solve(equil, Forward(; ode_kwargs..., decouple_toroidal_modes=true, ode_solver=:vern8);
+                    nn=1:2, wall=wall, merge(ffs_kwargs, Dict{Symbol,Any}(:vac_flag => false))...)
+                @test api_ffs.wp ≈ reference.ffs.wp rtol = 1e-12
+                @test api_ffs.diagnostics.nzero == reference.ffs.diagnostics.nzero
+
+                api_ls = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true),
+                    Ballooning(; fast_eval=true, fast_alpha_scan=true))
+                @test api_ls.ballooning_Delta_prime == reference.local_stability.ballooning_Delta_prime
+                @test isequal(api_ls.alpha_critical, reference.local_stability.alpha_critical)
+            end
+
+            # [KineticForces] fuse_passing_energy deck vs API parity on TJ_kinetic_NTV_example.
+            ntv_dir = joinpath(@__DIR__, "..", "examples", "TJ_kinetic_NTV_example")
+            mktempdir() do dir
+                for name in readdir(ntv_dir)
+                    cp(joinpath(ntv_dir, name), joinpath(dir, name))
+                end
+                ntv_deck = TOML.parsefile(joinpath(dir, "gpec.toml"))
+                delete!(ntv_deck, "LocalStability")
+                delete!(ntv_deck, "Ballooning")
+                ntv_deck["Run"]["verbose"] = false
+                ntv_deck["KineticForces"]["fuse_passing_energy"] = true
+                open(io -> TOML.print(io, ntv_deck), joinpath(dir, "gpec.toml"), "w")
+                kf_ctrl_deck = GPEC.kinetic_forces_control(ntv_deck)
+                @test kf_ctrl_deck.fuse_passing_energy == true
+                reference = GPEC.main([dir])
+                api_kf = kinetic_torque(reference.pe, KineticForcesControl(;
+                    GPEC.section_keywords(ntv_deck["KineticForces"], "KineticForces",
+                        GPEC._struct_fields(KineticForcesControl))...))
+                for (method, r) in api_kf.total.method_results
+                    @test r.total_torque == reference.kinetic.total.method_results[method].total_torque
+                end
             end
         end
     end

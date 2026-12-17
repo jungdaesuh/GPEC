@@ -90,10 +90,8 @@ function compute_normal_magnetic_field(
         singfac[i] = m_mode - n_mode * q_boundary
     end
 
-    for i in 1:numpert_total
-        for j in 1:numpert_total
-            bwp_mn[i, j] = 1im * dPsi_drho * singfac[i] * ξ_psi[i, j]
-        end
+    for j in 1:numpert_total, i in 1:numpert_total
+        bwp_mn[i, j] = 1im * dPsi_drho * singfac[i] * ξ_psi[i, j]
     end
 
     return bwp_mn
@@ -153,27 +151,28 @@ function calc_plasma_inductance(
     ffs::ForceFreeStatesResult,
     psio::Float64
 )::Matrix{ComplexF64}
+    return Utilities.with_blas_threads(1) do
+        mpert = ffs.numpert_total
+        chi1 = 2π * psio          # = Fortran's chi1 = twopi*psio
+        qlim = ffs.qlim      # q at psilim
 
-    mpert = ffs.numpert_total
-    chi1 = 2π * psio          # = Fortran's chi1 = twopi*psio
-    qlim = ffs.qlim      # q at psilim
+        # Singular factors s_i = m_i - n_i*qlim  (same as Fortran: mfac(i) - nn*qlim)
+        s = [m - n * qlim for (m, n) in (_mode_mn(ffs, i) for i in 1:mpert)]
 
-    # Singular factors s_i = m_i - n_i*qlim  (same as Fortran: mfac(i) - nn*qlim)
-    s = [m - n * qlim for (m, n) in (_mode_mn(ffs, i) for i in 1:mpert)]
+        # Fortran idcon_norm scaling of the raw wp+wv: wt0·psio²/(2μ₀)
+        mu0 = 4π * 1e-7
+        wt0_norm = wt0 .* (psio^2 / (mu0 * 2))
 
-    # Fortran idcon_norm scaling of the raw wp+wv: wt0·psio²/(2μ₀)
-    mu0 = 4π * 1e-7
-    wt0_norm = wt0 .* (psio^2 / (mu0 * 2))
+        # Build temp2[i,j] = 2·t1_i·wt0[i,j]·t2_j (matches Fortran gpresp_induct)
+        temp2 = Matrix{ComplexF64}(undef, mpert, mpert)
+        for i in 1:mpert, j in 1:mpert
+            t1 = im / (chi1 * s[i] * 2π)
+            t2 = -im / (chi1 * s[j] * 2π)
+            temp2[i, j] = 2 * t1 * wt0_norm[i, j] * t2
+        end
 
-    # Build temp2[i,j] = 2·t1_i·wt0[i,j]·t2_j (matches Fortran gpresp_induct)
-    temp2 = Matrix{ComplexF64}(undef, mpert, mpert)
-    for i in 1:mpert, j in 1:mpert
-        t1 = im / (chi1 * s[i] * 2π)
-        t2 = -im / (chi1 * s[j] * 2π)
-        temp2[i, j] = 2 * t1 * wt0_norm[i, j] * t2
+        return inv(temp2)
     end
-
-    return inv(temp2)
 end
 
 """
@@ -211,11 +210,13 @@ function calc_surface_inductance(
     m_modes::AbstractUnitRange{Int},
     n_modes::Union{Integer,AbstractVector{<:Integer}}
 )::Matrix{ComplexF64}
-    vac_input = Vacuum.VacuumInput(equil, ψ, mtheta, 1, m_modes, vcat(n_modes))
-    wall_settings = nothing
-    I_v = Vacuum.compute_vacuum_response(vac_input, wall_settings; compute_Iv=true).I_v
-    μ₀ = 4π * 1e-7
-    return inv(I_v) .* (μ₀ * (2π)^2)
+    return Utilities.with_blas_threads(1) do
+        vac_input = Vacuum.VacuumInput(equil, ψ, mtheta, 1, m_modes, vcat(n_modes))
+        wall_settings = nothing
+        I_v = Vacuum.compute_vacuum_response(vac_input, wall_settings; compute_Iv=true).I_v
+        μ₀ = 4π * 1e-7
+        return inv(I_v) .* (μ₀ * (2π)^2)
+    end
 end
 
 """
@@ -239,8 +240,10 @@ function calc_permeability(
     plasma_inductance::Matrix{ComplexF64},
     surface_inductance::Matrix{ComplexF64}
 )::Matrix{ComplexF64}
-    # P = Lambda * L^{-1}  (right-division solves for P s.t. P*L = Lambda)
-    return plasma_inductance / surface_inductance
+    return Utilities.with_blas_threads(1) do
+        # P = Lambda * L^{-1}  (right-division solves for P s.t. P*L = Lambda)
+        return plasma_inductance / surface_inductance
+    end
 end
 
 """
@@ -315,14 +318,16 @@ function field_space_response_matrices(
     rootarea_to_area_weight::Matrix{ComplexF64},
     jarea::Float64
 )::NamedTuple
-    R = rootarea_to_area_weight .* jarea   # b̃→flux conform operator Σ·√A = (Σ/√A)·A
-    R_inv = inv(R)
-    return (
-        plasma_inductance=R_inv * plasma_inductance * R_inv',
-        surface_inductance=R_inv * surface_inductance * R_inv',
-        permeability=R_inv * permeability * R,
-        reluctance=R' * reluctance * R
-    )
+    return Utilities.with_blas_threads(1) do
+        R = rootarea_to_area_weight .* jarea   # b̃→flux conform operator Σ·√A = (Σ/√A)·A
+        R_lu = lu(R)
+        return (
+            plasma_inductance=(R_lu \ plasma_inductance) / R_lu',
+            surface_inductance=(R_lu \ surface_inductance) / R_lu',
+            permeability=R_lu \ (permeability * R),
+            reluctance=R' * reluctance * R
+        )
+    end
 end
 
 """

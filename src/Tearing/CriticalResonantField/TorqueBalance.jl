@@ -58,8 +58,12 @@ and the layer `Δ(Q)` it used.
 """
 function torque_balance_value(tb::TorqueBalance, Q::Real)
     Δ = cole_delta(tb.model, tb.params, Q)
+    return _balance_from_delta(tb, Q, Δ), Δ
+end
+
+@inline function _balance_from_delta(tb, Q, Δ)
     jxb = -imag(1.0 / (Δ + tb.alpha))
-    return 2.0 * tb.prandtl * (tb.Q0 - Q) / jxb, Δ
+    return 2.0 * tb.prandtl * (tb.Q0 - Q) / jxb
 end
 
 # A resolved saddle-node bifurcation requires a rise and fall exceeding this fraction of the maximum.
@@ -84,6 +88,10 @@ Sample `torque_balance_value` on `n` uniform real Q points and return the critic
 field `br_crit = b_r/B_φ` (Cole Eq. 62) at the first resolved saddle-node bifurcation on the
 path from `Q0` along `fold_search_range`. Both the rise to and fall from an interior maximum
 must exceed `TORQUE_BALANCE_FOLD_DROP` times its value within a contiguous retained interval.
+For a Fitzpatrick layer with competing local peaks inside the fold-drop margin, check
+the peak index with tighter layer solves on those same grid points. A changed index
+requires agreement at two successive precisions, and the returned samples include
+the refined values used to select it.
 Above this threshold the shielded branch followed from `Q0` no longer exists as the field grows.
 Points where |Δ| ≤ α, the unshielded zone next to Q_e, are not on the path. With no resolved
 saddle-node bifurcation there is no discrete threshold. `Qmin`/`Qmax` override the sampled range,
@@ -105,26 +113,9 @@ function torque_balance_scan(tb::TorqueBalance; Qmin=nothing, Qmax=nothing, n::I
     bal = first.(out)
     Δs = last.(out)
 
-    # Follow the first resolved interior maximum without joining samples across excluded intervals.
-    path = [i for i in sort(eachindex(Qs); by=i -> abs(Qs[i] - Qa))
-            if min(Qa, Qb) < Qs[i] < max(Qa, Qb) && isfinite(bal[i]) && bal[i] > 0 && abs(Δs[i]) > tb.alpha]
-    idx = 0
-    valley = peak = previous = 0
-    for i in path
-        if previous == 0 || abs(i - previous) != 1
-            valley = peak = i
-        elseif bal[i] > bal[peak]
-            peak = i
-        elseif bal[i] < (1 - TORQUE_BALANCE_FOLD_DROP) * bal[peak]
-            if bal[valley] < (1 - TORQUE_BALANCE_FOLD_DROP) * bal[peak]
-                idx = peak
-                break
-            end
-            valley = peak = i
-        elseif bal[i] < bal[valley]
-            valley = peak = i
-        end
-        previous = i
+    idx = _first_fold(Qs, bal, Δs, Qa, Qb, tb.alpha)
+    if idx != 0 && tb.model isa SLAYERModel{:fitzpatrick}
+        idx = _resolve_competing_peaks!(tb, Qs, bal, Δs, Qa, Qb, idx)
     end
     if idx == 0
         @warn "CriticalResonantField: no penetration saddle-node bifurcation between Q0 = $(tb.Q0) and Q = $Qb at the $(p.m)/$(p.n) " *
@@ -136,4 +127,79 @@ function torque_balance_scan(tb::TorqueBalance; Qmin=nothing, Qmax=nothing, n::I
     @info @sprintf("CriticalResonantField: %d/%d surface b_r/B_φ crit = %.3e at Q = %.3f",
         p.m, p.n, br_crit, Qs[idx])
     return Qs, bal, Qs[idx], br_crit, idx, Δs
+end
+
+function _first_fold(Qs, bal, Δs, Qa, Qb, alpha)
+    # Follow the first resolved interior maximum without joining samples across excluded intervals.
+    path = [i for i in sort(eachindex(Qs); by=i -> abs(Qs[i] - Qa))
+            if min(Qa, Qb) < Qs[i] < max(Qa, Qb) && isfinite(bal[i]) && bal[i] > 0 && abs(Δs[i]) > alpha]
+    valley = peak = previous = 0
+    for i in path
+        if previous == 0 || abs(i - previous) != 1
+            valley = peak = i
+        elseif bal[i] > bal[peak]
+            peak = i
+        elseif bal[i] < (1 - TORQUE_BALANCE_FOLD_DROP) * bal[peak]
+            if bal[valley] < (1 - TORQUE_BALANCE_FOLD_DROP) * bal[peak]
+                return peak
+            end
+            valley = peak = i
+        elseif bal[i] < bal[valley]
+            valley = peak = i
+        end
+        previous = i
+    end
+    return 0
+end
+
+# Identify a second rise on either shoulder before the required fold drop.
+# The interval cannot cross an excluded sample or the physical search limits.
+function _competing_peak_interval(Qs, bal, Δs, Qa, Qb, alpha, idx)
+    cutoff = (1 - TORQUE_BALANCE_FOLD_DROP) * bal[idx]
+    lo = hi = idx
+    competing = false
+    for dir in (-1, 1)
+        j = idx
+        while true
+            i = j + dir
+            checkbounds(Bool, Qs, i) || break
+            min(Qa, Qb) < Qs[i] < max(Qa, Qb) || break
+            isfinite(bal[i]) && bal[i] >= cutoff && abs(Δs[i]) > alpha || break
+            competing |= bal[i] > bal[j]
+            j = i
+        end
+        lo = min(lo, j)
+        hi = max(hi, j)
+    end
+    return competing ? (lo:hi) : (1:0)
+end
+
+function _resolve_competing_peaks!(tb, Qs, bal, Δs, Qa, Qb, idx)
+    window = _competing_peak_interval(Qs, bal, Δs, Qa, Qb, tb.alpha, idx)
+    isempty(window) && return idx
+    values = copy(bal)
+    layers = copy(Δs)
+    candidate = 0
+    for tol in (1e-11, 1e-12)
+        for i in window
+            Δ = layer_response(tb.model, tb.params, ComplexF64(-Qs[i]); reltol=tol, abstol=tol).tearing
+            layers[i] = Δ
+            values[i] = _balance_from_delta(tb, Qs[i], Δ)
+            if !(isfinite(Δ) && abs(Δ) > tb.alpha && isfinite(values[i]) && values[i] > 0)
+                @warn "CriticalResonantField: refined layer left the retained torque interval" idx i
+                return 0
+            end
+        end
+        peak = _first_fold(Qs, values, layers, Qa, Qb, tb.alpha)
+        if !(peak in window) || (candidate != 0 && peak != candidate)
+            @warn "CriticalResonantField: competing torque peaks did not resolve to a stable grid point" idx peak
+            return 0
+        end
+        candidate = peak
+    end
+    if candidate != idx
+        copyto!(bal, values)
+        copyto!(Δs, layers)
+    end
+    return candidate
 end

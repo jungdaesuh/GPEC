@@ -33,9 +33,44 @@ the same name, so every saved result adds the deck it was computed from.
 """
 function record_inputs!(target::Union{HDF5.File,HDF5.Group}, result)
     path = "Input/gpec_toml_raw"
-    deck = haskey(target, path) ? TOML.parse(read(target[path])) : Dict{String,Any}()
-    merge!(deck, deck_sections(result))
-    haskey(target, path) && HDF5.delete_object(target, path)
+    sections = deck_sections(result)
+    exists = haskey(target, path)
+    # Nothing to add and nothing to create: leave the record untouched.
+    isempty(sections) && exists && return nothing
+    deck = exists ? TOML.parse(read(target[path])) : Dict{String,Any}()
+    # Every section already recorded identically: skip the delete and rewrite.
+    exists && all(p -> haskey(deck, first(p)) && isequal(deck[first(p)], last(p)), sections) && return nothing
+    merge!(deck, sections)
+    exists && HDF5.delete_object(target, path)
     target[path] = sprint(TOML.print, deck)
+    return nothing
+end
+
+"""
+    preserve_input_option_presence!(target, inputs)
+
+Keep implicit defaults of backward-compatible opt-in controls absent from a deck run's final record.
+Explicit controls and computed nondefaults remain recorded; `inputs` stays owned by the caller.
+Call after all result sections have been written. Script-only saves retain their complete controls.
+"""
+function preserve_input_option_presence!(target::Union{HDF5.File,HDF5.Group}, inputs::AbstractDict)
+    path = "Input/gpec_toml_raw"
+    deck = TOML.parse(read(target[path]))
+    changed = false
+    for (section, key, default) in (("Ballooning", "fast_alpha_scan", false), ("Ballooning", "fast_eval", false),
+        ("Forward", "decouple_toroidal_modes", false), ("Forward", "ode_solver", "vern9"), ("KineticForces", "fuse_passing_energy", false))
+        haskey(deck, section) || continue
+        original = get(inputs, section, nothing)
+        original !== nothing && haskey(original, key) && continue
+        table = deck[section]
+        if haskey(table, key) && isequal(table[key], default)
+            delete!(table, key)
+            changed = true
+        end
+    end
+    if changed
+        HDF5.delete_object(target, path)
+        target[path] = sprint(TOML.print, deck)
+    end
     return nothing
 end

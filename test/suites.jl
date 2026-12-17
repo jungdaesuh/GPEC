@@ -56,8 +56,11 @@ const TEST_SUITES = [
     "runtests_torque_response.jl" => "api",
     "runtests_coils.jl" => "api",
     "runtests_imas.jl" => "api",
+    "runtests_extensions.jl" => "api",
+    "runtests_batch_runner.jl" => "api",
     "runtests_rerun_from_h5.jl" => "api",
     "runtests_deck_roundtrip.jl" => "api",
     "runtests_frozen_equilibrium.jl" => "api",
-    "runtests_h5_schema.jl" => "api"
+    "runtests_h5_schema.jl" => "api",
+    "runtests_physical_acceptance.jl" => "core"
 ]

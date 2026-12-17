@@ -1,4 +1,4 @@
-using LinearAlgebra, Logging, TOML
+using LinearAlgebra, Logging, Random, TOML
 
 const FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
 
@@ -247,6 +247,185 @@ end
         @test basis.psi == odet.psi_store && all(isfinite, basis.xi)
         @test_logs (:warn, r"differs from the axis-to-edge one") FFS.compute_delta_prime_matrix(intr, propagators, chunks, axis_state;
             wv=free.wv, wp=1.01 .* free.wp, psio=equil.psio)
+    end
+
+    @testset "pooled chunk propagators are bit-exact and never alias" begin
+        # The pooled path reuses one integrator per direction across chunks; the reference path solves
+        # each chunk from scratch with the backward-compatible no-pool `chunk_propagator`.
+        ctrl, intr, equil, _, mats = prepared_solovev(; fixture="regression_tj_ideal_example")
+        odet = FFS._initialize_parallel_odet(ctrl, equil, mats, intr)
+        chunks = FFS.balance_integration_chunks(
+            FFS.chunk_el_integration_bounds(odet, ctrl, intr; bidirectional=true), ctrl, intr)
+        bases = FFS.asymptotic_bases(chunks, ctrl, equil, mats, intr)
+        modes = FFS.ModeIndices(intr)
+        rtol = ctrl.algorithm.eulerlagrange_tolerance
+        @test any(c -> c.direction == 1, chunks)
+        @test any(c -> c.direction == -1, chunks)
+
+        FFS._reset_riccati_reinit_hits!()
+        pooled = FFS.chunk_propagators(chunks, bases, rtol, equil, mats, modes)
+        @test FFS._RICCATI_REINIT_HITS[] > 0
+
+        for i in eachindex(chunks)
+            u0 = FFS.propagator_start(chunks, i, bases, modes.numpert_total)
+            ref = FFS.chunk_propagator(chunks[i], u0, rtol, equil, mats, modes)
+            @test pooled[i].psi == ref.psi
+            @test pooled[i].u == ref.u
+            @test length(pooled[i].steps) == length(ref.steps)
+            @test all(k -> pooled[i].steps[k] == ref.steps[k], eachindex(ref.steps))
+        end
+
+        # Reusing one pool must hand back owned arrays, never views into the integrator's solution.
+        pool = FFS._RiccatiIntegratorPool()
+        for direction in (1, -1)
+            i = findfirst(c -> c.direction == direction, chunks)
+            i === nothing && continue
+            u0 = FFS.propagator_start(chunks, i, bases, modes.numpert_total)
+            first_prop = FFS.chunk_propagator(chunks[i], u0, rtol, equil, mats, modes, pool)
+            second_prop = FFS.chunk_propagator(chunks[i], u0, rtol, equil, mats, modes, pool)
+            @test first_prop.psi == second_prop.psi
+            @test first_prop.u == second_prop.u
+            @test first_prop.psi !== second_prop.psi
+            @test first_prop.u !== second_prop.u
+            @test all(k -> first_prop.steps[k] == second_prop.steps[k], eachindex(first_prop.steps))
+            @test all(k -> first_prop.steps[k] !== second_prop.steps[k], eachindex(first_prop.steps))
+        end
+    end
+
+    @testset "banded DeltaPrimeBVP matches dense reference across msing, edge-BC, and singular fallback" begin
+        rng = Random.MersenneTwister(20261208)
+        @test FFS._use_dense_bvp(2, 32)
+        @test FFS._use_dense_bvp(1, 85)
+        @test !FFS._use_dense_bvp(1, 86)  # dense matrix exceeds 4 MiB
+        @test !FFS._use_dense_bvp(4, 8)   # narrow band
+
+        # msing == 0 empty boundary returns cleanly shaped empty arrays.
+        bvp0 = FFS._assemble_bvp_banded(Matrix{ComplexF64}[], Matrix{ComplexF64}[], zeros(ComplexF64, 6, 3),
+            Int[], 0, 3, Matrix{ComplexF64}(I, 3, 3), 1.0)
+        dp0, dpr0, dps0 = FFS._solve_bvp_banded_pest3(bvp0)
+        @test size(dp0) == (0, 0) && size(dpr0) == (0, 0) && size(dps0) == (6, 0)
+        def0, defs0 = FFS._solve_bvp_banded_delta_ef(bvp0)
+        @test size(def0) == (0, 3) && size(defs0) == (6, 3)
+
+        # Randomized property tests across msing ∈ {1, 3, 5}, with and without vacuum edge (wv).
+        for (msing, N, use_wv) in ((1, 1, true), (1, 6, false), (1, 8, true), (3, 10, true), (3, 10, false), (5, 16, true), (5, 16, false))
+            eps_pert = 0.02 / sqrt(N)
+            uShootR = [Matrix{ComplexF64}(I, 2N, 2N) .+ eps_pert * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uShootL = [Matrix{ComplexF64}(I, 2N, 2N) .+ eps_pert * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uAxis = [Matrix{ComplexF64}(I, N, N); eps_pert * randn(rng, ComplexF64, N, N)]
+            ipert_all = [clamp(mod1(2 * j + 1, N), 1, N) for j in 1:msing]
+            C = randn(rng, ComplexF64, N, N)
+            wv = use_wv ? (0.5 * (C' * C + (C' * C)') ./ N + 2.0 * I) : nothing
+            psio = 1.15
+
+            M_dense, col_edge = FFS._assemble_bvp(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            dp_ref, dpr_ref, dps_ref = FFS._solve_bvp_and_combine_pest3(M_dense, msing, N, ipert_all, false)
+
+            bvp = FFS._assemble_bvp_banded(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            @test bvp.kl <= 3 * N && bvp.ku <= 3 * N
+            dp_b, dpr_b, dps_b = FFS._solve_bvp_banded_pest3(bvp)
+
+            @test norm(dp_b - dp_ref) / max(norm(dp_ref), 1e-30) < 1e-14
+            @test norm(dpr_b - dpr_ref) / max(norm(dpr_ref), 1e-30) < 1e-14
+            @test norm(dps_b - dps_ref) / max(norm(dps_ref), 1e-30) < 1e-14
+
+            if use_wv
+                def_ref, defs_ref = FFS._solve_bvp_delta_ef(M_dense, col_edge, msing, N, ipert_all)
+                def_b, defs_b = FFS._solve_bvp_banded_delta_ef(bvp)
+                @test norm(def_b - def_ref) / max(norm(def_ref), 1e-30) < 1e-14
+                @test norm(defs_b - defs_ref) / max(norm(defs_ref), 1e-30) < 1e-14
+                # Dirichlet edge condition: edge coefficients equal identity.
+                @test defs_b[col_edge, :] == Matrix{ComplexF64}(I, N, N)
+            else
+                @test_throws ArgumentError FFS._solve_bvp_banded_delta_ef(bvp)
+            end
+        end
+
+        # Singular BVP fallback: rank-deficient uAxis triggers gbtrf! info > 0 -> dense pinv fallback
+        # with matching warning and < 1e-13 agreement against dense _solve_bvp_and_combine_pest3.
+        let msing = 2, N = 4
+            uShootR = [Matrix{ComplexF64}(I, 2N, 2N) .+ 0.05 * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uShootL = [Matrix{ComplexF64}(I, 2N, 2N) .+ 0.05 * randn(rng, ComplexF64, 2N, 2N) for _ in 1:msing]
+            uAxis = [Matrix{ComplexF64}(I, N, N); 0.05 * randn(rng, ComplexF64, N, N)]
+            uAxis[:, end] .= 0  # exact zero column -> rank-deficient BVP (gbtrf! returns info > 0)
+            ipert_all = [2, 3]
+            wv = Matrix{ComplexF64}(2.0 * I, N, N)
+            psio = 1.0
+
+            M_sing, _ = FFS._assemble_bvp(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            dp_ref, dpr_ref, dps_ref = @test_logs (:warn, r"LU factorization singular.*pseudo-inverse fallback") (
+                FFS._solve_bvp_and_combine_pest3(M_sing, msing, N, ipert_all, false))
+            bvp_sing = FFS._assemble_bvp_banded(uShootR, uShootL, uAxis, ipert_all, msing, N, wv, psio)
+            dp_b, dpr_b, dps_b = @test_logs (:warn, r"LU factorization singular.*pseudo-inverse fallback") (
+                FFS._solve_bvp_banded_pest3(bvp_sing))
+
+            @test dp_b ≈ dp_ref rtol = 1e-13 atol = 1e-13
+            @test dpr_b ≈ dpr_ref rtol = 1e-13 atol = 1e-13
+            @test dps_b ≈ dps_ref rtol = 1e-13 atol = 1e-13
+        end
+    end
+
+    @testset "Riccati on-the-fly stability criterion matches full reduced u_store reference" begin
+        # Compare _evaluate_riccati_stability_criterion! (computed directly from chunk propagators
+        # without writing (S, I) to u_store) against the full store_propagated!(reduce=true) +
+        # evaluate_stability_criterion! reference.
+        ctrl_s, intr_s, equil_s, _, mats_s = prepared_solovev(; fixture="regression_solovev_ideal_example")
+        odet_ref = FFS._initialize_parallel_odet(ctrl_s, equil_s, mats_s, intr_s)
+        chunks = FFS.balance_integration_chunks(
+            FFS.chunk_el_integration_bounds(odet_ref, ctrl_s, intr_s; bidirectional=true), ctrl_s, intr_s)
+        bases = FFS.asymptotic_bases(chunks, ctrl_s, equil_s, mats_s, intr_s)
+        props = FFS.chunk_propagators(chunks, bases, ctrl_s.algorithm.eulerlagrange_tolerance,
+            equil_s, mats_s, FFS.ModeIndices(intr_s))
+
+        cols_ref = FFS._assemble_propagators_serially!(odet_ref, props, chunks, ctrl_s, equil_s, intr_s;
+            populate_u_store=:all)
+        nzero_ref = FFS.evaluate_stability_criterion!(odet_ref, equil_s.profiles; npert=intr_s.npert)
+
+        # Fresh OdeState with populate_u_store=:none and on-the-fly stability evaluation.
+        odet_otf = FFS._initialize_parallel_odet(ctrl_s, equil_s, mats_s, intr_s)
+        cols_otf = FFS._assemble_propagators_serially!(odet_otf, props, chunks, ctrl_s, equil_s, intr_s;
+            populate_u_store=:none)
+        nzero_otf = FFS._evaluate_riccati_stability_criterion!(odet_otf, props, cols_otf, equil_s.profiles;
+            npert=intr_s.npert)
+
+        @test nzero_otf == nzero_ref
+        @test length(odet_otf.crit_store) == length(odet_ref.crit_store)
+        @test maximum(abs.(odet_otf.crit_store .- odet_ref.crit_store) ./
+            max.(abs.(odet_ref.crit_store), 1e-30)) < 1e-14
+
+        # Synthetic zero-crossing test: verify on-the-fly midpoint confirmation counts genuine sign
+        # changes identically to evaluate_stability_criterion! on full u_store.
+        let N_syn = 2
+            I2 = Matrix{ComplexF64}(I, N_syn, N_syn)
+            S_pos = ComplexF64[1.0 0.0; 0.0 2.0]
+            S_neg = ComplexF64[-1.0 0.0; 0.0 2.0]
+            # 2-step propagator stepping from (S_pos, I) to (S_neg, I).
+            p1 = zeros(ComplexF64, N_syn, 2 * N_syn, 2)
+            p1[:, 1:N_syn, 1] .= S_pos
+            p1[:, 1:N_syn, 2] .= I2
+            p2 = zeros(ComplexF64, N_syn, 2 * N_syn, 2)
+            p2[:, 1:N_syn, 1] .= S_neg
+            p2[:, 1:N_syn, 2] .= I2
+            prop_syn = FFS.ChunkPropagator(p2, [0.2, 0.3], [p1, p2])
+            coeff_syn = [I2; zeros(ComplexF64, N_syn, N_syn)]
+            cols_syn = (; starts=[coeff_syn], stored=[[1, 2]], slots=[0, 2])
+
+            odet_syn_ref = FFS.OdeState(N_syn, 2, 1, 0)
+            odet_syn_ref.step = 2
+            odet_syn_ref.psi_store = [0.2, 0.3]
+            odet_syn_ref.u_store = Array{ComplexF64,4}(undef, N_syn, N_syn, 2, 2)
+            FFS.store_propagated!(odet_syn_ref.u_store, [prop_syn], [coeff_syn], [[1, 2]], [0, 2]; reduce=true)
+            nz_syn_ref = FFS.evaluate_stability_criterion!(odet_syn_ref, equil_s.profiles; npert=1)
+
+            odet_syn_otf = FFS.OdeState(N_syn, 2, 1, 0)
+            odet_syn_otf.step = 2
+            odet_syn_otf.psi_store = [0.2, 0.3]
+            nz_syn_otf = FFS._evaluate_riccati_stability_criterion!(odet_syn_otf, [prop_syn], cols_syn, equil_s.profiles;
+                npert=1)
+            @test nz_syn_ref == 1
+            @test nz_syn_otf == nz_syn_ref
+            @test odet_syn_otf.crit_store ≈ odet_syn_ref.crit_store rtol = 1e-14
+        end
     end
 
 end

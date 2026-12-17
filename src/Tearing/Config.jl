@@ -40,7 +40,7 @@ classification selects threshold classification for SLAYER and winding classific
   - `pole_threshold`, `pole_threshold_adaptive` - SLAYER threshold-classification controls.
   - `filter_above_poles`, `filter_outside_re` - SLAYER contour filters.
   - `gamma_gap_threshold` - SLAYER growth-rate separation threshold in 1/s.
-  - `polish_roots`, `validity_rtol` - Root polishing and SLAYER residual acceptance tolerance.
+  - `polish_roots`, `polish_poles`, `validity_rtol` - Root polishing, opt-in pole polishing (`1 / f(Q)`), and SLAYER residual acceptance tolerance.
   - `root_classification` - `:auto`, `:threshold`, or `:winding`; the toroidal-layer models require winding.
   - `store_scan` - Retain scan data in the result and HDF5 output.
 """
@@ -62,6 +62,7 @@ classification selects threshold classification for SLAYER and winding classific
     filter_outside_re::Bool = true
     gamma_gap_threshold::Float64 = 1e3
     polish_roots::Bool = true
+    polish_poles::Bool = false
     validity_rtol::Float64 = 1e-3
     root_classification::Symbol = :auto
     store_scan::Bool = false

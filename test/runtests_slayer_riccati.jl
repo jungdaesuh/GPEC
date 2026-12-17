@@ -1,7 +1,13 @@
+const _HAS_ODE_ROSENBROCK_SLAYER = Base.find_package("OrdinaryDiffEqRosenbrock") !== nothing
+if _HAS_ODE_ROSENBROCK_SLAYER
+    import OrdinaryDiffEqRosenbrock
+end
+
 @testset "SLAYER Riccati Δ" begin
     using GeneralizedPerturbedEquilibrium.InnerLayer
     using StaticArrays
     using Statistics: median
+    using OrdinaryDiffEqTsit5: Tsit5
 
     # Reach into the SLAYER submodule to test the BC selector helper
     # without exporting it (it's an internal of the Riccati port).
@@ -160,5 +166,88 @@
         # Degenerate integration span (q_start ≤ q_min) returns a NaN
         # sentinel rather than throwing.
         @test isnan(riccati_del_s(p; q_start=1e-6, q_min=1e-5))
+    end
+
+    @testset "Self-contained Rodas5P stepper: guards, zero-alloc, solver API passthrough, and oracle parity" begin
+        p_large = _ref_params_large_D()
+        p_small = _ref_params_small_D()
+        m = SLAYERModel()
+
+        # Explicit SciML solver passthrough (solver=Tsit5()) works on both solve_inner and riccati_del_s.
+        Q_test = 0.5 + 0.2im
+        Δ_default = layer_response(m, p_large, Q_test).tearing
+        Δ_tsit5 = layer_response(m, p_large, Q_test; solver=Tsit5(), maxiters=200_000).tearing
+        @test isfinite(Δ_tsit5)
+        @test abs(Δ_tsit5 - Δ_default) < 1e-3 * abs(Δ_default)
+
+        dels_default = riccati_del_s(p_large)
+        dels_tsit5 = riccati_del_s(p_large; solver=Tsit5(), maxiters=200_000)
+        @test isfinite(dels_tsit5)
+        @test abs(dels_tsit5 - dels_default) < 1e-3 * abs(dels_default)
+
+        # Passing an invalid solver object reaches SciMLBase.solve rather than silently taking the built-in path.
+        @test_throws Exception layer_response(m, p_large, Q_test; solver=:not_a_solver)
+        @test_throws Exception riccati_del_s(p_large; solver=:not_a_solver)
+
+        # Failure sentinel parity: maxiters=1 returns NaN cleanly on both paths.
+        @test isnan(layer_response(m, p_large, Q_test; maxiters=1).tearing)
+        @test isnan(riccati_del_s(p_large; maxiters=1))
+
+        # Direct _rodas5p_scalar_solve guard tests (forward/backward analytic ODE, maxiters, dtmin, NaN, zero span).
+        f_bwd(u, _, t) = 1000.0 * (u - exp(-im * t)) - im * exp(-im * t)
+        j_bwd(_, _, _) = ComplexF64(1000.0)
+        u_bwd, rc_bwd = _SLAYER_MOD._rodas5p_scalar_solve(f_bwd, j_bwd, ComplexF64(3.0, 1.0), 5.0, 1e-6, nothing;
+            reltol=1e-11, abstol=1e-12)
+        @test rc_bwd === :Success
+        @test abs(u_bwd - exp(-1e-6im)) < 1e-11
+
+        _, rc_maxit = _SLAYER_MOD._rodas5p_scalar_solve(f_bwd, j_bwd, ComplexF64(3.0, 1.0), 5.0, 1e-6, nothing;
+            reltol=1e-11, abstol=1e-12, maxiters=1)
+        @test rc_maxit === :MaxIters
+        @test _SLAYER_MOD._rodas5p_scalar_solve(f_bwd, j_bwd, ComplexF64(NaN, 0.0), 5.0, 1e-6, nothing;
+            reltol=1e-10, abstol=1e-10)[2] === :Unstable
+        @test _SLAYER_MOD._rodas5p_scalar_solve(f_bwd, j_bwd, ComplexF64(1.0, 0.0), 5.0, 1e-6, nothing;
+            reltol=1e-10, abstol=1e-10, dt=NaN)[2] === :DtNaN
+        @test _SLAYER_MOD._rodas5p_scalar_solve(f_bwd, j_bwd, ComplexF64(1.0, 0.0), 5.0, 1e-6, nothing;
+            reltol=1e-10, abstol=1e-10, dt=0.1)[2] === :DtLessThanMin
+        @test _SLAYER_MOD._rodas5p_scalar_solve(f_bwd, j_bwd, ComplexF64(1.0, 0.0), 5.0, 1e-6, nothing;
+            reltol=1e-10, abstol=1e-10, dt=-0.5, dtmin=0.5)[2] === :DtLessThanMin
+        @test _SLAYER_MOD._rodas5p_scalar_solve(f_bwd, j_bwd, ComplexF64(1.0, 0.0), 2.0, 2.0, nothing;
+            reltol=1e-10, abstol=1e-10) == (ComplexF64(1.0, 0.0), :Success)
+        @test _SLAYER_MOD._rodas5p_scalar_solve((u, _, t) -> ComplexF64(NaN, NaN), j_bwd, ComplexF64(1.0, 0.0), 5.0, 1e-6, nothing;
+            reltol=1e-10, abstol=1e-10)[2] === :Unstable
+
+        # Zero-allocation check on the scalar Rodas5P kernel.
+        function _measure_rodas5p_alloc(solve_fn::F1, rhs_fn::F2, jac_fn::F3,
+            u0::ComplexF64, t0::Float64, tf::Float64, c) where {F1,F2,F3}
+            solve_fn(rhs_fn, jac_fn, u0, t0, tf, c; reltol=1e-10, abstol=1e-10, maxiters=50_000)
+            return @allocated solve_fn(rhs_fn, jac_fn, u0, t0, tf, c; reltol=1e-10, abstol=1e-10, maxiters=50_000)
+        end
+        g_alloc = ComplexF64(imag(Q_test), -real(Q_test))
+        p_st, W_b, _ = _SLAYER_MOD._riccati_f_initial(p_large, g_alloc; p_floor=6.0)
+        rc_alloc = _SLAYER_MOD._build_riccati_consts(p_large, g_alloc)
+        @test _measure_rodas5p_alloc(_SLAYER_MOD._rodas5p_scalar_solve, _SLAYER_MOD._riccati_f_rhs,
+            _SLAYER_MOD._riccati_f_jac, ComplexF64(W_b), Float64(p_st), 1e-6, rc_alloc) == 0
+
+        # Differential parity vs OrdinaryDiffEqRosenbrock.Rodas5P(; autodiff=false) when test extra is available.
+        if _HAS_ODE_ROSENBROCK_SLAYER
+            alg_ref = OrdinaryDiffEqRosenbrock.Rodas5P(; autodiff=false)
+            for p_cur in (p_large, p_small)
+                d_got = riccati_del_s(p_cur)
+                d_ref = riccati_del_s(p_cur; solver=alg_ref)
+                @test abs(d_got - d_ref) / max(abs(d_ref), 1e-15) < 1e-11
+                for Q in (-1.0 + 0.2im, 0.0 + 0.1im, 0.5 + 0.2im, 1.2 - 0.15im)
+                    r_got = layer_response(m, p_cur, Q).tearing
+                    r_ref = layer_response(m, p_cur, Q; solver=alg_ref).tearing
+                    @test isfinite(r_got) == isfinite(r_ref)
+                    if isfinite(r_ref)
+                        @test abs(r_got - r_ref) / max(abs(r_ref), 1e-15) < 1e-11
+                    end
+                end
+            end
+        else
+            loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
+            @test !("OrdinaryDiffEqRosenbrock" in loaded)
+        end
     end
 end

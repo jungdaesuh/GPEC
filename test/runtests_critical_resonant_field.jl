@@ -23,6 +23,18 @@ const _VRI_P = 4.0
 _vri(Q, Q_e, Q_i) = 2.104 * (im * (Q - Q_i))^(1 / 6) * (im * (Q - Q_e))^(5 / 6) * _VRI_P^(1 / 6)
 InnerLayer.layer_response(::_VRiStub, p, Q::Number) = (; tearing=_vri(-real(Q), p.Q_e, p.Q_i))
 
+# Mock a broad shoulder whose coarse maximum can move under integration refinement.
+struct _RefinedFoldLayer <: InnerLayerModel
+    outcome::Symbol
+end
+function InnerLayer.layer_response(model::_RefinedFoldLayer, p, Q::Number; reltol, abstol)
+    q = -real(Q)
+    model.outcome == :gap && q == 4 && return (; tearing=ComplexF64(NaN, NaN))
+    target = model.outcome == :disagree && reltol == 1e-12 ? 4 : 5
+    value = 10.0 - 0.001 * (q - target)^2
+    return (; tearing=im * value / (2 * (10.0 - q)) - 1e-2)
+end
+
 @testset "CriticalResonantField: torque balance" begin
     using GeneralizedPerturbedEquilibrium
     using GeneralizedPerturbedEquilibrium.InnerLayer
@@ -40,6 +52,44 @@ InnerLayer.layer_response(::_VRiStub, p, Q::Number) = (; tearing=_vri(-real(Q), 
         delta_n=885.0, rs=0.453, R0=1.74, bt=2.0, sval_r=1.09, eta=1.22e-8,
         d_beta=3.6e-3, m=2, n=n, ising=ising)
     model = SLAYERModel()
+
+    @testset "Competing torque maxima on the same grid" begin
+        crf = Tearing.CriticalResonantField
+        qs = collect(1.0:7.0)
+        coarse = [5.0, 9.992, 10.0, 9.996, 9.999, 9.993, 5.0]
+        layers = fill(1.0im, 7)
+        for order in (identity, reverse)
+            grid = order(qs)
+            values = order(coarse)
+            peak = crf._first_fold(grid, values, layers, 10.0, 0.0, 0.01)
+            @test grid[peak] == 3.0
+            @test crf._competing_peak_interval(grid, values, layers, 10.0, 0.0, 0.01, peak) == 2:6
+            for outcome in (:agree, :disagree, :gap)
+                tb = TorqueBalance(_RefinedFoldLayer(outcome), _mk(), 10.0, 1.0, 1.0, 1.0, 0.01)
+                bal = copy(values)
+                deltas = copy(layers)
+                if outcome != :agree
+                    warning = outcome == :gap ? r"refined layer left" : r"competing torque peaks"
+                    idx = @test_logs (:warn, warning) crf._resolve_competing_peaks!(tb, grid, bal, deltas, 10.0, 0.0, peak)
+                    @test idx == 0
+                    @test bal == values && deltas == layers
+                else
+                    idx = crf._resolve_competing_peaks!(tb, grid, bal, deltas, 10.0, 0.0, peak)
+                    @test grid[idx] == 5.0
+                    @test idx == crf._first_fold(grid, bal, deltas, 10.0, 0.0, 0.01)
+                    @test all(i -> bal[i] == crf._balance_from_delta(tb, grid[i], deltas[i]), 2:6)
+                    @test bal[[1, 7]] == values[[1, 7]] && deltas[[1, 7]] == layers[[1, 7]]
+                end
+            end
+        end
+        for gap in (0.0im, ComplexF64(NaN, NaN))
+            separated = copy(layers)
+            separated[4] = gap
+            @test isempty(crf._competing_peak_interval(qs, coarse, separated, 10.0, 0.0, 0.01, 3))
+        end
+        @test isempty(crf._competing_peak_interval(qs, coarse, layers, 4.0, 0.0, 0.01, 3))
+        @test isempty(crf._competing_peak_interval(qs, [5.0, 9.992, 10.0, 9.996, 9.995, 9.993, 5.0], layers, 10.0, 0.0, 0.01, 3))
+    end
 
     @testset "Cole axis: branch lies between Q_e and Q0" begin
         p = _mk()

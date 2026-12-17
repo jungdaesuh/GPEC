@@ -227,29 +227,42 @@ function _stop_on_stale_stored_deck(check, h5path, remedy)
     return nothing
 end
 
+# Where a side file goes and what the rebuilt deck stores for it: relative to `output_dir` normally, or
+# an absolute path inside `side_file_dir` for an in-memory replay. An absolute path keeps `_deck_paths`
+# from rebasing the value, so even an absolute `--output-name` cannot write outside `side_file_dir`.
+function _replay_side_target(output_dir::AbstractString, side_file_dir::Union{Nothing,AbstractString},
+    output_name::AbstractString, suffix::AbstractString)
+    if side_file_dir === nothing
+        name = _rerun_side_file(output_name, suffix)
+        return joinpath(output_dir, name), name
+    end
+    dest = abspath(joinpath(side_file_dir, _rerun_side_file(basename(output_name), suffix)))
+    return dest, dest
+end
+
 # Point the stored deck's kinetic_file and file wall at copies written from the source snapshot. A deck that names
 # either without its snapshot comes from an older GPEC and cannot be replayed faithfully.
-function _replay_input_files!(inputs, source_h5, output_dir, output_name, has_kinetic::Bool, wall_raw, remedy)
+function _replay_input_files!(inputs, source_h5, output_dir, side_file_dir, output_name, has_kinetic::Bool, wall_raw, remedy)
     equil = inputs["Equilibrium"]
     if has_kinetic
-        kinetic_file = _rerun_side_file(output_name, _RERUN_SIDE_FILES.kinetic)
-        Equilibrium.write_kinetic_h5(joinpath(output_dir, kinetic_file), h5open(f -> Equilibrium._read_kinetic_group(f[_RECORDED_KINETIC], source_h5), source_h5))
-        equil["kinetic_file"], equil["kinetic_group"] = kinetic_file, "/"
+        dest, deck_val = _replay_side_target(output_dir, side_file_dir, output_name, _RERUN_SIDE_FILES.kinetic)
+        Equilibrium.write_kinetic_h5(dest, h5open(f -> Equilibrium._read_kinetic_group(f[_RECORDED_KINETIC], source_h5), source_h5))
+        equil["kinetic_file"], equil["kinetic_group"] = deck_val, "/"
     elseif !isempty(get(equil, "kinetic_file", ""))
         error("$source_h5 cannot be replayed: its deck names a kinetic_file but the file records no $_RECORDED_KINETIC.$remedy")
     end
     wall = get(inputs, "Wall", nothing)
     if wall !== nothing && get(wall, "shape", "") == "file"
         wall_raw === nothing && error("$source_h5 cannot be replayed: its deck names a wall file but the file records no $_RECORDED_WALL.$remedy")
-        wall_file = _rerun_side_file(output_name, _RERUN_SIDE_FILES.wall)
-        write(joinpath(output_dir, wall_file), wall_raw)
-        wall["file"] = wall_file
+        dest, deck_val = _replay_side_target(output_dir, side_file_dir, output_name, _RERUN_SIDE_FILES.wall)
+        write(dest, wall_raw)
+        wall["file"] = deck_val
     end
     return inputs
 end
 
 """
-    build_inputs_from_h5(args::Vector{String})
+    build_inputs_from_h5(args::Vector{String}; side_file_dir::Union{Nothing,String}=nothing)
         -> (inputs, eq_config, additional_input, output_dir, current_git, preloaded_coils)
 
 Rerun input builder for `main_from_inputs`: parse the rerun CLI flags, read the snapshot out of the source
@@ -262,8 +275,13 @@ and normalizes it against its own equilibrium exactly as a deck run reads its fi
 tolerance file is written as `<stem>_tolerances.toml` and `[ErrorFields] tolerance_file` points at it.
 The recorded kinetic profiles and file wall are written as `<stem>_kinetic.h5` and `<stem>_wall.dat` the same
 way, so a replay never reads the files the source run named.
+
+`side_file_dir` redirects those temporary side files there and records each by its absolute path in the
+rebuilt deck, so an in-memory replay (`write_output=false`) never creates or writes to the requested output
+directory. The returned path remains `output_dir`, so relative overrides (`../forcing.dat`, etc.) and the
+equilibrium config still resolve against it.
 """
-function build_inputs_from_h5(args::Vector{String})
+function build_inputs_from_h5(args::Vector{String}; side_file_dir::Union{Nothing,String}=nothing)
     cli = parse_rerun_cli(args)
     source_h5 = cli.source_h5
     isfile(source_h5) || error("Source HDF5 not found: $source_h5")
@@ -304,7 +322,10 @@ function build_inputs_from_h5(args::Vector{String})
     end
 
     output_dir, output_name = resolve_rerun_output_path(source_h5, cli.output_dir, cli.output_name)
-    isdir(output_dir) || mkpath(output_dir)
+    # An in-memory replay keeps every temporary side file in `side_file_dir` and never creates `output_dir`.
+    if side_file_dir === nothing
+        isdir(output_dir) || mkpath(output_dir)
+    end
 
     # Parse TOML blob, replay the frozen forcing file, then fold in overrides: file overrides
     # first, then CLI flags, so an overridden [ForcingTerms] still wins.
@@ -313,19 +334,19 @@ function build_inputs_from_h5(args::Vector{String})
     remedy = _replay_remedy(source_h5, source_git)
     _stop_on_stale_stored_deck(() -> _stop_on_deprecated_deck_keys(inputs), source_h5, remedy)
     if forcing_snapshot !== nothing
-        forcing_file = _rerun_side_file(output_name, _RERUN_SIDE_FILES.forcing)
+        dest, deck_val = _replay_side_target(output_dir, side_file_dir, output_name, _RERUN_SIDE_FILES.forcing)
         modes, normalization = forcing_snapshot
-        h5open(f -> ForcingTerms.save_forcing_to_h5(modes, f; normalization), joinpath(output_dir, forcing_file), "w")
+        h5open(f -> ForcingTerms.save_forcing_to_h5(modes, f; normalization), dest, "w")
         ft = get!(inputs, "ForcingTerms", Dict{String,Any}())
-        ft["forcing_data_file"] = forcing_file
+        ft["forcing_data_file"] = deck_val
         ft["forcing_data_format"] = "hdf5"
     end
     if tolerance_raw !== nothing && haskey(inputs, "ErrorFields")
-        tolerance_file = _rerun_side_file(output_name, _RERUN_SIDE_FILES.tolerances)
-        write(joinpath(output_dir, tolerance_file), tolerance_raw)
-        inputs["ErrorFields"]["tolerance_file"] = tolerance_file
+        dest, deck_val = _replay_side_target(output_dir, side_file_dir, output_name, _RERUN_SIDE_FILES.tolerances)
+        write(dest, tolerance_raw)
+        inputs["ErrorFields"]["tolerance_file"] = deck_val
     end
-    _replay_input_files!(inputs, source_h5, output_dir, output_name, has_kinetic, wall_raw, remedy)
+    _replay_input_files!(inputs, source_h5, output_dir, side_file_dir, output_name, has_kinetic, wall_raw, remedy)
     if cli.override_file !== nothing
         isfile(cli.override_file) || error("Override file not found: $(cli.override_file)")
         file_overrides = TOML.parsefile(cli.override_file)

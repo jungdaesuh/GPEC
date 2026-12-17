@@ -171,6 +171,54 @@ function fitted_threshold(sc::ThresholdScaling, scen::ScenarioParameters)
     return _threshold(sc, scen, sc.alpha_c[1], sc.alpha_n[1], sc.alpha_b[1], sc.alpha_r[1], sc.alpha_beta[1], sc.alpha_ip[1])
 end
 
+@inline _draw_normal(rng::AbstractRNG) = randn(rng)
+@inline _draw_flat(rng::AbstractRNG) = 2 * rand(rng) - 1
+@inline function _draw_normal_truncated(rng::AbstractRNG)
+    x = randn(rng)
+    while abs(x) > 1.5
+        x = randn(rng)
+    end
+    return x
+end
+
+# Typed kernel evaluating `exp(μ + Σ s_k z_k)` while preserving the exact per-sample RNG draw
+# count and order (5 draws when `!with_ip`, 6 when `with_ip`).
+function _fill_threshold_samples!(
+    out::Vector{Float64},
+    rng::AbstractRNG,
+    draw_fn::F,
+    mu::Float64,
+    s_c::Float64,
+    s_n::Float64,
+    s_b::Float64,
+    s_r::Float64,
+    s_beta::Float64,
+    s_ip::Float64,
+    with_ip::Bool
+) where {F}
+    if with_ip
+        @inbounds for i in eachindex(out)
+            z1 = draw_fn(rng)
+            z2 = draw_fn(rng)
+            z3 = draw_fn(rng)
+            z4 = draw_fn(rng)
+            z5 = draw_fn(rng)
+            z6 = draw_fn(rng)
+            out[i] = exp(muladd(s_ip, z6, muladd(s_beta, z5, muladd(s_r, z4, muladd(s_b, z3, muladd(s_n, z2, muladd(s_c, z1, mu)))))))
+        end
+    else
+        @inbounds for i in eachindex(out)
+            z1 = draw_fn(rng)
+            z2 = draw_fn(rng)
+            z3 = draw_fn(rng)
+            z4 = draw_fn(rng)
+            z5 = draw_fn(rng)
+            out[i] = exp(muladd(s_beta, z5, muladd(s_r, z4, muladd(s_b, z3, muladd(s_n, z2, muladd(s_c, z1, mu))))))
+        end
+    end
+    return out
+end
+
 """
     threshold_samples(rng, sc, scen; nsample=1_000_000, dist="normal") -> Vector{Float64}
 
@@ -180,29 +228,37 @@ the standard error), `"flat"` (uniform within one standard error), or `"normal_t
 have one, so the other fits' sample streams do not depend on it.
 """
 function threshold_samples(rng::AbstractRNG, sc::ThresholdScaling, scen::ScenarioParameters; nsample::Int=1_000_000, dist::AbstractString="normal")
-    draw = if dist == "normal"
-        () -> randn(rng)
-    elseif dist == "flat"
-        () -> 2 * rand(rng) - 1
-    elseif dist == "normal_truncated"
-        () -> begin
-            x = randn(rng)
-            while abs(x) > 1.5
-                x = randn(rng)
-            end
-            x
-        end
-    else
+    dist in ("normal", "flat", "normal_truncated") ||
         throw(ArgumentError("dist must be \"normal\", \"flat\", or \"normal_truncated\" (got \"$dist\")"))
-    end
     _check_current(sc, scen)
     with_ip = _has_current_term(sc)
+
+    # Precompute log terms once. `scen.i_p` is NaN for scenarios without a current (valid for the
+    # 2020 fits, whose `alpha_ip == (0, 0)`), so this single guard keeps `0 * log(NaN)` out of `mu`.
+    log_10 = log(10.0)
+    log_ne = log(scen.n_e)
+    log_bt = log(scen.b_t0)
+    log_r0 = log(scen.r_0)
+    bl_ratio = scen.beta_n / scen.l_i
+    log_bl = (bl_ratio > 0 && isfinite(bl_ratio)) ? log(bl_ratio) : (log(scen.beta_n) - log(scen.l_i))
+    log_ip = with_ip ? log(scen.i_p) : 0.0
+
+    mu = sc.alpha_c[1] * log_10 + sc.alpha_n[1] * log_ne + sc.alpha_b[1] * log_bt +
+         sc.alpha_r[1] * log_r0 + sc.alpha_beta[1] * log_bl + sc.alpha_ip[1] * log_ip
+    s_c = sc.alpha_c[2] * log_10
+    s_n = sc.alpha_n[2] * log_ne
+    s_b = sc.alpha_b[2] * log_bt
+    s_r = sc.alpha_r[2] * log_r0
+    s_beta = sc.alpha_beta[2] * log_bl
+    s_ip = sc.alpha_ip[2] * log_ip
+
     out = Vector{Float64}(undef, nsample)
-    for i in 1:nsample
-        αc, αn, αb = sc.alpha_c[1] + sc.alpha_c[2] * draw(), sc.alpha_n[1] + sc.alpha_n[2] * draw(), sc.alpha_b[1] + sc.alpha_b[2] * draw()
-        αr, αβ = sc.alpha_r[1] + sc.alpha_r[2] * draw(), sc.alpha_beta[1] + sc.alpha_beta[2] * draw()
-        αI = with_ip ? sc.alpha_ip[1] + sc.alpha_ip[2] * draw() : 0.0
-        out[i] = _threshold(sc, scen, αc, αn, αb, αr, αβ, αI)
+    if dist == "normal"
+        _fill_threshold_samples!(out, rng, _draw_normal, mu, s_c, s_n, s_b, s_r, s_beta, s_ip, with_ip)
+    elseif dist == "flat"
+        _fill_threshold_samples!(out, rng, _draw_flat, mu, s_c, s_n, s_b, s_r, s_beta, s_ip, with_ip)
+    else
+        _fill_threshold_samples!(out, rng, _draw_normal_truncated, mu, s_c, s_n, s_b, s_r, s_beta, s_ip, with_ip)
     end
     return out
 end

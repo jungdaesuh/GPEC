@@ -100,8 +100,14 @@ Analytic equilibria take their parameters from a config object, with the `eq_typ
 
 ```julia
 eq = PlasmaEquilibrium(Equilibrium.SolovevConfig(; elongation=1.5); mpsi=0)
+using IMASdd
 eq = PlasmaEquilibrium(dd; imas_cocos=11)
 ```
+
+`IMASdd` is an optional package extension: `using IMASdd` activates `GPECIMASddExt`, which adds the
+`PlasmaEquilibrium(::IMASdd.dd)` and `run_input(::EquilibriumConfig, ::IMASdd.dd)` methods and lets `main` accept
+`dd=...`. Without it, `main`/`PlasmaEquilibrium` raise an error naming `using IMASdd`; file-based and analytic
+equilibria never load it.
 
 Every equilibrium remembers its source, so with `mpsi=0` `solve` re-forms it on the refined two-pass grid the deck uses; `Equilibrium.reform(eq, psi_nodes)` re-forms it on any grid.
 The `kinetic_file` (and, for HDF5, `kinetic_group`) keyword reads the kinetic profiles once into `equil.kinetic`, from which every kinetic stage derives its view; [`Equilibrium.attach_kinetic_profiles!`](@ref) attaches a file or an in-memory `KineticProfileData` to an equilibrium built without one.
@@ -173,6 +179,7 @@ ls.ballooning_psi, ls.alpha, ls.alpha_critical        # the ballooning boundary,
 
 ```@docs
 GeneralizedPerturbedEquilibrium.ForceBalanceProblem
+GeneralizedPerturbedEquilibrium.refine_equilibrium
 GeneralizedPerturbedEquilibrium.solve
 GeneralizedPerturbedEquilibrium.kinetic_matrices
 GeneralizedPerturbedEquilibrium.perturbed_equilibrium
@@ -187,4 +194,12 @@ applies, is documented with the [Perturbed Equilibrium](perturbed_equilibrium.md
 ```@autodocs
 Modules = [GeneralizedPerturbedEquilibrium.ForceFreeStates]
 Pages = ["Integrators.jl"]
+```
+
+## Batch runner
+
+Persistent multi-process batch driver for independent multi-`n` equilibrium sweeps; see `scripts/run_batch.jl` for the CLI wrapper.
+
+```@autodocs
+Modules = [GeneralizedPerturbedEquilibrium.BatchRunner]
 ```

@@ -4,9 +4,8 @@ using LinearAlgebra
 using LinearAlgebra.LAPACK
 using TOML
 using FFTW
-using OrdinaryDiffEq
+using OrdinaryDiffEqVerner
 using HDF5
-using JLD2
 using FastInterpolations
 using AdaptiveArrayPools
 using Roots
@@ -22,7 +21,10 @@ import ..Vacuum
 import ..InnerLayer
 using Printf
 using DoubleFloats
-import StaticArrays: @MMatrix
+import StaticArrays: @MMatrix, SVector
+
+# Public scripting helper for sharing one two-pass auto grid across toroidal modes.
+export refine_equilibrium
 
 # Types with cross-subsystem consumers, loaded before the code that dispatches on them
 include("Surfaces/Types.jl")
@@ -76,7 +78,7 @@ include("Run.jl")
 include("ForceBalance.jl")
 
 # Small tolerance and root-finder iteration cap used throughout ForceFreeStates
-global eps = 1e-10
-global itmax = 50
+const eps = 1e-10
+const itmax = 50
 
 end
