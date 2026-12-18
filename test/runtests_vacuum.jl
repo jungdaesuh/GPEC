@@ -603,11 +603,22 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
             @test haskey(VAC._PN_CACHE, VAC.MAX_PN_CACHE_ENTRIES + 4)
         end
 
-        @testset "Slim PnQuadEntry and portable _pn_pair_2007 accuracy" begin
+        @testset "Slim PnQuadEntry and AVX-512 / portable _pn_pair_2007 accuracy" begin
             # Verify dead sinh/cosh/sinhp/coshp fields are removed (1,024 B saved).
             @test sizeof(Vacuum.PnQuadEntry) == 1040
             fnames = fieldnames(Vacuum.PnQuadEntry)
             @test !(:sinh in fnames) && !(:cosh in fnames) && !(:sinhp in fnames) && !(:coshp in fnames)
+
+            # Target-feature gate covers native, AVX-512 targets, non-AVX-512 targets, and multi-target specs.
+            @test Vacuum._target_supports_avx512f("native")
+            @test Vacuum._target_supports_avx512f("znver5")
+            @test Vacuum._target_supports_avx512f("skylake-avx512")
+            @test Vacuum._target_supports_avx512f("generic,+avx512f,+fma")
+            @test !Vacuum._target_supports_avx512f("generic")
+            @test !Vacuum._target_supports_avx512f("haswell")
+            @test !Vacuum._target_supports_avx512f("generic;znver5")
+            @test !Vacuum._target_supports_avx512f("znver5,-avx512f")
+            @test !Vacuum._target_supports_avx512f("generic,+avx512f")
 
             # 50-digit mpmath reference values of the Chance 2007 quadrature/recurrence across s in [1+1e-14, 1e6],
             # explicitly verifying < 1e-15 at cancellation-critical s = 1 + 1e-12 and s = 1 + 1e-8.
@@ -636,6 +647,42 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
                 @test abs(p0_p - p0_ref) / abs(p0_ref) < 1e-15
                 @test abs(pn_p - pn_ref) / abs(pn_ref) < 1e-15
                 @test abs(pnp1_p - pnp1_ref) / abs(pnp1_ref) < 1e-15
+
+                if Vacuum._use_avx512f()
+                    p0_a, p1_a, pn_a, pnp1_a = Vacuum._pn_pair_2007(s, n, pn_cache, Vacuum._AVX512Backend())
+                    @test abs(p0_a - p0_ref) / abs(p0_ref) < 1e-15
+                    @test abs(pn_a - pn_ref) / abs(pn_ref) < 1e-15
+                    @test abs(pnp1_a - pnp1_ref) / abs(pnp1_ref) < 1e-15
+                    @test abs(pn_a - pn_p) / abs(pn_p) < 1e-15
+                    @test abs(pnp1_a - pnp1_p) / abs(pnp1_p) < 1e-15
+                    @test isfinite(p1_a)
+                end
+            end
+
+            # Cross-check AVX-512 backend and 8-lane source batching against portable scalar across full s range and n.
+            if Vacuum._use_avx512f()
+                s_samples = [
+                    1.0 + 1e-14, 1.0 + 1e-12, 1.0 + 1e-10, 1.0 + 1e-8, 1.0 + 1e-6, 1.0 + 1e-4, 1.0 + 1e-2, 1.05,
+                    1.06, 1.07, 1.1, 1.5, 2.0, 4.9, 5.1, 5.5,
+                    10.0, 25.0, 1e2, 1e3, 1e4, 1e5, 5e5, 1e6
+                ]
+                for n in (1, 2, 3, 5)
+                    pn_cache = Vacuum.get_pn_quad_cache(n)
+                    for i0 in 1:8:length(s_samples)
+                        sv = ntuple(k -> VecElement(s_samples[i0+k-1]), Val(8))
+                        v0, v1, vn, vp = Vacuum._pn_pair_2007_vec8(sv, n, pn_cache)
+                        for k in 1:8
+                            sk = s_samples[i0+k-1]
+                            r0, r1, rn, rp = Vacuum._pn_pair_2007(sk, n, pn_cache, Vacuum._PortableBackend())
+                            @test abs(v0[k].value - r0) / max(abs(r0), 1e-300) < 1e-15
+                            # Allow 5e-14 across LLVM versions (Julia 1.11 scalar FMA contraction reaches 1.2e-14).
+                            p1_tol = (n == 1 || sk >= 1.05) ? 5e-14 : 1e-15 / (sk - 1.0)
+                            @test abs(v1[k].value - r1) / max(abs(r1), 1e-300) < p1_tol
+                            @test abs(vn[k].value - rn) / max(abs(rn), 1e-300) < 1e-15
+                            @test abs(vp[k].value - rp) / max(abs(rp), 1e-300) < 1e-15
+                        end
+                    end
+                end
             end
         end
 
@@ -821,11 +868,28 @@ using GeneralizedPerturbedEquilibrium.Vacuum: ConformalWall, EllipticalWall, Dee
                 return Float64(total + 2)   # plasma–plasma double-layer residue
             end
 
+            old_avx = Vacuum._RUNTIME_AVX512F[]
+            G_avx = zeros(mtheta, mtheta)
             G_scalar = zeros(mtheta, mtheta)
             S_tmp = zeros(mtheta, mtheta)
-            Vacuum.compute_2D_kernel_matrices!(G_scalar, S_tmp, surf, surf, 2; threaded=false)
+            try
+                Vacuum._RUNTIME_AVX512F[] = true
+                avx_before = Vacuum._AVX_PAIR_RANGES[]
+                Vacuum.compute_2D_kernel_matrices!(G_avx, S_tmp, surf, surf, 2; threaded=false)
+                if Vacuum._COMPILE_AVX512F
+                    @test Vacuum._use_avx512f()
+                    @test Vacuum._AVX_PAIR_RANGES[] > avx_before   # vector ranges actually ran
+                end
+                Vacuum._RUNTIME_AVX512F[] = false
+                Vacuum.compute_2D_kernel_matrices!(G_scalar, S_tmp, surf, surf, 2; threaded=false)
+            finally
+                Vacuum._RUNTIME_AVX512F[] = old_avx
+            end
+
+            @test maximum(abs.(diag(G_avx) .- diag(G_scalar))) <= 1.0e-15
+            @test norm(G_avx - G_scalar) / norm(G_scalar) <= 2.0e-15
             for j in (1, mtheta ÷ 2, mtheta ÷ 2 + 1, mtheta)
-                @test abs(G_scalar[j, j] - diag_oracle(j, 2)) <= 2.0e-15
+                @test abs(G_avx[j, j] - diag_oracle(j, 2)) <= 2.0e-15
             end
 
             # Parity self-surface and cross-surface compensated diagonals vs general path and BigFloat oracle.
