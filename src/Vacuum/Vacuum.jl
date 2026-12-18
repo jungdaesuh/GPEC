@@ -23,6 +23,7 @@ export compute_vacuum_response, compute_vacuum_response!
 export extract_plasma_surface_at_psi
 export PlasmaGeometry
 
+__init__() = (_RUNTIME_AVX512F[] = _detect_avx512f())
 
 # Relative anti-Hermitian residual above which we warn that the vacuum grid should be refined.
 const _HERMITICITY_WARN_TOL = 1e-4

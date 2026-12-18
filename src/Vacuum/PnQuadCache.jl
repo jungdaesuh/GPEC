@@ -15,6 +15,7 @@ const (_PN_TG02, _PN_WANUMR) = let
     (tg02, wanumr)
 end
 
+const _PN_WANUMR_VEC8 = ntuple(b -> ntuple(k -> VecElement(_PN_WANUMR[8*(b-1)+k]), Val(8)), Val(4))
 
 # ── Per-n sinh/cosh cache ────────────────────────────────────────────────────
 
