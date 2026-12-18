@@ -133,7 +133,41 @@ function resolve_psihigh!(raw_profile::DirectRunInput)
 end
 
 """
-    resample_contour_to_theta_grid!(R_out, Z_out, curve, ro, zo, theta_grid)
+    _ContourResampleScratch
+
+Per-worker scratch buffers for [`resample_contour_to_theta_grid!`](@ref). Checked out from a
+lock-guarded pool in threaded loops so migrating tasks never alias buffers.
+"""
+struct _ContourResampleScratch
+    η_buf::Vector{Float64}
+    logρ_buf::Vector{Float64}
+    idx::Vector{Int}
+    sort_scratch::Vector{Int}
+    η_ext::Vector{Float64}
+    logρ_ext::Vector{Float64}
+    hint::Base.RefValue{Int}
+end
+
+_ContourResampleScratch() = _ContourResampleScratch(
+    Float64[], Float64[], Int[], Int[], Float64[], Float64[], Ref(1)
+)
+
+function _checkout_resample_scratch!(pool::Vector{_ContourResampleScratch}, pool_lock::ReentrantLock)::_ContourResampleScratch
+    scratch = lock(pool_lock) do
+        isempty(pool) ? nothing : pop!(pool)
+    end
+    return scratch === nothing ? _ContourResampleScratch() : scratch
+end
+
+function _checkin_resample_scratch!(pool::Vector{_ContourResampleScratch}, pool_lock::ReentrantLock, scratch::_ContourResampleScratch)
+    lock(pool_lock) do
+        push!(pool, scratch)
+    end
+    return nothing
+end
+
+"""
+    resample_contour_to_theta_grid!(R_out, Z_out, curve, ro, zo, theta_grid[, scratch])
 
 Resample a Contour.jl curve onto the geometric-angle grid `theta_grid` (in turns), writing into `R_out` and `Z_out`.
 Fits a periodic cubic spline to log ρ(η) about the axis (ro, zo), so the resampled radius stays positive and the
@@ -141,7 +175,8 @@ curve cannot self-intersect, which keeps it robust near x-points where R(η), Z(
 """
 function resample_contour_to_theta_grid!(
     R_out::AbstractVector{Float64}, Z_out::AbstractVector{Float64},
-    curve, ro::Float64, zo::Float64, theta_grid::AbstractVector{Float64}
+    curve, ro::Float64, zo::Float64, theta_grid::AbstractVector{Float64},
+    scratch::_ContourResampleScratch=_ContourResampleScratch()
 )
     verts = Ctr.vertices(curve)
     nv = length(verts)
@@ -156,38 +191,44 @@ function resample_contour_to_theta_grid!(
     end
 
     # Compute geometric angle η and log-radius logρ in one pass
-    η_buf = Vector{Float64}(undef, nv)
-    logρ_buf = Vector{Float64}(undef, nv)
+    η_buf = resize!(scratch.η_buf, nv)
+    logρ_buf = resize!(scratch.logρ_buf, nv)
+    idx = resize!(scratch.idx, nv)
+    sort_scratch = resize!(scratch.sort_scratch, nv)
     @inbounds for i in 1:nv
         r, z = verts[i]
         η_buf[i] = mod(atan(z - zo, r - ro), 2π)
         logρ_buf[i] = log(sqrt((r - ro)^2 + (z - zo)^2))
     end
 
-    idx = sortperm(η_buf)
+    sortperm!(idx, η_buf; scratch=sort_scratch)
 
     # Build extended (nv+1) sorted arrays with periodic wrap appended
     n_ext = nv + 1
-    η_ext = Vector{Float64}(undef, n_ext)
-    logρ_ext = Vector{Float64}(undef, n_ext)
+    η_ext = resize!(scratch.η_ext, n_ext)
+    logρ_ext = resize!(scratch.logρ_ext, n_ext)
     @inbounds for i in 1:nv
         k = idx[i]
         η_ext[i] = η_buf[k]
         logρ_ext[i] = logρ_buf[k]
     end
-    η_ext[n_ext] = η_ext[1] + 2π
-    logρ_ext[n_ext] = logρ_ext[1]
+    @inbounds begin
+        η_ext[n_ext] = η_ext[1] + 2π
+        logρ_ext[n_ext] = logρ_ext[1]
+    end
 
     logρ_spl = cubic_interp(η_ext, logρ_ext; bc=PeriodicBC())
 
     # theta_grid is in turns [0, 1]; sample at 2π*θ radians and convert polar → Cartesian.
     # Monotonically increasing η → shared hint gives O(1) lookups per step.
-    hint = Ref(1)
+    hint = scratch.hint
+    hint[] = 1
     @inbounds for k in eachindex(theta_grid, R_out, Z_out)
         η = 2π * theta_grid[k]
         ρ = exp(logρ_spl(η; hint=hint))
-        R_out[k] = ro + ρ * cos(η)
-        Z_out[k] = zo + ρ * sin(η)
+        sin_η, cos_η = sincos(η)
+        R_out[k] = ro + ρ * cos_η
+        Z_out[k] = zo + ρ * sin_η
     end
 end
 
@@ -205,25 +246,41 @@ function classify_topology(raw_profile::DirectRunInput, psio::Float64;
     Z_grid = raw_profile.psi_in_ys
     nZ = length(Z_grid)
     mid_Z = nZ ÷ 2
-    hint = (Ref(1), Ref(1))
+    psi_in = raw_profile.psi_in
 
     min_ψ_lower = Inf
-    for jZ in 1:mid_Z
-        hint[1][] = 1  # reset R hint at start of each row; Z hint advances naturally
-        z = Z_grid[jZ]
-        for R in R_grid
-            ψ = raw_profile.psi_in((R, z); hint=hint)
-            min_ψ_lower = min(min_ψ_lower, ψ)
-        end
-    end
-
     min_ψ_upper = Inf
-    for jZ in (mid_Z+1):nZ
-        hint[1][] = 1
-        z = Z_grid[jZ]
-        for R in R_grid
-            ψ = raw_profile.psi_in((R, z); hint=hint)
-            min_ψ_upper = min(min_ψ_upper, ψ)
+    if psi_in.grids[1] == R_grid && psi_in.grids[2] == Z_grid
+        # Nodal ψ values sit directly in partials[1, :, :]; avoid re-interpolating at knots.
+        partials = psi_in.nodal_derivs.partials
+        nR = length(R_grid)
+        @inbounds for jZ in 1:mid_Z
+            for iR in 1:nR
+                min_ψ_lower = min(min_ψ_lower, partials[1, iR, jZ])
+            end
+        end
+        @inbounds for jZ in (mid_Z+1):nZ
+            for iR in 1:nR
+                min_ψ_upper = min(min_ψ_upper, partials[1, iR, jZ])
+            end
+        end
+    else
+        hint = (Ref(1), Ref(1))
+        for jZ in 1:mid_Z
+            hint[1][] = 1  # reset R hint at start of each row; Z hint advances naturally
+            z = Z_grid[jZ]
+            for R in R_grid
+                ψ = psi_in((R, z); hint=hint)
+                min_ψ_lower = min(min_ψ_lower, ψ)
+            end
+        end
+        for jZ in (mid_Z+1):nZ
+            hint[1][] = 1
+            z = Z_grid[jZ]
+            for R in R_grid
+                ψ = psi_in((R, z); hint=hint)
+                min_ψ_upper = min(min_ψ_upper, ψ)
+            end
         end
     end
 
@@ -488,16 +545,24 @@ function equilibrium_solver_by_inversion(
 
     @info "efit_by_inversion: a_low=$(@sprintf("%.1f", a_low*1000)) mm; grid=$(nr_fine)×$(nz_fine) β_r=$(@sprintf("%.2f", β_r)) β_z=$(@sprintf("%.2f", β_z)) (dR=$(@sprintf("%.2f", dR_axis*1000)) mm dZ=$(@sprintf("%.2f", dZ_axis*1000)) mm); zoom threshold ψ<$(@sprintf("%.4f", near_axis_threshold))"
 
-    # Evaluate ψ on the fine grid column by column in parallel; one hint pair per thread, reset at each column.
+    # Evaluate ψ on the fine grid column by column in parallel; each column owns its hint pair.
     ψ_fine = Matrix{Float64}(undef, nr_fine, nz_fine)
-    thread_hints = [(Ref(1), Ref(1)) for _ in 1:Threads.maxthreadid()]
-    Threads.@threads for j in 1:nz_fine
+    use_threads = Utilities._use_threads()
+    @inline function _eval_psi_fine_col!(j::Int)
         z = z_grid[j]
-        h = thread_hints[Threads.threadid()]
-        h[1][] = 1
-        h[2][] = 1
+        h = (Ref(1), Ref(1))
         @inbounds for i in 1:nr_fine
             ψ_fine[i, j] = raw_profile.psi_in((r_fine[i], z); hint=h)
+        end
+        return nothing
+    end
+    if use_threads && nz_fine >= 2
+        Threads.@threads :greedy for j in 1:nz_fine
+            _eval_psi_fine_col!(j)
+        end
+    else
+        for j in 1:nz_fine
+            _eval_psi_fine_col!(j)
         end
     end
 
@@ -511,14 +576,16 @@ function equilibrium_solver_by_inversion(
     # Trace surfaces in parallel (Ctr.contour has no global state).
     # surface_status: 0 = traced on the global grid, 1 = deferred to the zoomed pass, -1 = failed.
     surface_status = Vector{Int8}(undef, mpsi + 1)
+    resample_pool = _ContourResampleScratch[]
+    resample_lock = ReentrantLock()
 
-    Threads.@threads for ipsi in 1:(mpsi+1)
+    function _trace_global_surface!(ipsi::Int)
         psifac = psi_nodes[ipsi]
 
         # Surface too small for the global grid to resolve with n_min=10: defer to zoomed pass.
         if psifac <= near_axis_threshold
             surface_status[ipsi] = 1
-            continue
+            return nothing
         end
 
         ψ_target = psio * (1.0 - psifac)
@@ -527,14 +594,32 @@ function equilibrium_solver_by_inversion(
 
         if curve === nothing
             surface_status[ipsi] = -1
-            continue
+            return nothing
         end
 
-        resample_contour_to_theta_grid!(
-            @view(R_table[ipsi, :]), @view(Z_table[ipsi, :]),
-            curve, ro, zo, theta_grid
-        )
+        scratch = _checkout_resample_scratch!(resample_pool, resample_lock)
+        ok = false
+        try
+            resample_contour_to_theta_grid!(
+                @view(R_table[ipsi, :]), @view(Z_table[ipsi, :]),
+                curve, ro, zo, theta_grid, scratch
+            )
+            ok = true
+        finally
+            ok && _checkin_resample_scratch!(resample_pool, resample_lock, scratch)
+        end
         surface_status[ipsi] = 0
+        return nothing
+    end
+
+    if use_threads && mpsi >= 1
+        Threads.@threads :greedy for ipsi in 1:(mpsi+1)
+            _trace_global_surface!(ipsi)
+        end
+    else
+        for ipsi in 1:(mpsi+1)
+            _trace_global_surface!(ipsi)
+        end
     end
 
     # Report failures after the threaded pass
@@ -567,12 +652,12 @@ function equilibrium_solver_by_inversion(
 
         # Grid sizing: n_min_cells at (ro, zo) required for the SMALLEST surface (psilow).
         # sinh-center cell ≈ (4β/sinh(β)) · a_zoom / (n/2) → n ≥ 8β·a_zoom·n_min / (sinh(β)·a_low)
-        sinh_β_r = β_r_use > 1e-6 ? sinh(β_r_use) : 1.0
-        sinh_β_z = β_z_use > 1e-6 ? sinh(β_z_use) : 1.0
-        nr_zoom = max(200, ceil(Int, 8 * β_r_use * a_zoom_r * n_min_cells / (sinh_β_r * a_low)))
-        nz_zoom = max(200, ceil(Int, 8 * β_z_use * a_zoom_z * n_min_cells / (sinh_β_z * a_low)))
-        r_zoom_grid = make_stretched_r_grid(r_zoom_lo, r_zoom_hi, ro, nr_zoom, β_r_use)
-        z_zoom_grid = make_stretched_r_grid(z_zoom_lo, z_zoom_hi, zo, nz_zoom, β_z_use)
+        sinh_β_r = β_r > 1e-6 ? sinh(β_r) : 1.0
+        sinh_β_z = β_z > 1e-6 ? sinh(β_z) : 1.0
+        nr_zoom = max(200, ceil(Int, 8 * β_r * a_zoom_r * n_min_cells / (sinh_β_r * a_low)))
+        nz_zoom = max(200, ceil(Int, 8 * β_z * a_zoom_z * n_min_cells / (sinh_β_z * a_low)))
+        r_zoom_grid = make_stretched_r_grid(r_zoom_lo, r_zoom_hi, ro, nr_zoom, β_r)
+        z_zoom_grid = make_stretched_r_grid(z_zoom_lo, z_zoom_hi, zo, nz_zoom, β_z)
 
         iro_z = clamp(searchsortedfirst(r_zoom_grid, ro), 2, length(r_zoom_grid))
         izo_z = clamp(searchsortedfirst(z_zoom_grid, zo), 2, length(z_zoom_grid))
@@ -581,30 +666,56 @@ function equilibrium_solver_by_inversion(
         @info "efit_by_inversion: zoomed core grid $(nr_zoom)×$(nz_zoom) covering [ro±$(@sprintf("%.0f", a_zoom_r*1000)) mm, zo±$(@sprintf("%.0f", a_zoom_z*1000)) mm]; dR=$(@sprintf("%.2f", dR_zoom*1000)) mm, dZ=$(@sprintf("%.2f", dZ_zoom*1000)) mm (target ≤ $(@sprintf("%.2f", a_low/n_min_cells*1000)) mm); tracing $n_zoom_surfaces surfaces (threshold=$n_near_axis_fill + $zoom_extend_factor× overlap)"
 
         ψ_zoom = Matrix{Float64}(undef, nr_zoom, nz_zoom)
-        Threads.@threads for j in 1:nz_zoom
+        @inline function _eval_psi_zoom_col!(j::Int)
             z = z_zoom_grid[j]
-            h = thread_hints[Threads.threadid()]
-            h[1][] = 1
-            h[2][] = 1
+            h = (Ref(1), Ref(1))
             @inbounds for i in 1:nr_zoom
                 ψ_zoom[i, j] = raw_profile.psi_in((r_zoom_grid[i], z); hint=h)
             end
+            return nothing
+        end
+        if use_threads && nz_zoom >= 2
+            Threads.@threads :greedy for j in 1:nz_zoom
+                _eval_psi_zoom_col!(j)
+            end
+        else
+            for j in 1:nz_zoom
+                _eval_psi_zoom_col!(j)
+            end
         end
 
-        Threads.@threads for ipsi in 1:n_zoom_surfaces
+        function _trace_zoom_surface!(ipsi::Int)
             psifac = psi_nodes[ipsi]
             ψ_target = psio * (1.0 - psifac)
             cl_z = Ctr.contour(r_zoom_grid, z_zoom_grid, ψ_zoom, ψ_target)
             curve_z = select_plasma_contour(Ctr.lines(cl_z), ro, zo)
             if curve_z === nothing
                 surface_status[ipsi] = -1
-                continue
+                return nothing
             end
-            resample_contour_to_theta_grid!(
-                @view(R_table[ipsi, :]), @view(Z_table[ipsi, :]),
-                curve_z, ro, zo, theta_grid
-            )
+            scratch = _checkout_resample_scratch!(resample_pool, resample_lock)
+            ok = false
+            try
+                resample_contour_to_theta_grid!(
+                    @view(R_table[ipsi, :]), @view(Z_table[ipsi, :]),
+                    curve_z, ro, zo, theta_grid, scratch
+                )
+                ok = true
+            finally
+                ok && _checkin_resample_scratch!(resample_pool, resample_lock, scratch)
+            end
             surface_status[ipsi] = 0
+            return nothing
+        end
+
+        if use_threads && n_zoom_surfaces >= 2
+            Threads.@threads :greedy for ipsi in 1:n_zoom_surfaces
+                _trace_zoom_surface!(ipsi)
+            end
+        else
+            for ipsi in 1:n_zoom_surfaces
+                _trace_zoom_surface!(ipsi)
+            end
         end
 
         for ipsi in 1:n_zoom_surfaces
