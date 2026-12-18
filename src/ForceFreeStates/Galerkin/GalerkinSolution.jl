@@ -180,28 +180,106 @@ function gal_output_solution(ws::GalWorkspace, asymps::Vector{GalSingAsymp}, sin
     qhint = Ref(1)
     q = [profiles.q_spline(p; hint=qhint) for p in psi]
 
-    # --- evaluate (gal.f) ---
+    # --- evaluate (gal.f): grid points outer, solution columns inner ---
     ngrid = length(psi)
-    xi = zeros(ComplexF64, mpert, ngrid, ws.nsol)
-    xi_deriv = zeros(ComplexF64, mpert, ngrid, ws.nsol)
-    xi_cut = delta === nothing ? zeros(ComplexF64, 0, 0, 0) : zeros(ComplexF64, mpert, ngrid, ws.nsol)
-    for isol in 1:ws.nsol
-        iintvl = 0
-        icell = 1
-        for ip in 1:ngrid
-            issing[ip] && continue
-            sol, dsol, iintvl, icell = gal_get_solution(ws, asymps, sings, intr, psi[ip], iintvl, icell, isol)
-            @views xi[:, ip, isol] .= sol
-            @views xi_deriv[:, ip, isol] .= dsol
+    nsol = ws.nsol
+    xi = zeros(ComplexF64, mpert, ngrid, nsol)
+    xi_deriv = zeros(ComplexF64, mpert, ngrid, nsol)
+    xi_cut = delta === nothing ? zeros(ComplexF64, 0, 0, 0) : zeros(ComplexF64, mpert, ngrid, nsol)
+
+    # Per-point asymptotic buffers and per-cell edge cache (uaext/duaext depend only on the cell).
+    ua_buf = Array{ComplexF64,3}(undef, mpert, 2, 2)
+    dua_buf = Array{ComplexF64,3}(undef, mpert, 2, 2)
+    uacut_buf = Array{ComplexF64,3}(undef, mpert, 2, 2)
+    ext_ua = Array{ComplexF64,3}(undef, mpert, 2, 2)
+    ext_dua = Array{ComplexF64,3}(undef, mpert, 2, 2)
+    cache_iintvl = -1
+    cache_icell = -1
+
+    iintvl = 0
+    icell = 1
+    for ip in 1:ngrid
+        issing[ip] && continue
+        x = psi[ip]
+        iintvl, icell, cell = gal_locate_cell(ws, x, iintvl, icell)
+        pbt, qbt = hermite_basis(x, cell.x[1], cell.x[2])
+        swap = iintvl == msing && icell == ws.nx
+        pb = swap ? (pbt[1], pbt[2], pbt[4], pbt[3]) : pbt
+        qb = swap ? (qbt[1], qbt[2], qbt[4], qbt[3]) : qbt
+
+        nonres = cell.etype != GCT_NONE
+        if nonres
+            jsing = _cell_jsing(cell, iintvl)
+            asymp = asymps[jsing]
+            psi_s = sings[jsing].psifac
+            z = x - psi_s
+            if cell.extra == GAL_SIDE_LEFT
+                epb1, epb2 = pbt[3], pbt[4]
+                eqb1, eqb2 = qbt[3], qbt[4]
+                xext = cell.x[2]
+            else
+                epb1, epb2 = pbt[1], pbt[2]
+                eqb1, eqb2 = qbt[1], qbt[2]
+                xext = cell.x[1]
+            end
+            need_in = cell.etype == GCT_RES || cell.etype == GCT_EXT || cell.etype == GCT_EXT1
+            need_ext = cell.etype == GCT_EXT || cell.etype == GCT_EXT2
+            need_in && sing_get_ua_gal!(ua_buf, asymp, z)
+            need_in && sing_get_dua_gal!(dua_buf, asymp, z)
+            delta === nothing || sing_get_ua_gal_cut!(uacut_buf, asymp, z)
+            if need_ext && (iintvl != cache_iintvl || icell != cache_icell)
+                ze = xext - psi_s
+                sing_get_ua_gal!(ext_ua, asymp, ze)
+                sing_get_dua_gal!(ext_dua, asymp, ze)
+                cache_iintvl = iintvl
+                cache_icell = icell
+            end
+            jsol_cut = cell.extra == GAL_SIDE_LEFT ? 2jsing - 1 : 2jsing
+            emap = cell.emap
         end
-        delta === nothing && continue
-        iintvl = 0
-        icell = 1
-        for ip in 1:ngrid
-            issing[ip] && continue
-            solc, _, iintvl, icell = gal_get_solution(ws, asymps, sings, intr, psi[ip], iintvl, icell, isol;
-                cut_delta=delta)
-            @views xi_cut[:, ip, isol] .= solc
+
+        for isol in 1:nsol
+            for ipert in 1:mpert
+                v = zero(ComplexF64)
+                dv = zero(ComplexF64)
+                @inbounds for idof in 0:GAL_NP
+                    u = ws.sol[cell.map[ipert, idof+1], isol]
+                    v += u * pb[idof+1]
+                    dv += u * qb[idof+1]
+                end
+                vc = v
+                if nonres
+                    if cell.etype == GCT_RES || cell.etype == GCT_EXT
+                        d = ws.sol[emap, isol]
+                        if cell.etype == GCT_RES
+                            v += d * ua_buf[ipert, 2, 1]
+                            dv += d * dua_buf[ipert, 2, 1]
+                        else
+                            v += d * (epb1 * ext_ua[ipert, 2, 1] + epb2 * ext_dua[ipert, 2, 1])
+                            dv += d * (eqb1 * ext_ua[ipert, 2, 1] + eqb2 * ext_dua[ipert, 2, 1])
+                        end
+                    end
+                    driving = (isol == 2jsing - 1 && cell.extra == GAL_SIDE_LEFT) ||
+                              (isol == 2jsing && cell.extra == GAL_SIDE_RIGHT)
+                    if driving
+                        if cell.etype == GCT_RES || cell.etype == GCT_EXT || cell.etype == GCT_EXT1
+                            v += ua_buf[ipert, 1, 1]
+                            dv += dua_buf[ipert, 1, 1]
+                        elseif cell.etype == GCT_EXT2
+                            v += epb1 * ext_ua[ipert, 1, 1] + epb2 * ext_dua[ipert, 1, 1]
+                            dv += eqb1 * ext_ua[ipert, 1, 1] + eqb2 * ext_dua[ipert, 1, 1]
+                        end
+                    end
+                    if delta !== nothing
+                        vc = v
+                        vc -= delta[isol, jsol_cut] * uacut_buf[ipert, 2, 1]
+                        driving && (vc -= uacut_buf[ipert, 1, 1])
+                    end
+                end
+                @inbounds xi[ipert, ip, isol] = v
+                @inbounds xi_deriv[ipert, ip, isol] = dv
+                delta === nothing || (@inbounds xi_cut[ipert, ip, isol] = vc)
+            end
         end
     end
 
