@@ -1,6 +1,54 @@
 using TOML
 using HDF5
 
+@testset "recorded opt-in input presence" begin
+    GPEC = GeneralizedPerturbedEquilibrium
+    options = (("Synthetic", "flag_a", false, true), ("Synthetic", "mode", "default", "alt"))
+    option_specs = Tuple((s, k, d) for (s, k, d, _) in options)
+    mktempdir() do dir
+        for explicit in (false, true), nondefault in (false, true), section_present in (false, true)
+            inputs = Dict{String,Any}()
+            written = Dict{String,Any}()
+            for (section, key, default, alternative) in options
+                table = get!(written, section, Dict{String,Any}("unrelated" => 0.125))
+                table[key] = nondefault ? alternative : default
+                if explicit || section_present
+                    original = get!(inputs, section, Dict{String,Any}("unrelated" => 0.125))
+                    explicit && (original[key] = table[key])
+                end
+            end
+            before = deepcopy(inputs)
+            h5open(joinpath(dir, "record.h5"), "w") do file
+                file["Input/gpec_toml_raw"] = sprint(TOML.print, written)
+                GPEC.Utilities.preserve_input_option_presence!(file, inputs; options=option_specs)
+                actual = TOML.parse(read(file["Input/gpec_toml_raw"]))
+                expected = deepcopy(written)
+                if !explicit && !nondefault
+                    for (section, key, _, _) in options
+                        delete!(expected[section], key)
+                    end
+                end
+                @test actual == expected
+                raw = read(file["Input/gpec_toml_raw"])
+                GPEC.Utilities.preserve_input_option_presence!(file, inputs; options=option_specs)
+                @test read(file["Input/gpec_toml_raw"]) == raw
+            end
+            @test inputs == before
+        end
+
+        # Default empty option table and missing sections leave the record untouched.
+        h5open(joinpath(dir, "noop.h5"), "w") do file
+            initial = Dict{String,Any}("Other" => Dict{String,Any}("x" => 1))
+            file["Input/gpec_toml_raw"] = sprint(TOML.print, initial)
+            raw = read(file["Input/gpec_toml_raw"])
+            GPEC.Utilities.preserve_input_option_presence!(file, Dict{String,Any}())
+            @test read(file["Input/gpec_toml_raw"]) == raw
+            GPEC.Utilities.preserve_input_option_presence!(file, Dict{String,Any}(); options=option_specs)
+            @test read(file["Input/gpec_toml_raw"]) == raw
+        end
+    end
+end
+
 # Structural equality, NaN-aware, through dictionaries, arrays and the fields of structs.
 deck_same(a, b) = isequal(a, b)
 deck_same(a::AbstractDict, b::AbstractDict) = keys(a) == keys(b) && all(deck_same(a[k], b[k]) for k in keys(a))
@@ -28,6 +76,17 @@ end
             # The record is a deck: it prints as TOML and parses back to the same objects.
             again = TOML.parse(sprint(TOML.print, recorded))
             norun(d) = Base.structdiff(d, (; run=nothing))
+            @test deck_same(norun(GPEC.parse_deck(again, dir)), norun(deck))
+            @test GPEC.parse_deck(again, dir).run.verbose == deck.run.verbose
+            @test deck_same(GPEC.equilibrium_config(again, dir), config)
+            @test deck_same(GPEC.analytic_config(again), analytic)
+            mktempdir() do tmp
+                h5open(joinpath(tmp, "record.h5"), "w") do file
+                    file["Input/gpec_toml_raw"] = sprint(TOML.print, again)
+                    GPEC.Utilities.preserve_input_option_presence!(file, inputs)
+                    again = TOML.parse(read(file["Input/gpec_toml_raw"]))
+                end
+            end
             @test deck_same(norun(GPEC.parse_deck(again, dir)), norun(deck))
             @test GPEC.parse_deck(again, dir).run.verbose == deck.run.verbose
             @test deck_same(GPEC.equilibrium_config(again, dir), config)

@@ -1,5 +1,6 @@
 using TOML
 using HDF5
+using Logging
 include("h5_metadata_check.jl")
 include("display_check.jl")
 
@@ -311,6 +312,283 @@ include("display_check.jl")
         let ffs = forward_result[]
             @test ffs.free_boundary !== nothing
             @test ffs.wp === ffs.free_boundary.wp
+        end
+    end
+
+    @testset "atomic single-handle HDF5 output in main_from_inputs" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+
+        @testset "directory destinations and failed renames preserve existing data" begin
+            mktempdir() do dir
+                _stage_deck(dir, template; extra_sections=Dict("Run" => Dict("output_file" => "results")))
+                destination = mkdir(joinpath(dir, "results"))
+                marker = joinpath(destination, "marker")
+                write(marker, "preserve me")
+                @test_throws ArgumentError GPEC.main([dir])
+                @test read(marker, String) == "preserve me"
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+
+                # A directory could appear after validation, while the calculation is running.
+                staged = joinpath(dir, "staged")
+                write(staged, "new output")
+                @test_throws Base.IOError GPEC._publish_file(staged, destination)
+                @test read(marker, String) == "preserve me"
+                @test_throws Base.IOError GPEC._publish_file(joinpath(dir, "missing"), marker)
+                @test read(marker, String) == "preserve me"
+                GPEC._publish_file(staged, marker)
+                @test read(marker, String) == "new output"
+                @test !ispath(staged)
+            end
+        end
+
+        @testset "ffs === nothing writes no file and preserves existing output" begin
+            mktempdir() do dir
+                inputs = TOML.parsefile(joinpath(template, "gpec.toml"))
+                for sec in ("ForceFreeStates", "Wall", "LocalStability", "Ballooning", "Forward")
+                    delete!(inputs, sec)
+                end
+                open(io -> TOML.print(io, inputs), joinpath(dir, "gpec.toml"), "w")
+
+                out_path = joinpath(dir, "gpec.h5")
+                ret = GPEC.main([dir])
+                @test ret.equil !== nothing
+                @test ret.ffs === nothing
+                @test !isfile(out_path)
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+
+                # Pre-existing output_file must remain untouched when no force-balance solve runs.
+                sentinel = "PRIOR_EQUIL_ONLY_SENTINEL"
+                write(out_path, sentinel)
+                ret2 = GPEC.main([dir])
+                @test ret2.ffs === nothing
+                @test read(out_path, String) == sentinel
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+            end
+        end
+
+        @testset "mid-pipeline exception leaves prior output_file intact and cleans temp file" begin
+            mktempdir() do dir
+                _stage_deck(
+                    dir,
+                    joinpath(@__DIR__, "test_data", "regression_tj_ideal_example");
+                    extra_sections=Dict{String,Any}(
+                        "ForcingTerms" => Dict{String,Any}("forcing_data_file" => "missing_forcing.dat", "forcing_data_format" => "ascii"),
+                        "PerturbedEquilibrium" => Dict{String,Any}("compute_singular_coupling" => false)
+                    )
+                )
+                out_path = joinpath(dir, "gpec.h5")
+                sentinel = "PRIOR_GPEC_H5_SENTINEL_BYTES"
+                write(out_path, sentinel)
+
+                logger = Test.TestLogger()
+                caught_err = nothing
+                Logging.with_logger(logger) do
+                    try
+                        GPEC.main([dir])
+                    catch err
+                        caught_err = err
+                    end
+                end
+                @test caught_err !== nothing
+                @test isfile(out_path)
+                @test read(out_path, String) == sentinel
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+                @test !any(rec -> occursin("Results written to", string(rec.message)), logger.logs)
+            end
+        end
+
+        @testset "normal multi-stage run publishes complete HDF5 schema atomically" begin
+            mktempdir() do dir
+                _stage_deck(
+                    dir,
+                    joinpath(@__DIR__, "test_data", "regression_tj_ideal_example");
+                    extra_sections=Dict{String,Any}(
+                        "ForcingTerms" => Dict{String,Any}("forcing_data_file" => "forcing.dat", "forcing_data_format" => "ascii"),
+                        "PerturbedEquilibrium" => Dict{String,Any}("compute_singular_coupling" => true)
+                    )
+                )
+                cp(joinpath(@__DIR__, "..", "examples", "TJ_ideal_example", "forcing.dat"), joinpath(dir, "forcing.dat"))
+
+                out_path = joinpath(dir, "gpec.h5")
+                write(out_path, "old output")
+                logger = Test.TestLogger()
+                ret = Logging.with_logger(logger) do
+                    GPEC.main([dir])
+                end
+                @test isfile(out_path)
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+                @test any(rec -> occursin("Results written to", string(rec.message)), logger.logs)
+
+                HDF5.h5open(out_path, "r") do f
+                    @test haskey(f, "Equilibrium")
+                    @test haskey(f, "ForceFreeStates/FreeBoundaryStability/eigenmode_energies")
+                    @test haskey(f, "PerturbedEquilibrium/forcing_b")
+                    @test haskey(f, "PerturbedEquilibrium/response_b")
+                    @test read(f["ForceFreeStates/FreeBoundaryStability/eigenmode_energies"]) == ret.ffs.free_boundary.et
+                    @test read(f["PerturbedEquilibrium/forcing_b"]) == ret.pe.forcing_b
+                    @test read(f["PerturbedEquilibrium/response_b"]) == ret.pe.response_b
+                    for stage in ("equilibrium", "force_free_states", "local_stability", "perturbed_equilibrium", "total")
+                        @test haskey(f, "Info/Runtimes/$stage")
+                        @test isfinite(read(f["Info/Runtimes/$stage"]))
+                    end
+                    @test isempty(_collect_metadata_violations(f["Info/Runtimes"]))
+                end
+
+                # String-path overload of _write_runtimes! continues to update an existing file.
+                GPEC._write_runtimes!(out_path, ["equilibrium" => 0.25, "total" => 0.5])
+                HDF5.h5open(out_path, "r") do f
+                    @test read(f["Info/Runtimes/equilibrium"]) == 0.25
+                    @test read(f["Info/Runtimes/total"]) == 0.5
+                    @test !haskey(f, "Info/Runtimes/perturbed_equilibrium")
+                    @test isempty(_collect_metadata_violations(f["Info/Runtimes"]))
+                end
+            end
+        end
+    end
+
+    @testset "write_output=false, equil/local_stability reuse, and in-memory h5 replay" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+
+        @testset "write_output=false skips disk output and preserves existing files" begin
+            mktempdir() do dir
+                _stage_deck(dir, template)
+                out_path = joinpath(dir, "gpec.h5")
+
+                ret_mem = GPEC.main([dir]; write_output=false)
+                @test !isfile(out_path)
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+                @test ret_mem.ffs.free_boundary.et == forward_result[].free_boundary.et
+
+                # Pre-existing output_file is untouched when write_output=false.
+                sentinel = "KEEP_UNMODIFIED_SENTINEL"
+                write(out_path, sentinel)
+                ret_mem2 = GPEC.main([dir]; write_output=false)
+                @test read(out_path, String) == sentinel
+                @test ret_mem2.ffs.free_boundary.et == ret_mem.ffs.free_boundary.et
+                @test isempty(filter(f -> occursin(".tmp.", f), readdir(dir)))
+            end
+
+            # A directory at output_file does not error when write_output=false skips writing.
+            mktempdir() do dir
+                _stage_deck(dir, template; extra_sections=Dict("Run" => Dict("output_file" => "results")))
+                mkdir(joinpath(dir, "results"))
+                ret_dir = GPEC.main([dir]; write_output=false)
+                @test ret_dir.ffs !== nothing
+                @test isempty(readdir(joinpath(dir, "results")))
+            end
+        end
+
+        @testset "equil and local_stability reuse requires matching equilibrium and settings" begin
+            mktempdir() do base_dir
+                _stage_deck(base_dir, template)
+                base = GPEC.main([base_dir]; write_output=false)
+                @test base.local_stability !== nothing
+
+                # Matching equilibrium and settings reuse both objects identically.
+                reused = GPEC.main([base_dir]; write_output=false, equil=base.equil, local_stability=base.local_stability)
+                @test reused.equil === base.equil
+                @test reused.local_stability === base.local_stability
+                @test reused.ffs.free_boundary.et == base.ffs.free_boundary.et
+
+                # A different equilibrium never reuses a stale local_stability result.
+                mktempdir() do other_dir
+                    _stage_deck(other_dir, template; extra_sections=Dict("Solovev" => Dict("q0" => 2.1)))
+                    other = GPEC.main([other_dir]; write_output=false, local_stability=base.local_stability)
+                    @test other.ffs.equil === other.equil
+                    @test other.local_stability !== base.local_stability
+                    @test other.local_stability.problem.equil === other.equil
+                    @test !isfile(joinpath(other_dir, "gpec.h5"))
+                end
+
+                # Same equilibrium with changed LocalStability settings recomputes local_stability.
+                mktempdir() do changed_dir
+                    _stage_deck(changed_dir, template; extra_sections=Dict("LocalStability" => Dict("alpha_boundary_scan" => false)))
+                    recomputed = GPEC.main([changed_dir]; write_output=false, equil=base.equil, local_stability=base.local_stability)
+                    @test recomputed.equil === base.equil
+                    @test recomputed.local_stability !== base.local_stability
+                    @test recomputed.local_stability.problem.alpha_boundary_scan == false
+                    @test isempty(recomputed.local_stability.ballooning_psi)
+                    @test !isfile(joinpath(changed_dir, "gpec.h5"))
+                end
+
+                # A deck without [LocalStability] returns nothing rather than leaking a supplied result.
+                deck = TOML.parsefile(joinpath(base_dir, "gpec.toml"))
+                delete!(deck, "LocalStability")
+                delete!(deck, "Ballooning")
+                open(io -> TOML.print(io, deck), joinpath(base_dir, "gpec.toml"), "w")
+                without_ls = GPEC.main([base_dir]; write_output=false, equil=base.equil, local_stability=base.local_stability)
+                @test without_ls.local_stability === nothing
+                @test without_ls.ffs !== nothing
+            end
+        end
+
+        @testset "h5 replay with write_output=false isolates side files" begin
+            # Unit check for all four side-file suffixes with and without side_file_dir.
+            mktempdir() do side_dir
+                out_dir = joinpath(side_dir, "out")
+                output_name = joinpath(out_dir, "nested", "replay.h5")
+                for suffix in values(GPEC._RERUN_SIDE_FILES)
+                    dest, deck_val = GPEC._replay_side_target(out_dir, side_dir, output_name, suffix)
+                    @test dirname(dest) == side_dir
+                    @test deck_val == dest
+                    @test isabspath(deck_val)
+                    @test basename(dest) == "replay" * suffix
+
+                    dest_rel, deck_val_rel = GPEC._replay_side_target(out_dir, nothing, "replay.h5", suffix)
+                    @test dest_rel == joinpath(out_dir, "replay" * suffix)
+                    @test deck_val_rel == "replay" * suffix
+                end
+            end
+
+            mktempdir() do source_dir
+                _stage_deck(
+                    source_dir,
+                    joinpath(@__DIR__, "test_data", "regression_tj_ideal_example");
+                    extra_sections=Dict{String,Any}(
+                        "Equilibrium" => Dict{String,Any}("kinetic_file" => "kinetic.dat"),
+                        "ForcingTerms" => Dict{String,Any}("forcing_data_file" => "forcing.dat", "forcing_data_format" => "ascii"),
+                        "PerturbedEquilibrium" => Dict{String,Any}("compute_singular_coupling" => true)
+                    )
+                )
+                cp(joinpath(@__DIR__, "..", "examples", "TJ_ideal_example", "forcing.dat"), joinpath(source_dir, "forcing.dat"))
+                cp(joinpath(@__DIR__, "..", "examples", "TJ_kinetic_NTV_example", "kinetic.dat"), joinpath(source_dir, "kinetic.dat"))
+
+                src = GPEC.main([source_dir])
+                source_h5 = joinpath(source_dir, "gpec.h5")
+                @test isfile(source_h5)
+
+                # In-memory replay leaves an existing --output-dir empty and does not create a missing one.
+                mktempdir() do root
+                    existing_dir = mkdir(joinpath(root, "existing"))
+                    replay = GPEC.main([source_h5, "--output-dir", existing_dir]; write_output=false)
+                    @test replay.ffs.free_boundary.et == src.ffs.free_boundary.et
+                    @test replay.pe.forcing_b == src.pe.forcing_b
+                    @test isempty(readdir(existing_dir))
+
+                    missing_dir = joinpath(root, "never_created")
+                    replay_missing = GPEC.main([source_h5, "--output-dir", missing_dir]; write_output=false)
+                    @test replay_missing.ffs.free_boundary.et == src.ffs.free_boundary.et
+                    @test !ispath(missing_dir)
+
+                    # Absolute --output-name cannot write side files outside side_file_dir.
+                    replay_abs = GPEC.main([source_h5, "--output-dir", existing_dir, "--output-name", joinpath(existing_dir, "replay.h5")]; write_output=false)
+                    @test replay_abs.pe.forcing_b == src.pe.forcing_b
+                    @test isempty(readdir(existing_dir))
+
+                    # Relative override still resolves against --output-dir, not side_file_dir.
+                    cp(joinpath(@__DIR__, "..", "examples", "TJ_ideal_example", "forcing.dat"), joinpath(root, "forcing_relative.dat"))
+                    replay_rel = GPEC.main(
+                        [
+                            source_h5, "--output-dir", existing_dir,
+                            "--override", "ForcingTerms.forcing_data_file=\"../forcing_relative.dat\"",
+                            "--override", "ForcingTerms.forcing_data_format=\"ascii\""
+                        ];
+                        write_output=false
+                    )
+                    @test replay_rel.pe.forcing_b == src.pe.forcing_b
+                    @test isempty(readdir(existing_dir))
+                end
+            end
         end
     end
 end
