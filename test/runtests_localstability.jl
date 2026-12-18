@@ -1,5 +1,6 @@
 using HDF5
 using TOML
+import OrdinaryDiffEq
 
 # The LocalStability stage on the coarse Solovev fixture deck (mpsi=16): the named profiles of
 # solve(LocalStabilityProblem, Ballooning()) against their kernels.
@@ -210,6 +211,48 @@ using TOML
         @test isempty(base_no_p.i_per_P_shifted)
         @test LS._reusable_alpha_base(base_no_p, 0.0) === nothing
 
+        # L1: 5-eval DP5 reuses (f6, g6) for FSAL k7 at t + h (no duplicate consecutive eval at same θ).
+        last_th = Ref(NaN)
+        dup_evals = Ref(0)
+        counting_itp = (out, th; hint=nothing) -> begin
+            if th === last_th[]
+                dup_evals[] += 1
+            end
+            last_th[] = th
+            out[1] = 1.0
+            out[2] = 0.0
+            out[3] = 0.0
+            out[4] = 0.05
+            out[5] = 0.0
+            out[6] = 1.0
+            out[7] = 0.1
+            out
+        end
+        ok_cnt, _ = LS._dp5_integrate_ballooning(counting_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -0.8, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test ok_cnt && dup_evals[] == 0
+
+        # Stage-2 `t + a` CSE parity check: `OrdinaryDiffEq.DP5` computes `a = dt * a21`
+        # before `@muladd t + c1 * dt` (`a21 === c1 === 0.2`), so LLVM CSEs `c1 * dt` with `a`
+        # and evaluates stage-2 time as `t + a` (unfused) across LLVM 16/20, native, and mixed runs.
+        let t_s2 = 1.0e-5, h_s2 = 1.0e-5 + 8 * 1.0e-7
+            @test fma(0.2, h_s2, t_s2) !== (0.2 * h_s2 + t_s2)
+            evals_s2 = Float64[]
+            const_itp_s2 = (out, th; hint=nothing) -> begin
+                push!(evals_s2, th)
+                out[1] = 1.0
+                out[2] = 0.0
+                out[3] = 0.0
+                out[4] = 0.0
+                out[5] = 0.0
+                out[6] = 0.0
+                out[7] = 0.0
+                out
+            end
+            ok_s2, _ = LS._dp5_integrate_ballooning(const_itp_s2, 0.0, 1.0, LS.SVector(0.0, 1.0), t_s2, t_s2 + h_s2, 1e-8, zeros(7), Ref(1))
+            @test ok_s2 && length(evals_s2) >= 3
+            @test evals_s2[3] === (t_s2 + h_s2 * 0.2)
+        end
+
         # Bit-exact spline refit check against fresh `cubic_interp`, plus grid-change rebuild safety.
         theta_grid = collect(range(0.0, 1.0; length=65))
         bf1 = [sin(2pi * k * th) + 0.3 * k for th in theta_grid, k in 1:7]
@@ -240,20 +283,315 @@ using TOML
         # The near-cancellation residual is lost if the second product is rounded first.
         @test LS._ballooning_dot3(LS.SVector(-1.0, 1.0 + eps(), 0.0), LS.SVector(1.0, 1.0 - eps(), 0.0)) == -eps()^2
         @test isapprox(LS._ballooning_dot3(v1, v2), dot(collect(v1), collect(v2)); rtol=4 * eps(Float64))
+
+        # Fast-power domain/edge guards (0, subnormal Float32, normal, Inf).
+        @test LS._ballooning_fastpower(0.0, 0.17) == 0.0
+        @test isapprox(LS._ballooning_fastpower(1e-42, 0.17), (1e-42)^0.17; rtol=1e-12)
+        @test isapprox(LS._ballooning_fastpower(0.5, 0.17), 0.5^0.17; rtol=1e-3)
+        @test isinf(LS._ballooning_fastpower(Inf, 0.17))
+
+        # Direct parity against OrdinaryDiffEq.DP5() via compute_ballooning_ode.
+        cd = LS.prepare_ballooning_coefficients(8, equil; theta_k=0.0)
+        ode_spec = cd.ode_coefficient_spline
+        got_dp = LS.integrate_ballooning_ode(ode_spec; theta_k=0.0, tol=1e-8).value
+        params_ref = (
+            itp=ode_spec.itp, coeffs=zeros(Float64, 7),
+            theta_min=first(ode_spec.xs), theta_period=last(ode_spec.xs) - first(ode_spec.xs),
+            hint=Ref(1)
+        )
+        prob_l = OrdinaryDiffEq.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
+        prob_r = OrdinaryDiffEq.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
+        sol_l = OrdinaryDiffEq.solve(
+            prob_l, OrdinaryDiffEq.DP5();
+            reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+        sol_r = OrdinaryDiffEq.solve(
+            prob_r, OrdinaryDiffEq.DP5();
+            reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
+        ref_dp = (sol_r.u[end][2] / sol_r.u[end][1]) - (sol_l.u[end][2] / sol_l.u[end][1])
+        @test isapprox(got_dp, ref_dp; atol=1e-12, rtol=1e-12)
+        # Cross-LLVM & non-FMA DP5 contraction parity: with the same `itp` evaluator,
+        # `_dp5_integrate_ballooning_core` must match `OrdinaryDiffEq.DP5()` bit-for-bit
+        # across FMA targets (LLVM 16/20) and non-FMA (`-Cgeneric`) targets, and allocate zero
+        # bytes on the direct 6-channel fast path (including explicit mode-0 unfused execution).
+        gen_ctx = LS._GenericBallooningEval(
+            ode_spec.itp, zeros(Float64, 7),
+            first(ode_spec.xs), last(ode_spec.xs) - first(ode_spec.xs), Ref(1)
+        )
+        ok_gl, y_gl = LS._dp5_integrate_ballooning_core(gen_ctx, LS.SVector(0.0, 1.0), -ode_spec.theta_max, -LS.MATCHING_POINT, 1e-8)
+        ok_gr, y_gr = LS._dp5_integrate_ballooning_core(gen_ctx, LS.SVector(0.0, -1.0), ode_spec.theta_max, LS.MATCHING_POINT, 1e-8)
+        @test ok_gl && ok_gr
+        @test LS._dp5_pair2_mode() in (Int8(0), Int8(1), Int8(2))
+        @test y_gl === sol_l.u[end]
+        @test y_gr === sol_r.u[end]
+        fast_ctx_alloc = LS._try_fast_ballooning_cubic6(
+            ode_spec.itp, first(ode_spec.xs), last(ode_spec.xs) - first(ode_spec.xs)
+        )
+        @test fast_ctx_alloc !== nothing
+        function measure_dp5_alloc(fn::F, ctx, y0, t0::Float64, t1::Float64, tol::Float64) where {F}
+            fn(ctx, y0, t0, t1, tol)
+            return @allocated fn(ctx, y0, t0, t1, tol)
+        end
+        @test measure_dp5_alloc(
+            LS._dp5_integrate_ballooning_core, fast_ctx_alloc,
+            LS.SVector(0.0, 1.0), -ode_spec.theta_max, -LS.MATCHING_POINT, 1e-8
+        ) == 0
+        ok_m0, y_m0 = LS._dp5_integrate_ballooning_loop(
+            fast_ctx_alloc, LS.SVector(0.0, 1.0), -ode_spec.theta_max, -LS.MATCHING_POINT, 1e-8, 100_000, Val(0)
+        )
+        @test ok_m0 && isapprox(y_m0, sol_l.u[end]; atol=1e-12, rtol=1e-12)
+        function measure_dp5_m0_alloc(fn::F, ctx, y0, t0::Float64, t1::Float64, tol::Float64) where {F}
+            fn(ctx, y0, t0, t1, tol, 100_000, Val(0))
+            return @allocated fn(ctx, y0, t0, t1, tol, 100_000, Val(0))
+        end
+        @test measure_dp5_m0_alloc(
+            LS._dp5_integrate_ballooning_loop, fast_ctx_alloc,
+            LS.SVector(0.0, 1.0), -ode_spec.theta_max, -LS.MATCHING_POINT, 1e-8
+        ) == 0
+
+        # Direct failure-path tests: initial NaN, late mid-trajectory NaN, minimum-step abort, and maxiters cap.
+        bad_init_itp = (out, th; hint=nothing) -> (fill!(out, NaN); out)
+        ok_init, y_init = LS._dp5_integrate_ballooning(bad_init_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -1.0, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test !ok_init && all(isnan, y_init)
+        @test isnan(LS.integrate_ballooning_ode((xs=theta_grid, itp=bad_init_itp, theta_max=1.0); theta_k=0.0, tol=1e-8).value)
+
+        late_nan_itp = (out, th; hint=nothing) -> begin
+            if abs(th - 0.5) < 0.1
+                fill!(out, NaN)
+            else
+                out[1] = 1.0
+                out[2] = 0.0
+                out[3] = 0.0
+                out[4] = 0.1
+                out[5] = 0.0
+                out[6] = 1.0
+                out[7] = 0.1
+            end
+            out
+        end
+        ok_late, y_late = LS._dp5_integrate_ballooning(late_nan_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -1.0, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test !ok_late && all(isnan, y_late)
+
+        sing_dtmin_itp = (out, th; hint=nothing) -> begin
+            # Sharp 1/(th - 0.5)^4 pole inside the interval forces step shrinking below dtmin_eff.
+            d = th - 0.5
+            out[1] = 1.0
+            out[2] = 0.0
+            out[3] = 0.0
+            out[4] = inv(d * d + 1e-30)
+            out[5] = 0.0
+            out[6] = 1.0
+            out[7] = 1e6
+            out
+        end
+        ok_dtmin, y_dtmin = LS._dp5_integrate_ballooning(sing_dtmin_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -1.0, -1e-3, 1e-8, zeros(7), Ref(1))
+        @test !ok_dtmin && all(isnan, y_dtmin)
+
+        ok_maxit, y_maxit = LS._dp5_integrate_ballooning(
+            ode_spec.itp, first(ode_spec.xs), last(ode_spec.xs) - first(ode_spec.xs),
+            LS.SVector(0.0, 1.0), -ode_spec.theta_max, -LS.MATCHING_POINT, 1e-8, zeros(7), Ref(1);
+            maxiters=2
+        )
+        @test !ok_maxit && all(isnan, y_maxit)
     end
 
-    @testset "opt-in Ballooning fast_alpha_scan (L5)" begin
+    @testset "direct 6-ch periodic cubic evaluator (L2a)" begin
+        # Positive activation & reset_caches! check on full LocalStability solve.
+        LS._reset_ballooning_direct_cubic_hits!()
+        res_l2a = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true), Ballooning())
+        @test LS._BALLOONING_DIRECT_CUBIC_HITS[] > 0
+        @test isequal(res_l2a.ballooning_Delta_prime, res.ballooning_Delta_prime)
+        @test isequal(res_l2a.alpha_critical, res.alpha_critical)
+        LS.reset_caches!()
+        @test LS._BALLOONING_DIRECT_CUBIC_HITS[] == 0
+
+        # Differential fuzzing (<= 2 ULP) vs FastInterpolations across adversarial θ values,
+        # real surface splines, uniform Vector/Range grids, and shifted non-unit periodic domains.
+        function _ulp_dist(a::Float64, b::Float64)
+            a === b && return 0
+            (isnan(a) || isnan(b) || isinf(a) || isinf(b)) && return typemax(Int)
+            ia = reinterpret(Int64, a)
+            ib = reinterpret(Int64, b)
+            ia = ia < 0 ? Int64(typemin(Int64)) - ia : ia
+            ib = ib < 0 ? Int64(typemin(Int64)) - ib : ib
+            return Int(abs(ia - ib))
+        end
+
+        edge_thetas = Float64[-1e-16, -0.0, 0.0, 1e-16, 1.0-1e-16, 1.0, 1.0+1e-16, -3.5, 100.3, -100.3]
+        fuzz_thetas = vcat(edge_thetas, [((k * 0.6180339887498949) % 1.0 - 0.5) * 80.0 for k in 1:120])
+
+        # Exactness of x - floor(x) === mod(x, 1.0) on adversarial finite edge values.
+        for th in vcat(edge_thetas, Float64[-1e-300, -1e-17, -0.25*eps(1.0), -0.5*eps(1.0), prevfloat(0.0), prevfloat(1.0), nextfloat(1.0)])
+            @test (th - floor(th)) === mod(th, 1.0)
+        end
+
+        cd_real = LS.prepare_ballooning_coefficients(8, equil; theta_k=0.0)
+        ode_real = cd_real.ode_coefficient_spline
+        ctx_real = LS._try_fast_ballooning_cubic6(ode_real.itp, first(ode_real.xs), last(ode_real.xs) - first(ode_real.xs))
+        @test ctx_real isa LS._FastBallooningCubic6Vec
+        ref_buf = zeros(Float64, 7)
+        ref_hint = Ref(1)
+        tmin_r = first(ode_real.xs)
+        tper_r = last(ode_real.xs) - tmin_r
+        max_ulp = 0
+        max_rel_m0 = 0.0
+        for th in fuzz_thetas
+            tw = mod(th - tmin_r, tper_r) + tmin_r
+            ode_real.itp(ref_buf, tw; hint=ref_hint)
+            got = LS._ballooning_eval_6ch_at(ctx_real, th)
+            got_m0 = LS._ballooning_eval_6ch_at(ctx_real, th, Val(0))
+            for k in 1:6
+                max_ulp = max(max_ulp, _ulp_dist(got[k], ref_buf[k]))
+                max_rel_m0 = max(max_rel_m0, abs(got_m0[k] - ref_buf[k]) / max(abs(ref_buf[k]), 1.0))
+            end
+        end
+        @test max_ulp <= 2
+        @test max_rel_m0 < 1e-14
+        @test all(isnan, LS._ballooning_eval_6ch_at(ctx_real, NaN, Val(0)))
+
+        # Uniform StepRangeLen and shifted non-unit periodic domain [theta_min, theta_min + theta_period].
+        for (grid, tmin, tper, expected_type) in (
+            (range(0.0, 1.0; length=65), 0.0, 1.0, LS._FastBallooningCubic6Range),
+            (collect(range(-0.25, 1.25; length=49)), -0.25, 1.5, LS._FastBallooningCubic6Vec),
+            (range(-0.25, 1.25; length=49), -0.25, 1.5, LS._FastBallooningCubic6Range)
+        )
+            bf = [sin(2pi * k * (th - tmin) / tper) + 0.2 * k * cos(4pi * (th - tmin) / tper) for th in grid, k in 1:7]
+            bf[:, 7] .= 0.37
+            bf[end, :] .= bf[1, :]
+            itp_g = LS.cubic_interp(grid, LS.Series(bf); bc=LS.PeriodicBC())
+            ctx_g = LS._try_fast_ballooning_cubic6(itp_g, tmin, tper)
+            @test ctx_g isa expected_type
+            @test ctx_g.pprime_chiprime == 0.37
+            h_g = Ref(1)
+            mu = 0
+            for th in fuzz_thetas
+                tw = mod(th - tmin, tper) + tmin
+                itp_g(ref_buf, tw; hint=h_g)
+                got = LS._ballooning_eval_6ch_at(ctx_g, th)
+                for k in 1:6
+                    mu = max(mu, _ulp_dist(got[k], ref_buf[k]))
+                end
+            end
+            # Allow up to 4 ULPs (~9e-16) for cross-LLVM FMA contraction on shifted periodic ranges (Julia 1.11).
+            @test mu <= 4
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_g, NaN))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_g, Inf))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_g, -Inf))
+        end
+
+        # Bit-exact integrate_ballooning_ode parity vs wrapped duck-typed generic fallback.
+        wrapped_spec = (
+            xs=ode_real.xs,
+            itp=(out, th; hint=nothing) -> ode_real.itp(out, th; hint=hint),
+            theta_max=ode_real.theta_max
+        )
+        @test LS._try_fast_ballooning_cubic6(wrapped_spec.itp, tmin_r, tper_r) === nothing
+        @test LS.integrate_ballooning_ode(ode_real; theta_k=0.0, tol=1e-8).value ==
+              LS.integrate_ballooning_ode(wrapped_spec; theta_k=0.0, tol=1e-8).value
+
+        # Guard rejection checks: non-uniform grid, non-constant col 7, and non-periodic BC must fall back.
+        u_grid = collect(range(0.0, 1.0; length=33))
+        nu_grid = @. u_grid^1.5
+        nu_grid[end] = 1.0
+        bf_g = [1.0 + 0.1 * sin(2pi * k * th) for th in u_grid, k in 1:7]
+        bf_g[:, 7] .= 0.2
+        bf_g[end, :] .= bf_g[1, :]
+        itp_nu = LS.cubic_interp(nu_grid, LS.Series(copy(bf_g)); bc=LS.PeriodicBC())
+        @test LS._try_fast_ballooning_cubic6(itp_nu, 0.0, 1.0) === nothing
+        @test isfinite(LS.integrate_ballooning_ode((xs=nu_grid, itp=itp_nu, theta_max=1.5); theta_k=0.0, tol=1e-8).value)
+
+        bf_var7 = copy(bf_g)
+        bf_var7[:, 7] .= @. 0.2 + 0.05 * sin(2pi * u_grid)
+        bf_var7[end, 7] = bf_var7[1, 7]
+        itp_var7 = LS.cubic_interp(u_grid, LS.Series(bf_var7); bc=LS.PeriodicBC())
+        @test LS._try_fast_ballooning_cubic6(itp_var7, 0.0, 1.0) === nothing
+
+        itp_np = LS.cubic_interp(u_grid, LS.Series(copy(bf_g)); bc=LS.CubicFit())
+        @test LS._try_fast_ballooning_cubic6(itp_np, 0.0, 1.0) === nothing
+    end
+
+    @testset "opt-in Ballooning fast_eval (L2b) and fast_alpha_scan (L5)" begin
         # Defaults and 5-arg positional constructor compatibility.
         b_def = Ballooning()
+        @test b_def.fast_eval == false
         @test b_def.fast_alpha_scan == false
         b_pos = Ballooning(1e-7, 16, 6.0, 2e-3, (0.2, 0.8))
         @test b_pos.ode_tol == 1e-7 && b_pos.n_scan == 16 && b_pos.max_alpha_scale == 6.0
         @test b_pos.alpha_tol == 2e-3 && b_pos.psi_window == (0.2, 0.8)
-        @test b_pos.fast_alpha_scan == false
+        @test b_pos.fast_eval == false && b_pos.fast_alpha_scan == false
+
+        # L2b padded evaluator differential parity vs FastInterpolations on unit & shifted domains.
+        edge_thetas = Float64[-1e-16, -0.0, 0.0, 1e-16, 1.0-1e-16, 1.0, 1.0+1e-16, -3.5, 42.3, -42.3]
+        fuzz_thetas = vcat(edge_thetas, [((k * 0.6180339887498949) % 1.0 - 0.5) * 40.0 for k in 1:80])
+        ref_buf = zeros(Float64, 7)
+        for (grid, tmin, tper, expected_unit) in (
+            (collect(range(0.0, 1.0; length=65)), 0.0, 1.0, true),
+            (range(0.0, 1.0; length=65), 0.0, 1.0, true),
+            (collect(range(-0.25, 1.25; length=49)), -0.25, 1.5, false),
+            (range(-0.25, 1.25; length=49), -0.25, 1.5, false)
+        )
+            bf = [sin(2pi * k * (th - tmin) / tper) + 0.2 * k * cos(4pi * (th - tmin) / tper) for th in grid, k in 1:7]
+            bf[:, 7] .= 0.37
+            bf[end, :] .= bf[1, :]
+            itp_g = LS.cubic_interp(grid, LS.Series(bf); bc=LS.PeriodicBC())
+            ctx_p = LS._try_fast_ballooning_cubic6_padded(itp_g, tmin, tper)
+            @test ctx_p isa LS._FastBallooningCubic6Padded{expected_unit}
+            h_g = Ref(1)
+            max_err = 0.0
+            for th in fuzz_thetas
+                tw = mod(th - tmin, tper) + tmin
+                itp_g(ref_buf, tw; hint=h_g)
+                got = LS._ballooning_eval_6ch_at(ctx_p, th)
+                for k in 1:6
+                    max_err = max(max_err, abs(got[k] - ref_buf[k]) / max(abs(ref_buf[k]), 1.0))
+                end
+            end
+            @test max_err < 1e-13
+            max_err_m0 = 0.0
+            for th in fuzz_thetas
+                tw = mod(th - tmin, tper) + tmin
+                itp_g(ref_buf, tw; hint=h_g)
+                got_m0 = LS._ballooning_eval_6ch_at(ctx_p, th, Val(0))
+                for k in 1:6
+                    max_err_m0 = max(max_err_m0, abs(got_m0[k] - ref_buf[k]) / max(abs(ref_buf[k]), 1.0))
+                end
+            end
+            @test max_err_m0 < 1e-13
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_p, NaN))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_p, Inf))
+            @test all(isnan, LS._ballooning_eval_6ch_at(ctx_p, -Inf))
+        end
+
+        # L2b guard rejections: non-uniform grid, non-constant col 7, non-periodic BC, duck-typed callable.
+        u_grid = collect(range(0.0, 1.0; length=33))
+        nu_grid = @. u_grid^1.5
+        nu_grid[end] = 1.0
+        bf_g = [1.0 + 0.1 * sin(2pi * k * th) for th in u_grid, k in 1:7]
+        bf_g[:, 7] .= 0.2
+        bf_g[end, :] .= bf_g[1, :]
+        @test LS._try_fast_ballooning_cubic6_padded(LS.cubic_interp(nu_grid, LS.Series(copy(bf_g)); bc=LS.PeriodicBC()), 0.0, 1.0) === nothing
+        @test LS._try_fast_ballooning_cubic6_padded(LS.cubic_interp(u_grid, LS.Series(copy(bf_g)); bc=LS.CubicFit()), 0.0, 1.0) === nothing
+        @test LS._try_fast_ballooning_cubic6_padded((out, th; hint=nothing) -> out, 0.0, 1.0) === nothing
+
+        # Positive activation & parity on Solovev fixture (fast_eval, fast_alpha_scan, and both).
+        LS._reset_ballooning_fast_eval_hits!()
+        res_fe = solve(LocalStabilityProblem(equil), Ballooning(; fast_eval=true))
+        @test LS._BALLOONING_FAST_EVAL_HITS[] > 0
+        @test res_fe.D_I == res.D_I
+        @test res_fe.D_R == res.D_R
+        @test maximum(abs.(res_fe.ballooning_Delta_prime .- res.ballooning_Delta_prime) ./
+                      max.(abs.(res.ballooning_Delta_prime), 1e-12)) < 1e-6
+        LS.reset_caches!()
+        @test LS._BALLOONING_FAST_EVAL_HITS[] == 0
 
         res_fa = solve(LocalStabilityProblem(equil), Ballooning(; fast_alpha_scan=true))
         @test res_fa.ballooning_Delta_prime == res.ballooning_Delta_prime
         @test isequal(res_fa.alpha_critical, res.alpha_critical)
+
+        LS._reset_ballooning_fast_eval_hits!()
+        res_both = solve(LocalStabilityProblem(equil), Ballooning(; fast_eval=true, fast_alpha_scan=true))
+        @test LS._BALLOONING_FAST_EVAL_HITS[] > 0
+        @test maximum(abs.(res_both.ballooning_Delta_prime .- res.ballooning_Delta_prime) ./
+                      max.(abs.(res.ballooning_Delta_prime), 1e-12)) < 1e-6
 
         # Real-equilibrium α crossings parity (DIII-D-like EFIT coarsened to mpsi=24, mtheta=64).
         d3_geq = joinpath(pkgdir(GPEC), "examples", "DIIID-like_ideal_example", "TkMkr_D3Dlike_Hmode.geqdsk")
@@ -264,14 +602,18 @@ using TOML
                     mpsi=24, mtheta=64, flux_surface_rtol=1e-8)
             )
             r_ref = solve(LocalStabilityProblem(eq_d3), Ballooning())
+            r_fe = solve(LocalStabilityProblem(eq_d3), Ballooning(; fast_eval=true))
             r_fa = solve(LocalStabilityProblem(eq_d3), Ballooning(; fast_alpha_scan=true))
+            r_both = solve(LocalStabilityProblem(eq_d3), Ballooning(; fast_eval=true, fast_alpha_scan=true))
             @test count(isfinite, r_ref.alpha_critical) > 0
-            @test findall(isfinite, r_fa.alpha_critical) == findall(isfinite, r_ref.alpha_critical)
-            idx_f = findall(isfinite, r_ref.alpha_critical)
-            @test maximum(abs.(r_fa.alpha_critical[idx_f] .- r_ref.alpha_critical[idx_f]) ./
-                          max.(abs.(r_ref.alpha_critical[idx_f]), 1e-12)) < 5e-3
-            @test maximum(abs.(r_fa.ballooning_Delta_prime .- r_ref.ballooning_Delta_prime) ./
-                          max.(abs.(r_ref.ballooning_Delta_prime), 1e-12)) < 1e-5
+            for r_opt in (r_fe, r_fa, r_both)
+                @test findall(isfinite, r_opt.alpha_critical) == findall(isfinite, r_ref.alpha_critical)
+                idx_f = findall(isfinite, r_ref.alpha_critical)
+                @test maximum(abs.(r_opt.alpha_critical[idx_f] .- r_ref.alpha_critical[idx_f]) ./
+                              max.(abs.(r_ref.alpha_critical[idx_f]), 1e-12)) < 5e-3
+                @test maximum(abs.(r_opt.ballooning_Delta_prime .- r_ref.ballooning_Delta_prime) ./
+                              max.(abs.(r_ref.ballooning_Delta_prime), 1e-12)) < 1e-5
+            end
         end
 
         # L5 _ballooning_marginal_crossings unit checks: pole_cap preservation, max_crossings early exit,
@@ -333,6 +675,8 @@ using TOML
         @test isempty(LS._BALLOONING_FFT_PLAN_CACHE)
         @test LS._BALLOONING_SPLINE_HITS[] == 0
         @test LS._BALLOONING_PPRIME_BASIS_HITS[] == 0
+        @test LS._BALLOONING_DIRECT_CUBIC_HITS[] == 0
+        @test LS._BALLOONING_FAST_EVAL_HITS[] == 0
         eq = G.Equilibrium.PlasmaEquilibrium(
             G.Equilibrium.EquilibriumConfig(; eq_type="sol", jac_type="pest",
                 grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995,
