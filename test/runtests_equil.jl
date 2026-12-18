@@ -898,12 +898,306 @@ using TOML
         end
     end
 
+    @testset "pooled direct field-line integration is bit-exact" begin
+        # The pooled tracer reuses one ODE integrator per worker across surfaces; the reference path
+        # traces each surface with the standalone (unpooled) `direct_fieldline_int`.
+        GPEC = GeneralizedPerturbedEquilibrium
+        Eq = GPEC.Equilibrium
+        ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+        inputs["Equilibrium"]["mtheta"] = 64
+        config = GPEC.equilibrium_config(inputs, ex)
+        raw_pooled = Eq.run_input(config, nothing)
+        raw_ref = Eq.run_input(config, nothing)
+        nodes = collect(range(raw_pooled.config.psilow, raw_pooled.psihigh_resolved; length=9))
+
+        Eq._reset_direct_reinit_hits!()
+        pooled = Eq.equilibrium_solver(raw_pooled; override_psi_nodes=nodes)
+        hits = Eq._DIRECT_REINIT_HITS[]
+
+        unpooled(args...) = Eq.direct_fieldline_int(args...)
+        reference = Eq.equilibrium_solver(raw_ref, unpooled; override_psi_nodes=nodes)
+
+        @test pooled.ro == reference.ro && pooled.zo == reference.zo
+        @test pooled.profiles.q_spline.y == reference.profiles.q_spline.y
+        @test pooled.profiles.F_spline.y == reference.profiles.F_spline.y
+        @test pooled.profiles.P_spline.y == reference.profiles.P_spline.y
+        @test pooled.profiles.dVdpsi_spline.y == reference.profiles.dVdpsi_spline.y
+        @test pooled.rzphi_rsquared.nodal_derivs.partials == reference.rzphi_rsquared.nodal_derivs.partials
+        @test pooled.rzphi_offset.nodal_derivs.partials == reference.rzphi_offset.nodal_derivs.partials
+        @test pooled.rzphi_nu.nodal_derivs.partials == reference.rzphi_nu.nodal_derivs.partials
+        @test pooled.rzphi_jac.nodal_derivs.partials == reference.rzphi_jac.nodal_derivs.partials
+        @test pooled.eqfun_B.nodal_derivs.partials == reference.eqfun_B.nodal_derivs.partials
+        @test pooled.eqfun_metric1.nodal_derivs.partials == reference.eqfun_metric1.nodal_derivs.partials
+        @test pooled.eqfun_metric2.nodal_derivs.partials == reference.eqfun_metric2.nodal_derivs.partials
+
+        # All but the first surface on each worker took the reinit! fast path.
+        @test hits > 0
+        @test hits >= length(pooled.profiles.xs) - Threads.nthreads()
+
+        # Directly trace two distinct surfaces on ONE pooled worker and verify bit-exact match
+        # against fresh unpooled `direct_fieldline_int`.
+        ro, zo, _, rs2 = Eq.direct_position!(raw_pooled)
+        mtheta = raw_pooled.config.mtheta
+        theta_nodes = range(0.0, 1.0; length=mtheta + 1)
+        worker = Eq._direct_trace_worker(raw_pooled, ro, zo, mtheta)
+        Eq._reset_direct_reinit_hits!()
+        for psi_val in (0.50, 0.85)
+            s_pooled, bf_pooled = Eq._direct_trace_surface!(worker, psi_val, raw_pooled, ro, zo, rs2, theta_nodes)
+            s_pooled_copy = copy(s_pooled)
+            s_fresh, bf_fresh = Eq.direct_fieldline_int(psi_val, raw_pooled, ro, zo, rs2, theta_nodes)
+            @test s_pooled_copy == s_fresh
+            @test bf_pooled.f == bf_fresh.f && bf_pooled.p == bf_fresh.p
+        end
+        @test Eq._DIRECT_REINIT_HITS[] == 1
+
+        # A trace that throws discards its worker and does not poison the next solve.
+        bad_tracer(args...) = error("synthetic mid-trace failure")
+        @test_throws ErrorException Eq.equilibrium_solver(Eq.run_input(config, nothing), bad_tracer; override_psi_nodes=nodes)
+        Eq._reset_direct_reinit_hits!()
+        again = Eq.equilibrium_solver(Eq.run_input(config, nothing); override_psi_nodes=nodes)
+        @test again.profiles.q_spline.y == pooled.profiles.q_spline.y
+        @test Eq._DIRECT_REINIT_HITS[] > 0
+    end
+
+    @testset "Inline _direct_brent matches Roots.Brent with zero allocations" begin
+        Eq = GeneralizedPerturbedEquilibrium.Equilibrium
+
+        brent_cubic(x) = x^3 - 2.0 * x - 5.0
+        brent_sin(x) = sin(x) - 0.5
+        brent_steep(x) = exp(10.0 * (x - 0.3)) - 1.0
+        brent_lo(x) = x - 0.5
+        brent_hi(x) = x - 1.0
+
+        for (fn, br) in (
+            (brent_cubic, (2.0, 3.0)),
+            (brent_sin, (0.0, 1.5)),
+            (brent_steep, (0.0, 1.0)),
+            (brent_lo, (0.5, 1.0)),
+            (brent_hi, (0.5, 1.0))
+        )
+            @test Eq._direct_brent(fn, br[1], br[2]) === Eq.find_zero(fn, br, Eq.Roots.Brent())
+        end
+        @test_throws ArgumentError Eq._direct_brent(x -> x^2 + 1.0, 0.0, 1.0)
+        @test_throws ArgumentError Eq._direct_brent(x -> x, 1.0, 1.0)
+
+        # Specialize on callee types so @optlevel 0 in test/runtests.jl does not allocate wrappers.
+        function measure_brent_alloc(brent_fn::B, fn::F, a::Float64, b::Float64) where {B,F}
+            brent_fn(fn, a, b)
+            return @allocated brent_fn(fn, a, b)
+        end
+        @test measure_brent_alloc(Eq._direct_brent, brent_cubic, 2.0, 3.0) == 0
+        @test measure_brent_alloc(Eq._direct_brent, brent_sin, 0.0, 1.5) == 0
+        @test measure_brent_alloc(Eq._direct_brent, brent_steep, 0.0, 1.0) == 0
+    end
+
+    @testset "_store_surface! dcol4 matches FastInterpolations CubicSeriesInterpolant deriv1 bit-for-bit" begin
+        Eq = GeneralizedPerturbedEquilibrium.Equilibrium
+
+        # Exact Feynman Solovev (ipsi=10, itheta=245, h=1/256) knot inputs where over-fused
+        # `muladd` diverges from stock FastInterpolations CubicSeriesInterpolant deriv1 by 1e-16.
+        ff_x = collect(range(0.0, 1.0; length=257))
+        ff_mat = zeros(Float64, 257, 4)
+        ff_series = cubic_interp(ff_x, Series(ff_mat); bc=PeriodicBC())
+        ff_series.y[245, 4] = -0.003563587063546203
+        ff_series.y[246, 4] = -0.003275573572326995
+        ff_series.z[245, 4] = 0.16509081193996109
+        ff_series.z[246, 4] = 0.15194567338866813
+
+        out4 = zeros(4)
+        ff_series(out4, ff_x[245]; deriv=DerivOp(1))
+        ref_series = out4[4]
+
+        h = ff_x[246] - ff_x[245]
+        inv_h = inv(h)
+        wyL = -inv_h
+        wyR = inv_h
+        inv_2h = inv_h * 0.5
+        h_div6 = h * (1.0 / 6.0)
+        wzL = -(h * h) * inv_2h + h_div6
+        wzR = -h_div6
+        yL, yR = ff_series.y[245, 4], ff_series.y[246, 4]
+        zL, zR = ff_series.z[245, 4], ff_series.z[246, 4]
+
+        expected_unfused = 0.07341756879295791
+        old_fma = fma(wyR, yR, fma(wyL, yL, fma(wzR, zR, wzL * zL)))
+        new_unfused = wyR * yR + (wyL * yL + (wzR * zR + wzL * zL))
+        @test old_fma !== expected_unfused
+        @test new_unfused === expected_unfused
+
+        # Under production --check-bounds=auto (or CI -Cgeneric), FastInterpolations matches expected_unfused
+        # bit-for-bit; under native --check-bounds=yes, FastInterpolations disables SIMD and falls back to scalar muladd.
+        cpu_ptr = Base.JLOptions().cpu_target
+        cpu_tgt = cpu_ptr == C_NULL ? "" : unsafe_string(cpu_ptr)
+        if Base.JLOptions().check_bounds != 1 || cpu_tgt == "generic"
+            @test new_unfused === ref_series
+        else
+            @test abs(new_unfused - ref_series) <= 2e-16
+        end
+
+        # End-to-end Solovev equilibrium_solver check: compare `Direct.jl`'s stored `rzphi_jac`
+        # against stock 4-column `Series` `deriv1` across all (ipsi, itheta) knots.
+        sol_cfg = Eq.EquilibriumConfig(;
+            eq_type="sol", mpsi=16, mtheta=256, psilow=1e-4, psihigh=0.9995,
+            grid_type="core_edge_packed", jac_type="pest", flux_surface_rtol=1e-7
+        )
+        raw_sol = Eq.run_input(sol_cfg, Eq.SolovevConfig(; mr=64, mz=64, ma=64, elongation=1.6, a=0.33, r0=1.0, q0=1.9))
+        raw_sol_ref = Eq.run_input(sol_cfg, Eq.SolovevConfig(; mr=64, mz=64, ma=64, elongation=1.6, a=0.33, r0=1.0, q0=1.9))
+        eq_sol = Eq.equilibrium_solver(raw_sol)
+        ro_s, zo_s, _, rs2_s = Eq.direct_position!(raw_sol_ref)
+        theta_nodes = range(0.0, 1.0; length=257)
+        ff_x_nodes = collect(theta_nodes)
+        ff_fs_ref = Matrix{Float64}(undef, 257, 4)
+        for (ipsi, pf) in enumerate(eq_sol.rzphi_xs)
+            y_out, bfield = Eq.direct_fieldline_int(pf, raw_sol_ref, ro_s, zo_s, rs2_s, theta_nodes)
+            @. ff_fs_ref[:, 1] = @view(y_out[:, 3])^2
+            @. ff_fs_ref[:, 2] = @view(y_out[:, 1]) / (2π) - ff_x_nodes
+            @. ff_fs_ref[:, 3] = bfield.f * (@view(y_out[:, 4]) - ff_x_nodes * y_out[end, 4])
+            @. ff_fs_ref[:, 4] = @view(y_out[:, 2]) / y_out[end, 2] - ff_x_nodes
+            ff_fs_ref[end, :] .= ff_fs_ref[1, :]
+            ff_deriv = deriv1(cubic_interp(ff_x_nodes, Series(ff_fs_ref); bc=PeriodicBC()))
+            d_ref = zeros(4)
+            for itheta in 1:257
+                ff_deriv(d_ref, theta_nodes[itheta])
+                jac_ref = (1.0 + d_ref[4]) * y_out[end, 2] * 2π * raw_sol.psio
+                @test eq_sol.rzphi_jac.nodal_derivs.partials[1, ipsi, itheta] === jac_ref
+            end
+        end
+    end
+
     @testset "field-line ODE failure is an error, not silent truncation" begin
         # Checked in the source, since a non-closing field line is costly to synthesize; the EFIT
         # testsets above are the control that neither guard false-fires.
         src = read(joinpath(dirname(@__DIR__), "src", "Equilibrium", "Axisymmetric", "Direct.jl"), String)
         @test occursin("sol.retcode != ReturnCode.Success", src)
         @test occursin("isapprox(sol.t[end], 2π", src)
+    end
+
+    @testset "Inline direct_refine is bit-exact vs Roots.Newton with zero allocations" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+        Eq = GPEC.Equilibrium
+        ex = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        cfg = Eq.EquilibriumConfig(;
+            eq_filename=joinpath(ex, "TkMkr_D3Dlike_Hmode.geqdsk"),
+            eq_type="efit", jac_type="hamada", grid_type="core_edge_packed",
+            psilow=1e-4, psihigh=0.995, mpsi=64, mtheta=64
+        )
+        rp = Eq.run_input(cfg, nothing)
+        eq = Eq.equilibrium_solver(rp)
+        ro, zo, psio = eq.ro, eq.zo, eq.psio
+        params_ref = Eq.FieldLineDerivParams(
+            ro, zo, rp.psi_in, rp.sq_in, deriv1(rp.sq_in),
+            psio, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+        params_inline = Eq.FieldLineDerivParams(
+            ro, zo, rp.psi_in, rp.sq_in, deriv1(rp.sq_in),
+            psio, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+
+        # Reference Roots.Newton using value_gradient (isolates inline Newton loop parity to 0 ULP)
+        # and reference Roots.Newton using direct_get_bfield! (checks FMA-vs-SSE2 bound).
+        function ref_direct_refine_vg(rfac::Float64, eta::Float64, psi0::Float64, p::Eq.FieldLineDerivParams)::Float64
+            sin_eta, cos_eta = sincos(eta)
+            function fg(rfac_inner)
+                r = p.ro + rfac_inner * cos_eta
+                z = p.zo + rfac_inner * sin_eta
+                val, (psir, psiz) = FastInterpolations.value_gradient(p.psi_in, (r, z); hint=p.psi_hint)
+                fx = val - psi0
+                return (fx, fx / (psir * cos_eta + psiz * sin_eta))
+            end
+            return Eq.find_zero(fg, rfac, Eq.Roots.Newton();
+                atol=1e-12 * abs(psi0), rtol=1e-12, maxevals=50)
+        end
+
+        function ref_direct_refine_bf(rfac::Float64, eta::Float64, psi0::Float64, p::Eq.FieldLineDerivParams)::Float64
+            sin_eta, cos_eta = sincos(eta)
+            function f(rfac_inner)
+                r = p.ro + rfac_inner * cos_eta
+                z = p.zo + rfac_inner * sin_eta
+                Eq.direct_get_bfield!(p.bfield, r, z, p.psi_in, p.sq_in,
+                    p.sq_in_deriv, p.psio; derivs=0, hint=p.psi_hint,
+                    sq_hint=p.sq_hint, need_profiles=false)
+                return p.bfield.psi - psi0
+            end
+            function fp(rfac_inner)
+                r = p.ro + rfac_inner * cos_eta
+                z = p.zo + rfac_inner * sin_eta
+                Eq.direct_get_bfield!(p.bfield, r, z, p.psi_in, p.sq_in,
+                    p.sq_in_deriv, p.psio; derivs=1, hint=p.psi_hint,
+                    sq_hint=p.sq_hint, need_profiles=false)
+                return p.bfield.psir * cos_eta + p.bfield.psiz * sin_eta
+            end
+            return Eq.find_zero((f, fp), rfac, Eq.Roots.Newton();
+                atol=1e-12 * abs(psi0), rtol=1e-12, maxevals=50)
+        end
+
+        # Pass refine_fn as a concrete argument (no captured closure) so @optlevel 0 in test/runtests.jl
+        # does not box the callee or params.
+        function measure_refine_alloc(refine_fn, rf::Float64, eta::Float64, psi0::Float64, p)
+            refine_fn(rf, eta, psi0, p)
+            return @allocated refine_fn(rf, eta, psi0, p)
+        end
+
+        # 144 real off-surface points across near-axis, mid-radius, and near-separatrix surfaces,
+        # covering both tiny Vern9-scale perturbations (0, 1e-13, 1e-12) and large (±1e-4) offsets.
+        pts = NTuple{3,Float64}[]
+        perts = (0.0, 1e-13, 1e-12, -1e-11, 1e-4, -1e-4)
+        for ipsi in (2, 16, 32, 48, 60, 65)
+            pf = eq.rzphi_xs[ipsi]
+            psi0 = psio * (1.0 - pf)
+            for k in 1:4
+                th = (k - 1) / 4 + 0.03 * ipsi / 65
+                r2 = eq.rzphi_rsquared((pf, th))
+                off = eq.rzphi_offset((pf, th))
+                eta = 2π * (th + off)
+                r_base = sqrt(r2)
+                for pert in perts
+                    push!(pts, (r_base * (1.0 + pert), eta, psi0))
+                end
+            end
+        end
+        @test length(pts) == 144
+
+        # Warm up helper specialization before allocation check
+        measure_refine_alloc(Eq.direct_refine, pts[1]..., params_inline)
+        max_dr = 0.0
+        max_dr_bf = 0.0
+        max_alloc = 0
+        for (rf, eta, psi0) in pts
+            r_ref = ref_direct_refine_vg(rf, eta, psi0, params_ref)
+            r_ref_bf = ref_direct_refine_bf(rf, eta, psi0, params_ref)
+            r_new = Eq.direct_refine(rf, eta, psi0, params_inline)
+            max_dr = max(max_dr, abs(r_new - r_ref))
+            max_dr_bf = max(max_dr_bf, abs(r_new - r_ref_bf))
+            max_alloc = max(max_alloc, measure_refine_alloc(Eq.direct_refine, rf, eta, psi0, params_inline))
+        end
+        @test max_dr == 0.0
+        @test max_dr_bf <= 4 * eps(Float64)
+        @test max_alloc == 0
+
+        # Edge cases matching Roots.Newton semantics:
+        # 1. Non-finite inputs fail loudly with Roots.ConvergenceFailed.
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(NaN, 0.0, psio * 0.5, params_inline)
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(Inf, 0.0, psio * 0.5, params_inline)
+
+        # 2. Zero derivative on a flat cubic spline: non-zero residual fails loudly, exact zero returns rfac.
+        flat_xs = collect(range(0.0, 4.0; length=6))
+        flat_ys = collect(range(-2.0, 2.0; length=6))
+        flat_psi = cubic_interp((flat_xs, flat_ys), fill(1.5, 6, 6); extrap=ExtendExtrap())
+        flat_params = Eq.FieldLineDerivParams(
+            2.0, 0.0, flat_psi, rp.sq_in, deriv1(rp.sq_in),
+            1.5, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(0.3, 0.5, 1.0, flat_params)
+        @test Eq.direct_refine(0.3, 0.5, 1.5, flat_params) == 0.3
+
+        # 3. Unreachable root on a positive convex quadratic (always >= 1.0, target 0.0): max-iter fails loudly.
+        quad_psi = cubic_interp((flat_xs, flat_ys), [1.0 + (x - 2.0)^2 + y^2 for x in flat_xs, y in flat_ys]; extrap=ExtendExtrap())
+        quad_params = Eq.FieldLineDerivParams(
+            2.0, 0.0, quad_psi, rp.sq_in, deriv1(rp.sq_in),
+            1.0, 0, 0, 0, 0, Eq.DirectBField(), (Ref(1), Ref(1)), Ref(1)
+        )
+        @test_throws Eq.Roots.ConvergenceFailed Eq.direct_refine(0.5, 0.0, 0.0, quad_params)
     end
 
     @testset "Construction guards dead equilibrium_gse! on diagnose flags" begin
