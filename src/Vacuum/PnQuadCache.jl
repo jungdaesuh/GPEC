@@ -15,21 +15,18 @@ const (_PN_TG02, _PN_WANUMR) = let
     (tg02, wanumr)
 end
 
+
 # ── Per-n sinh/cosh cache ────────────────────────────────────────────────────
 
 """
     PnQuadEntry
 
-Cached hyperbolic quadrature values for the 32-point Gaussian quadrature at toroidal mode number `n`,
+Cached hyperbolic quadrature products for the 32-point Gaussian quadrature at toroidal mode number `n`,
 stored as fixed 32-tuples indexed by Gauss node `ig` (so the hot kernel loop has no heap indirections),
 plus the n-only scale factors of the final Legendre values.
 
 ## Fields
 
-  - `sinh::NTuple{32,Float64}`: `sinh(tg0²/(2n))` at the 32 Gauss nodes
-  - `cosh::NTuple{32,Float64}`: `cosh(tg0²/(2n))` at the 32 Gauss nodes
-  - `sinhp::NTuple{32,Float64}`: `sinh(tg0²/(2n+2))` at the 32 Gauss nodes
-  - `coshp::NTuple{32,Float64}`: `cosh(tg0²/(2n+2))` at the 32 Gauss nodes
   - `sh2::NTuple{32,Float64}`: `sinh²(tg0²/(2n))` at the 32 Gauss nodes
   - `shch::NTuple{32,Float64}`: `sinh(tg0²/(2n)) * cosh(tg0²/(2n))` at the 32 Gauss nodes
   - `shp2::NTuple{32,Float64}`: `sinh²(tg0²/(2n+2))` at the 32 Gauss nodes
@@ -38,11 +35,6 @@ plus the n-only scale factors of the final Legendre values.
   - `gauss_norm_np1::Float64`: `√2 / ((n+1) √π Γ(-1/2 - n))` prefactor for `P^{n+1}_{-1/2}`
 """
 struct PnQuadEntry
-    sinh::NTuple{32,Float64}
-    cosh::NTuple{32,Float64}
-    sinhp::NTuple{32,Float64}
-    coshp::NTuple{32,Float64}
-
     sh2::NTuple{32,Float64}
     shch::NTuple{32,Float64}
     shp2::NTuple{32,Float64}
@@ -127,5 +119,5 @@ function _make_pn_quad_entry(n::Int)
     gauss_norm_n = sqtwo / (n * sqpi * gamn)
     gauss_norm_np1 = sqtwo / ((n + 1.0) * sqpi * gamp)
 
-    return PnQuadEntry(sh, ch, shp, chp, sh2, shch, shp2, shchp, gauss_norm_n, gauss_norm_np1)
+    return PnQuadEntry(sh2, shch, shp2, shchp, gauss_norm_n, gauss_norm_np1)
 end
