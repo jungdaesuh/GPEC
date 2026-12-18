@@ -46,7 +46,23 @@ using HDF5
             GPEC.Utilities.preserve_input_option_presence!(file, Dict{String,Any}(); options=option_specs)
             @test read(file["Input/gpec_toml_raw"]) == raw
         end
+
+        # Registered opt-in Ballooning control defaults are stripped only when implicit and at default.
+        for explicit in (false, true), nondefault in (false, true)
+            inputs = Dict{String,Any}()
+            written = Dict{String,Any}("Ballooning" => Dict{String,Any}("unrelated" => 0.125, "fast_alpha_scan" => nondefault))
+            explicit && (inputs["Ballooning"] = Dict{String,Any}("fast_alpha_scan" => nondefault))
+            h5open(joinpath(dir, "bal_$(explicit)_$(nondefault).h5"), "w") do file
+                file["Input/gpec_toml_raw"] = sprint(TOML.print, written)
+                GPEC.Utilities.preserve_input_option_presence!(file, inputs)
+                actual = TOML.parse(read(file["Input/gpec_toml_raw"]))
+                expected = deepcopy(written)
+                (!explicit && !nondefault) && delete!(expected["Ballooning"], "fast_alpha_scan")
+                @test actual == expected
+            end
+        end
     end
+    @test !GPEC.Ballooning().fast_alpha_scan
 end
 
 # Structural equality, NaN-aware, through dictionaries, arrays and the fields of structs.
@@ -109,7 +125,8 @@ end
         open(io -> TOML.print(io, inputs), joinpath(dir, "gpec.toml"), "w")
         deck_run = GPEC.main([dir])
         deck_h5 = joinpath(dir, "gpec.h5")
-        # The record states every default explicitly, and replaying it reproduces the run.
+        @test !haskey(recorded(deck_h5)["Ballooning"], "fast_alpha_scan")
+        # Replaying the recorded defaults reproduces the run.
         rerun = GPEC.main([deck_h5, "--output-dir", joinpath(dir, "rerun")])
         @test rerun.ffs.free_boundary.et == deck_run.ffs.free_boundary.et
         @test rerun.pe.forcing_b == deck_run.pe.forcing_b
