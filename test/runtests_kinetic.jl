@@ -1390,4 +1390,326 @@ end
         @test hits_ex[] == 0
         @test isapprox(v_ex_fus, v_ex_sep; rtol=1e-10)
     end
+
+    # =========================================================================
+    # G-4.1: 9-band Toeplitz kinetic metric splines vs independent dense splines
+    # =========================================================================
+    @testset "G-4.1 KineticMetricBandInterp vs dense splines" begin
+        FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+        UT = GeneralizedPerturbedEquilibrium.Utilities
+        eq_config = GeneralizedPerturbedEquilibrium.Equilibrium.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+            grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995, mpsi=16, mtheta=128, flux_surface_rtol=1e-7)
+        equil = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(eq_config, GeneralizedPerturbedEquilibrium.Equilibrium.SolovevConfig())
+        ctrl = FFS.ForceFreeStatesControl(; nn_low=1, nn_high=3, qlow=1.02, qhigh=1e3, singfac_min=1e-4, truncate_at_rational_offset=false)
+        mlow = -4
+        mhigh = 6
+        mpert = mhigh - mlow + 1
+
+        function make_intr(nlow, nhigh)
+            intr = FFS.ForceFreeStatesInternal()
+            intr.nlow, intr.nhigh, intr.npert = nlow, nhigh, nhigh - nlow + 1
+            FFS.sing_lim!(intr, ctrl, equil)
+            intr.mlow, intr.mhigh, intr.mpert = mlow, mhigh, mpert
+            intr.numpert_total = intr.mpert * intr.npert
+            return intr
+        end
+
+        metric = FFS.make_metric(equil, mpert)
+        mpsi = metric.mpsi
+
+        # Independent dense spline oracle built straight from the nodal equations (pre-G-4.1 formula).
+        function dense_kinetic_metric_oracle(equil_, intr_, metric_)
+            (; mpert, nlow, nhigh, mlow, mhigh) = intr_
+            mpsi_ = metric_.mpsi
+            mtheta_ = metric_.mtheta
+            chi1 = 2π * equil_.psio
+            fmodb_fs = zeros(Float64, mpsi_, mtheta_, 8)
+            hint = Ref(1)
+            p1_vec = [equil_.profiles.P_deriv(metric_.xs[i]; hint=hint) for i in 1:mpsi_]
+            for jtheta in 1:mtheta_, ipsi in 1:mpsi_
+                theta_norm = equil_.rzphi_ys[jtheta]
+                p1 = p1_vec[ipsi]
+                q = equil_.profiles.q_spline.y[ipsi]
+                r_coord_sq = equil_.rzphi_rsquared.nodal_derivs.partials[1, ipsi, jtheta]
+                eta_offset = equil_.rzphi_offset.nodal_derivs.partials[1, ipsi, jtheta]
+                jac = equil_.rzphi_jac.nodal_derivs.partials[1, ipsi, jtheta]
+                jac1 = equil_.rzphi_jac.nodal_derivs.partials[2, ipsi, jtheta]
+                rfac = sqrt(r_coord_sq)
+                eta = 2π * (theta_norm + eta_offset)
+                rs = equil_.ro + rfac * cos(eta)
+                fx1 = equil_.rzphi_rsquared.nodal_derivs.partials[2, ipsi, jtheta]
+                fx2 = equil_.rzphi_offset.nodal_derivs.partials[2, ipsi, jtheta]
+                fx3 = equil_.rzphi_nu.nodal_derivs.partials[2, ipsi, jtheta]
+                fy1 = equil_.rzphi_rsquared.nodal_derivs.partials[3, ipsi, jtheta]
+                fy2 = equil_.rzphi_offset.nodal_derivs.partials[3, ipsi, jtheta]
+                fy3 = equil_.rzphi_nu.nodal_derivs.partials[3, ipsi, jtheta]
+                v11 = fx1 / (2.0 * rfac)
+                v12 = fx2 * 2π * rfac
+                v13 = fx3 * rs
+                v21 = fy1 / (2.0 * rfac)
+                v22 = (1.0 + fy2) * 2π * rfac
+                v23 = fy3 * rs
+                v33 = 2π * rs
+                g12 = v11 * v21 + v12 * v22 + v13 * v23
+                g13 = v33 * v13
+                g22 = v21^2 + v22^2 + v23^2
+                g23 = v23 * v33
+                g33 = v33^2
+                B = equil_.eqfun_B.nodal_derivs.partials[1, ipsi, jtheta]
+                dBdpsi = equil_.eqfun_B.nodal_derivs.partials[2, ipsi, jtheta]
+                dBdtheta = equil_.eqfun_B.nodal_derivs.partials[3, ipsi, jtheta]
+                b2h = B^2 / 2
+                b2hp = B * dBdpsi
+                b2ht = B * dBdtheta
+                eqfun_fy2 = equil_.eqfun_metric1.nodal_derivs.partials[3, ipsi, jtheta]
+                eqfun_fy3 = equil_.eqfun_metric2.nodal_derivs.partials[3, ipsi, jtheta]
+                fmodb_fs[ipsi, jtheta, 1] = jac * (p1 + b2hp) - chi1^2 * b2ht * (g12 + q * g13) / (jac * b2h * 2)
+                fmodb_fs[ipsi, jtheta, 2] = chi1^2 * b2ht * (g23 + q * g33) / (jac * b2h * 2)
+                fmodb_fs[ipsi, jtheta, 3] = jac * b2h * 2
+                fmodb_fs[ipsi, jtheta, 4] = jac1 * b2h * 2 - chi1^2 * b2h * 2 * eqfun_fy2
+                fmodb_fs[ipsi, jtheta, 5] = -2π * chi1^2 / jac * (g12 + q * g13)
+                fmodb_fs[ipsi, jtheta, 6] = chi1^2 * b2h * 2 * eqfun_fy3
+                fmodb_fs[ipsi, jtheta, 7] = 2π * chi1^2 / jac * (g23 + q * g33)
+                fmodb_fs[ipsi, jtheta, 8] = 2π * chi1^2 / jac * (g22 + q * g23)
+            end
+            fc = UT.FourierCoefficients(metric_.xs, metric_.ys, fmodb_fs, mpert - 1)
+            npert_ = nhigh - nlow + 1
+            sf = zeros(ComplexF64, mpsi_, mpert^2 * npert_)
+            tf = zeros(ComplexF64, mpsi_, mpert^2 * npert_)
+            xf = zeros(ComplexF64, mpsi_, mpert^2 * npert_)
+            yf = zeros(ComplexF64, mpsi_, mpert^2 * npert_)
+            zf = zeros(ComplexF64, mpsi_, mpert^2 * npert_)
+            sb = Vector{ComplexF64}(undef, 2mpert - 1)
+            tb = similar(sb)
+            xb = similar(sb)
+            y1b = similar(sb)
+            y2b = similar(sb)
+            z1b = similar(sb)
+            z2b = similar(sb)
+            z3b = similar(sb)
+            for ipsi in 1:mpsi_
+                q = equil_.profiles.q_spline.y[ipsi]
+                for m in 0:(mpert-1)
+                    sb[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 1)
+                    tb[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 2)
+                    xb[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 3)
+                    y1b[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 4)
+                    y2b[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 5)
+                    z1b[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 6)
+                    z2b[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 7)
+                    z3b[mpert-m] = UT.get_complex_coeff(fc, ipsi, m, 8)
+                end
+                for k in 1:(mpert-1)
+                    sb[k+mpert] = conj(sb[mpert-k])
+                    tb[k+mpert] = conj(tb[mpert-k])
+                    xb[k+mpert] = conj(xb[mpert-k])
+                    y1b[k+mpert] = conj(y1b[mpert-k])
+                    y2b[k+mpert] = conj(y2b[mpert-k])
+                    z1b[k+mpert] = conj(z1b[mpert-k])
+                    z2b[k+mpert] = conj(z2b[mpert-k])
+                    z3b[k+mpert] = conj(z3b[mpert-k])
+                end
+                for n in nlow:nhigh
+                    boff = (n - nlow) * mpert^2
+                    for m1 in mlow:mhigh
+                        ipert = m1 - mlow + 1
+                        for dm in (1-ipert):(mpert-ipert)
+                            m2 = m1 + dm
+                            jpert = ipert + dm
+                            dmidx = dm + mpert
+                            iflat = boff + ipert + (jpert - 1) * mpert
+                            sf[ipsi, iflat] = sb[dmidx]
+                            tf[ipsi, iflat] = tb[dmidx]
+                            xf[ipsi, iflat] = xb[dmidx]
+                            yf[ipsi, iflat] = y1b[dmidx] + im * (m2 - n * q) * y2b[dmidx]
+                            zf[ipsi, iflat] = z1b[dmidx] + im * (m2 * z2b[dmidx] + n * z3b[dmidx])
+                        end
+                    end
+                end
+            end
+            opts = (; extrap=ExtendExtrap())
+            return (;
+                smats=cubic_interp(metric_.xs, Series(sf); opts...),
+                tmats=cubic_interp(metric_.xs, Series(tf); opts...),
+                xmats=cubic_interp(metric_.xs, Series(xf); opts...),
+                ymats=cubic_interp(metric_.xs, Series(yf); opts...),
+                zmats=cubic_interp(metric_.xs, Series(zf); opts...))
+        end
+
+        test_psis = vcat(
+            [metric.xs[1], metric.xs[mpsi÷2], metric.xs[end]],
+            collect(range(0.013, 0.987; length=17)),
+            [0.0, 1.002])  # includes both interior off-knot points and ExtendExtrap bounds
+
+        for (nlo, nhi) in ((1, 1), (1, 2), (1, 3))
+            intr = make_intr(nlo, nhi)
+            npert = nhi - nlo + 1
+            band = FFS.build_kinetic_metric_matrices(equil, intr, metric)
+            dense = dense_kinetic_metric_oracle(equil, intr, metric)
+
+            out_buf = Vector{ComplexF64}(undef, mpert^2 * npert)
+            b1 = Vector{ComplexF64}(undef, mpert)
+            b3 = Vector{ComplexF64}(undef, 3 * mpert)
+            for name in (:smats, :tmats, :xmats, :ymats, :zmats)
+                itp = band[name]
+                ref = dense[name]
+                @test itp isa FFS.KineticMetricBandInterp
+                hint = Ref(1)
+                bhint = Ref(1)
+                bbuf = name in (:smats, :tmats, :xmats) ? b1 : b3
+                max_rel = 0.0
+                for psi in test_psis
+                    v_ref = ref(psi)
+                    v_alloc = itp(psi)
+                    itp(out_buf, psi; hint=hint, buf=bbuf)
+                    @test out_buf == v_alloc
+                    rel = KF.norm(v_alloc - v_ref) / max(KF.norm(v_ref), 1e-30)
+                    max_rel = max(max_rel, rel)
+                    for k in 1:npert
+                        blk = FFS.kinetic_metric_block(itp, psi, mpert, k; hint=bhint)
+                        blk_ref = reshape(v_ref[((k-1)*mpert^2+1):(k*mpert^2)], mpert, mpert)
+                        @test KF.norm(blk - blk_ref) / max(KF.norm(blk_ref), 1e-30) < 1e-14
+                    end
+                end
+                @test max_rel < 1e-14
+            end
+
+            # Boundary/contract validation guards
+            @test_throws DimensionMismatch band.smats(Vector{ComplexF64}(undef, mpert^2 * npert - 1), 0.3)
+            @test_throws DimensionMismatch band.ymats(out_buf, 0.3; buf=b1)
+            @test_throws DimensionMismatch FFS.kinetic_metric_block(band.smats, 0.3, mpert + 1, 1)
+            @test_throws BoundsError FFS.kinetic_metric_block(band.smats, 0.3, mpert, 0)
+            @test_throws BoundsError FFS.kinetic_metric_block(band.smats, 0.3, mpert, npert + 1)
+
+            if npert == 3
+                @test Base.summarysize(band) < 0.15 * Base.summarysize(dense)
+            end
+        end
+    end
+
+    # =========================================================================
+    # G-4.4: Species-invariant CalculatedKineticMatrices & hoisted _jbb_deweight!
+    # =========================================================================
+    @testset "G-4.4 species-invariant CKM and _jbb_deweight! parity" begin
+        E = GeneralizedPerturbedEquilibrium.Equilibrium
+        FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+        UT = GeneralizedPerturbedEquilibrium.Utilities
+        eq_config = E.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+            grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995, mpsi=16, mtheta=64, flux_surface_rtol=1e-7)
+        equil = E.PlasmaEquilibrium(eq_config, E.SolovevConfig())
+
+        # (a) Hoisted inv_jbb _jbb_deweight! matches the 7-arg (psi, equil) overload to < 1e-14.
+        mth = length(equil.rzphi_ys) - 1
+        ft = UT.FourierTransforms.FourierTransform(mth, 7, -3)
+        modes = ComplexF64[0.1 * k + 0.03im * (-1)^k for k in 1:7]
+        out_ref = zeros(ComplexF64, 7)
+        out_new = zeros(ComplexF64, 7)
+        tbuf = Vector{ComplexF64}(undef, mth)
+        psi_test = 0.42
+        KF._jbb_deweight!(out_ref, modes, ft, psi_test, equil, mth, tbuf)
+        inv_jbb = [1.0 / (equil.rzphi_jac((psi_test, (j - 1) / mth)) * equil.eqfun_B((psi_test, (j - 1) / mth))^2) for j in 1:mth]
+        KF._jbb_deweight!(out_new, modes, ft, inv_jbb, tbuf)
+        @test KF.norm(out_new - out_ref) / max(KF.norm(out_ref), 1e-30) < 1e-14
+
+        # (b) Multi-species CKM matches the sum of independent single-species CKM calls,
+        # zeros psi > 1, and handles empty species.
+        psi_k = collect(range(0.0, 1.0; length=21))
+        kdata = E.KineticProfileData(;
+            psi=psi_k,
+            n_i=@.(5.0e19 * (1.0 - 0.5 * psi_k)),
+            n_e=@.(5.5e19 * (1.0 - 0.5 * psi_k)),
+            T_i=@.(2.0e3 * (1.0 - 0.5 * psi_k)),
+            T_e=@.(2.5e3 * (1.0 - 0.5 * psi_k)),
+            omega_E=@.(2.0e4 * (1.0 - 0.4 * psi_k)))
+        kprof = E.kinetic_profile_splines(kdata; zi=1, zimp=6, mi=2, mimp=12, chi1=2π * equil.psio)
+        sp_ion = E.ResolvedNTVSpecies(1, 2, false, "D", kprof)
+        sp_ele = E.ResolvedNTVSpecies(-1, 0, true, "e", kprof)
+
+        ctrl_ffs = FFS.ForceFreeStatesControl(; nn_low=1, nn_high=2, qlow=1.02, qhigh=1e3, singfac_min=1e-4, truncate_at_rational_offset=false)
+        intr = FFS.ForceFreeStatesInternal()
+        intr.nlow, intr.nhigh, intr.npert = 1, 2, 2
+        FFS.sing_lim!(intr, ctrl_ffs, equil)
+        intr.mlow, intr.mhigh = -2, 3
+        intr.mpert = 6
+        intr.numpert_total = intr.mpert * intr.npert
+        metric = FFS.make_metric(equil, intr.mpert)
+        kf_ctrl = KF.KineticForcesControl(; bounce_harmonic_max=1, rtol_pitch=1e-2, axis_validity_suppression=false)
+        psis_eval = [0.25, 0.65, 1.05]
+
+        kw_both, kt_both = KF.compute_calculated_kinetic_matrices(
+            ctrl_ffs, equil, intr, metric, nothing;
+            kf_ctrl, kinetic_profiles=kprof, species=[sp_ion, sp_ele], psis=psis_eval)
+        kw_i, kt_i = KF.compute_calculated_kinetic_matrices(
+            ctrl_ffs, equil, intr, metric, nothing;
+            kf_ctrl, kinetic_profiles=kprof, species=[sp_ion], psis=psis_eval)
+        kw_e, kt_e = KF.compute_calculated_kinetic_matrices(
+            ctrl_ffs, equil, intr, metric, nothing;
+            kf_ctrl, kinetic_profiles=kprof, species=[sp_ele], psis=psis_eval)
+
+        @test KF.norm(kw_both - (kw_i + kw_e)) / max(KF.norm(kw_i + kw_e), 1e-30) < 1e-12
+        @test KF.norm(kt_both - (kt_i + kt_e)) / max(KF.norm(kt_i + kt_e), 1e-30) < 1e-12
+        @test all(iszero, view(kw_both, 3, :, :))
+        @test all(iszero, view(kt_both, 3, :, :))
+
+        kw_empty, kt_empty = KF.compute_calculated_kinetic_matrices(
+            ctrl_ffs, equil, intr, metric, nothing;
+            kf_ctrl, kinetic_profiles=kprof, species=E.ResolvedNTVSpecies[], psis=psis_eval)
+        @test all(iszero, kw_empty) && all(iszero, kt_empty)
+    end
+
+    @testset "Pitch spline lookup, scalar fast path, and scratch pools" begin
+        # _SharedHarmonicFbnce & _eval_fbnce_scalar match direct CubicSeriesInterpolant evaluation.
+        lam_grid = sort(vcat(collect(range(0.0, 0.72; length=17)), collect(range(0.73, 1.15; length=19))))
+        wb_col = @. 2.5e4 * (1.0 + 0.1 * lam_grid)
+        wd_col = @. 1.2e4 * (0.5 - 0.3 * lam_grid)
+        djdj_cols = [sin((j - 3) * 0.4 + 2.1 * lam_grid[i]) + 0.2 * cos(lam_grid[i]) for i in eachindex(lam_grid), j in 3:7]
+        fb_mat = hcat(wb_col, wd_col, djdj_cols)
+        fb_shared = cubic_interp(lam_grid, Series(fb_mat); bc=CubicFit())
+        bhat = 1.35
+        dhat = 0.85
+        fb_l0 = KF._SharedHarmonicFbnce(fb_shared, 5, bhat, dhat)
+        lmin, lmax = KF._fbnce_lambda_bounds(fb_l0)
+        @test lmin == first(lam_grid) && lmax == last(lam_grid)
+        hint_s = Ref(1)
+        hint_r = Ref(1)
+        fbuf = Vector{ComplexF64}(undef, 3)
+        for lam in range(lmin, lmax; length=25)
+            wb_s, wd_s, fl_s = KF._eval_fbnce_scalar(fb_l0, fbuf, lam, hint_s)
+            vref = fb_shared(lam; hint=hint_r)
+            @test isapprox(wb_s, bhat * vref[1]; rtol=1e-15, atol=0.0)
+            @test isapprox(wd_s, dhat * vref[2]; rtol=1e-15, atol=0.0)
+            @test isapprox(fl_s, ComplexF64(vref[5], 0.0); rtol=1e-15, atol=0.0)
+        end
+        # Custom callable fbnce fallback in _eval_fbnce_scalar.
+        custom_fb = (out, lam; hint=nothing) -> (out[1] = 10.0; out[2] = -2.0; out[3] = 3.0 + 0.5im; out)
+        @test KF._eval_fbnce_scalar(custom_fb, fbuf, 0.5, Ref(1)) == (10.0, -2.0, 3.0 + 0.5im)
+
+        # Scalar-path nqty==1 matches vector-path kernel and pools pitch scratch cleanly.
+        fb_1 = cubic_interp(lam_grid, Series(hcat(wb_col, wd_col, djdj_cols[:, 3])); bc=CubicFit())
+        fb_2 = cubic_interp(lam_grid, Series(hcat(wb_col, wd_col, djdj_cols[:, 3], djdj_cols[:, 4])); bc=CubicFit())
+        KF._reset_pitch_caches!()
+        @test isempty(KF._PITCH_SCALAR_SCRATCH_POOL) && isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
+        @test KF._PITCH_SCRATCH_HITS[] == 0
+        for _ in 1:5
+            res_s = KF.integrate_pitch_gar_quadgk(1e3, 2e3, 5e4, 1e3, 0.725, 0.3, 2.0,
+                fb_1, [1.0], 1, 0, 1, 1.0, 1.0, 0.5, "fgar"; pitch_atol=1e-6, pitch_rtol=1e-4)
+            res_v = KF.integrate_pitch_gar_quadgk(1e3, 2e3, 5e4, 1e3, 0.725, 0.3, 2.0,
+                fb_2, [1.0, 1.0], 2, 0, 1, 1.0, 1.0, 0.5, "fgar"; pitch_atol=1e-6, pitch_rtol=1e-4)
+            @test length(res_s) == 1
+            @test isapprox(res_s[1], res_v[1]; rtol=1e-12)
+        end
+        @test KF._PITCH_SCRATCH_HITS[] > 0
+        @test length(KF._PITCH_SCALAR_SCRATCH_POOL) == 1
+        @test length(KF._PITCH_VECTOR_SCRATCH_POOL[(4, 2)]) == 1
+
+        # Oversized scratch buffer must be rejected on checkin rather than retained in pools.
+        KF._reset_pitch_caches!()
+        big_p = KF._PitchScalarScratch()
+        resize!(big_p.esegbuf, KF._PITCH_SCRATCH_MAX_SEGS + 1)
+        KF._checkin_pitch_scalar_scratch!(big_p)
+        @test isempty(KF._PITCH_SCALAR_SCRATCH_POOL)
+        KF._reset_pitch_caches!()
+        @test isempty(KF._PITCH_SCALAR_SCRATCH_POOL) && isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
+        @test KF._PITCH_SCRATCH_HITS[] == 0
+    end
 end
