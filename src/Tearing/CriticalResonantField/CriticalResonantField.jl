@@ -5,7 +5,7 @@ module CriticalResonantField
 
 using Printf
 
-using ..InnerLayer: InnerLayerModel, layer_response
+using ..InnerLayer: InnerLayerModel, SLAYERModel, layer_response
 
 include("TorqueBalance.jl")
 
