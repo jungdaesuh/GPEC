@@ -1,5 +1,88 @@
 using TOML
 
+function _d3_check_energy_segbuf_alloc(pk_s, pk_n)
+    kf = GeneralizedPerturbedEquilibrium.KineticForces
+    _integ = kf._integrate_energy_fast
+    function _run(integ, pk_s_, pk_n_)
+        eseg = GeneralizedPerturbedEquilibrium.KineticForces._alloc_energy_segbuf()
+        pts = Vector{Float64}(undef, GeneralizedPerturbedEquilibrium.KineticForces.MAX_ENERGY_BREAKS)
+        integ(pk_s_, 1e-10, 1e-8, eseg, pts)
+        a_smooth = @allocated integ(pk_s_, 1e-10, 1e-8, eseg, pts)
+        a_narrow_first = @allocated integ(pk_n_, 1e-10, 1e-8, eseg, pts)
+        nsegs = length(eseg)
+        val_narrow = integ(pk_n_, 1e-10, 1e-8, eseg, pts)
+        a_narrow_repeat = @allocated integ(pk_n_, 1e-10, 1e-8, eseg, pts)
+        return a_smooth, a_narrow_first, a_narrow_repeat, nsegs, val_narrow
+    end
+    _run(_integ, pk_s, pk_n)
+    return _run(_integ, pk_s, pk_n)
+end
+
+# Zero-allocation check: a type-specialized SIMD call with the preallocated `segbuf` and the hit
+# counter created outside the measured expression (so `@allocated` sees only the integral).
+function _d3_check_gk15_simd_alloc(f, pts, atol, rtol)
+    integ = GeneralizedPerturbedEquilibrium.KineticForces._gk15_integrate_u
+    make_segbuf = GeneralizedPerturbedEquilibrium.KineticForces._alloc_energy_segbuf
+    function _run(f_, pts_, segs, hits)
+        integ(f_, pts_, length(pts_), atol, rtol, segs, hits)
+        a = @allocated integ(f_, pts_, length(pts_), atol, rtol, segs, hits)
+        I, _ = integ(f_, pts_, length(pts_), atol, rtol, segs, hits)
+        return a, hits[], length(segs), I
+    end
+    segs = make_segbuf()
+    hits = Ref(0)
+    _run(f, pts, segs, hits)
+    return _run(f, pts, segs, hits)
+end
+
+# Production-path activation probe: run the energy integral with a SIMD hit counter, then recover
+# the exact number of segment evaluations (initial panels + 2 per refinement) from an `atol = Inf`
+# dry run that stops right after the initial panels.  Returns (val, hits, total_evals, nfinal, alloc).
+function _d3_check_energy_simd_activation(pk, atol, rtol)
+    integ = GeneralizedPerturbedEquilibrium.KineticForces._integrate_energy_fast
+    make_segbuf = GeneralizedPerturbedEquilibrium.KineticForces._alloc_energy_segbuf
+    maxbreaks = GeneralizedPerturbedEquilibrium.KineticForces.MAX_ENERGY_BREAKS
+    segs = make_segbuf()
+    pts = Vector{Float64}(undef, maxbreaks)
+    hits = Ref(0)
+    val = integ(pk, atol, rtol, segs, pts, hits)
+    nfinal = length(segs)
+    segs0 = make_segbuf()
+    pts0 = Vector{Float64}(undef, maxbreaks)
+    integ(pk, Inf, 0.0, segs0, pts0)
+    ninit = length(segs0)
+    total = ninit + 2 * (nfinal - ninit)
+    alloc = @allocated integ(pk, atol, rtol, segs, pts)
+    return val, hits[], total, nfinal, alloc
+end
+
+# Sum of the fixed G7-K15 rule over the *same* panel partition with no adaptivity: a deterministic
+# per-segment parity reference for the SIMD path (the scalar path is bit-identical to QuadGK).
+function _d3_gk15_fixed_sum(f, pts, npts, segbuf, scalar::Bool)
+    seg_scalar = GeneralizedPerturbedEquilibrium.KineticForces._gk15_segment_scalar
+    seg_simd = GeneralizedPerturbedEquilibrium.KineticForces._gk15_segment
+    resize!(segbuf, npts - 1)
+    I = zero(ComplexF64)
+    @inbounds for i in 1:npts-1
+        seg = scalar ? seg_scalar(f, pts[i], pts[i+1]) : seg_simd(f, pts[i], pts[i+1])
+        segbuf[i] = seg
+        I += seg.I
+    end
+    return I
+end
+
+function _k4b_alloc_and_val(pk_co, atol, rtol)
+    integ = GeneralizedPerturbedEquilibrium.KineticForces._integrate_energy_co_counter_fast
+    seg = GeneralizedPerturbedEquilibrium.KineticForces._alloc_energy_segbuf()
+    pts = Vector{Float64}(undef, GeneralizedPerturbedEquilibrium.KineticForces.MAX_ENERGY_BREAKS)
+    hits = Ref(0)
+    integ(pk_co, atol, rtol, seg, pts, hits)
+    hits[] = 0
+    alloc = @allocated integ(pk_co, atol, rtol, seg, pts, hits)
+    val = integ(pk_co, atol, rtol, seg, pts, hits)
+    return val, hits[], alloc
+end
+
 @testset "KineticForces Unit Tests" begin
 
     KF = GeneralizedPerturbedEquilibrium.KineticForces
@@ -967,5 +1050,344 @@ using TOML
             end
             @test FFS.evaluate_fbar_condition(psi, kin12, equil, intr12) == maximum(conds12)
         end
+    end
+
+    @testset "_alloc_energy_segbuf smooth-to-narrow-pole zero allocation" begin
+        pk_smooth = KF.EnergyKernelParams(
+            KF.EnergyParams(1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1, "harmonic", "maxwellian", 1.0, false))
+        pk_narrow = KF.EnergyKernelParams(
+            KF.EnergyParams(1e3, 2e3, -5e4, 1e4, 2e5, 0.01, 1.0, 1, "harmonic", "maxwellian", 1.0, false))
+        a_smooth, a_narrow_first, a_narrow_repeat, nsegs, val_narrow =
+            _d3_check_energy_segbuf_alloc(pk_smooth, pk_narrow)
+        @test isfinite(val_narrow)
+        @test 16 <= nsegs <= 128
+        @test a_smooth == 0
+        @test a_narrow_first == 0
+        @test a_narrow_repeat == 0
+    end
+
+    @testset "_gk15 matches QuadGK cached rule and exact final panel sum" begin
+        p_smooth = KF.EnergyParams(1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1,
+            "harmonic", "maxwellian", 1.0, false)
+        pk = KF.EnergyKernelParams(p_smooth)
+        f = KF.ResonantIntegrandU(pk, 0, zero(ComplexF64), zero(ComplexF64),
+            zero(ComplexF64), zero(ComplexF64))
+        pts = [0.0, sqrt(KF.X_ENERGY_MAX)]
+
+        # (a) The scalar fallback reproduces QuadGK's cached rule bit for bit: node order and
+        # accumulation order both match `QuadGK.evalrule`, so panels, errors and heap ties are exact.
+        atol = 2.75912435e-9
+        segs = KF._alloc_energy_segbuf()
+        qsegs = KF._alloc_energy_segbuf()
+        I, E = KF._gk15_integrate_u_scalar(f, pts, length(pts), atol, 0.0, segs)
+        qI, qE = KF.quadgk(f, pts...; atol=atol, rtol=0.0, segbuf=qsegs)
+        @test I == qI
+        @test E == qE
+        @test length(segs) == length(qsegs)
+        @test sort(segs; by=s -> (s.a, s.b)) == sort(qsegs; by=s -> (s.a, s.b))
+
+        # Equal-error ties must follow DataStructures' Reverse heap exactly: percolate_down! picks
+        # the right child on a tie, so refinement matches QuadGK's 34 panels with no warning.
+        # The old swap-based heap picked the left child, stopped at 32 panels, and warned.
+        atol_tie = 5.3626347932218024e-17
+        segs_tie = KF._alloc_energy_segbuf()
+        qsegs_tie = KF._alloc_energy_segbuf()
+        I_tie, E_tie = KF._gk15_integrate_u_scalar(f, pts, length(pts), atol_tie, 0.0, segs_tie)
+        qI_tie, qE_tie = KF.quadgk(f, pts...; atol=atol_tie, rtol=0.0, segbuf=qsegs_tie)
+        @test I_tie == qI_tie
+        @test E_tie == qE_tie
+        @test length(segs_tie) == length(qsegs_tie) == 34
+        @test segs_tie == qsegs_tie
+        @test E_tie <= atol_tie
+
+        # The returned error is the exact sum of the final panels, not a drifted rolling estimate
+        # that could hide an unconverged result from check_inner_quadrature.
+        atol_sum = 2.759124443192e-9
+        segs_sum = KF._alloc_energy_segbuf()
+        _, E_sum = KF._gk15_integrate_u_scalar(f, pts, length(pts), atol_sum, 0.0, segs_sum)
+        @test E_sum == sum(seg.E for seg in segs_sum)
+
+        # (b) The production SIMD path: with a 5% margin on the stopping threshold both rules stop
+        # on the same panel count, and the integral agrees with QuadGK far inside `rtol = 1e-13`.
+        # (Bit equality is impossible by design: vector `exp` + FMA accumulation shift each node by
+        # ~1 ulp, so exact ties and the ν=0/CGL/extreme-magnitude edges use the scalar fallback.)
+        atol_simd = 1.05 * E
+        simd_segs = KF._alloc_energy_segbuf()
+        hits = Ref(0)
+        I_simd, E_simd = KF._gk15_integrate_u(f, pts, length(pts), atol_simd, 0.0, simd_segs, hits)
+        nsimd = length(simd_segs)
+        @test nsimd == length(segs)
+        @test isapprox(I_simd, qI; rtol=1e-13)
+        @test isapprox(E_simd, qE; rtol=1e-6)
+        @test hits[] == 1 + 2 * (nsimd - 1)
+
+        # Zero heap allocations on the production SIMD path with a preallocated segbuf.
+        a_simd, hits_alloc, nseg_alloc, I_alloc = _d3_check_gk15_simd_alloc(f, pts, atol_simd, 0.0)
+        @test a_simd == 0
+        @test hits_alloc > 0
+        @test nseg_alloc == nsimd
+        @test I_alloc == I_simd
+
+        # Fixed-panel parity on the identical partitions (fresh buffers: `resize!` shrinks them).
+        I_fixed_simd = _d3_gk15_fixed_sum(f, pts, length(pts), KF._alloc_energy_segbuf(), false)
+        I_fixed_scal = _d3_gk15_fixed_sum(f, pts, length(pts), KF._alloc_energy_segbuf(), true)
+        @test isapprox(I_fixed_simd, I_fixed_scal; rtol=1e-13)
+
+        # (c) Fallbacks must return exactly the scalar rule: CGL, panels beyond u = 26, extreme
+        # 1e±150 magnitudes, and a ν = 0 pole sitting exactly on a node (0/0 regular-part path).
+        p_cgl = KF.EnergyParams(1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1,
+            "zero", "cgl", 1.0, false)
+        f_cgl = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_cgl), 0, zero(ComplexF64),
+            zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+        @test !KF._gk15_segment_simd(f_cgl, 0.0, 1.0)[1]
+        @test KF._gk15_segment(f_cgl, 0.0, 1.0) == KF._gk15_segment_scalar(f_cgl, 0.0, 1.0)
+
+        @test !KF._gk15_segment_simd(f, 0.0, 30.0)[1]
+        @test KF._gk15_segment(f, 0.0, 30.0) == KF._gk15_segment_scalar(f, 0.0, 30.0)
+
+        p_big = KF.EnergyParams(1e150, 1e150, 1e150, 1e150, 1e150, 1e150, 1.0, 1,
+            "krook", "maxwellian", 1.0, false)
+        f_big = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_big), 0, zero(ComplexF64),
+            zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+        @test !KF._gk15_segment_simd(f_big, 0.0, 1.0)[1]
+        @test isfinite(KF._gk15_segment(f_big, 0.0, 1.0).I)
+        @test KF._gk15_segment(f_big, 0.0, 1.0) == KF._gk15_segment_scalar(f_big, 0.0, 1.0)
+
+        p_tiny = KF.EnergyParams(1e-150, 1e-150, 1e-150, 1e-150, 1e-150, 1e-150, 1.0, 1,
+            "krook", "maxwellian", 1.0, false)
+        f_tiny = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_tiny), 0, zero(ComplexF64),
+            zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+        @test !KF._gk15_segment_simd(f_tiny, 0.0, 1.0)[1]
+        @test KF._gk15_segment(f_tiny, 0.0, 1.0) == KF._gk15_segment_scalar(f_tiny, 0.0, 1.0)
+
+        # ν = 0 pole exactly on the leftmost node of [0, 1]: d1 = dx1² = 0 must fall back.
+        u_node = muladd(KF._GK15_X[1], 0.5, 0.5)
+        f_pole = KF.ResonantIntegrandU(pk, 1, complex(u_node^2, -0.0), zero(ComplexF64),
+            ComplexF64(1.0), zero(ComplexF64))
+        @test !KF._gk15_segment_simd(f_pole, 0.0, 1.0)[1]
+        @test isfinite(KF._gk15_segment(f_pole, 0.0, 1.0).I)
+        @test KF._gk15_segment(f_pole, 0.0, 1.0) == KF._gk15_segment_scalar(f_pole, 0.0, 1.0)
+
+        # Non-finite integrand values still throw DomainError from the scalar fallback.
+        p_nan = KF.EnergyParams(NaN, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1,
+            "krook", "maxwellian", 1.0, false)
+        f_nan = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_nan), 0, zero(ComplexF64),
+            zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+        @test !KF._gk15_segment_simd(f_nan, 0.0, 1.0)[1]
+        @test_throws DomainError KF._gk15_segment(f_nan, 0.0, 1.0)
+    end
+
+    @testset "_fast_exp_neg accuracy and SIMD positive activation" begin
+        # Cody–Waite degree-13: max relative error below a couple of Float64 ulp of `Base.exp`
+        # on the SIMD domain (the polynomial itself is accurate to 5.7e-18 vs 50-digit mpmath).
+        xs = range(0.0, 700.0; length=20001)
+        max_rel = maximum(abs(KF._fast_exp_neg(x) - exp(-x)) / exp(-x) for x in xs)
+        @test max_rel < 1e-15
+        @test KF._fast_exp_neg(0.0) == 1.0
+        @test abs(KF._fast_exp_neg(676.0) - exp(-676.0)) <= 1e-15 * exp(-676.0)
+
+        # Positive activation: representative DIIID-like scales with npole ∈ 0:2 for the harmonic
+        # and krook operators must run on the SIMD path for essentially every segment, while
+        # staying within 1e-13 of QuadGK on the identical production panels and allocating nothing.
+        cases = [
+            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", "maxwellian", false, 0),
+            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "krook", "maxwellian", false, 0),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", "maxwellian", false, 1),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "krook", "maxwellian", false, 1),
+            ((1e3, 2e3, 6e4, 1e4, -5e4, 1e3, 1.0, 1), "harmonic", "maxwellian", false, 2),
+            ((1e3, 2e3, 6e4, 1e4, -5e4, 1e3, 1.0, 1), "krook", "maxwellian", false, 2),
+            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "zero", "maxwellian", false, 0),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "small", "park", false, 1),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "harmonic", "maxwellian", true, 1)
+        ]
+        total_hits = 0
+        total_evals = 0
+        for (args, nu, f0, qt, npole_expected) in cases
+            pk_case = KF.EnergyKernelParams(KF.EnergyParams(args..., nu, f0, 1.0, qt))
+            npole, xp1, xp2, r1, r2, pc = KF._energy_poles(pk_case)
+            @test npole == npole_expected
+            f_case = KF.ResonantIntegrandU(pk_case, npole, xp1, xp2, r1, r2)
+            pts_case = Vector{Float64}(undef, KF.MAX_ENERGY_BREAKS)
+            npts = KF._energy_breakpoints!(pts_case, npole, xp1, xp2)
+            @test 2 <= npts <= KF.MAX_ENERGY_BREAKS
+
+            # Per-panel and fixed-sum parity: every individual segment stays within rtol < 1e-13.
+            for j in 1:npts-1
+                s_simd = KF._gk15_segment(f_case, pts_case[j], pts_case[j+1])
+                s_scal = KF._gk15_segment_scalar(f_case, pts_case[j], pts_case[j+1])
+                @test isapprox(s_simd.I, s_scal.I; rtol=1e-13)
+            end
+            I_simd = _d3_gk15_fixed_sum(f_case, pts_case, npts, KF._alloc_energy_segbuf(), false)
+            I_scal = _d3_gk15_fixed_sum(f_case, pts_case, npts, KF._alloc_energy_segbuf(), true)
+            @test isapprox(I_simd, I_scal; rtol=1e-13)
+
+            # Adaptive SIMD vs QuadGK on the same integrand and breakpoints.
+            segs_case = KF._alloc_energy_segbuf()
+            I_ad, _ = KF._gk15_integrate_u(f_case, pts_case, npts, 1e-10, 0.0, segs_case)
+            qI_ad, _ = KF.quadgk(f_case, pts_case[1:npts]...; atol=1e-10, rtol=0.0)
+            @test isapprox(I_ad, qI_ad; rtol=1e-13)
+
+            val, hits, total, nfinal, alloc = _d3_check_energy_simd_activation(pk_case, 1e-10, 1e-8)
+            @test isfinite(val)
+            @test isfinite(pc)
+            @test hits > 0
+            @test nfinal >= 2
+            min_frac = nu == "small" ? 0.5 : (npole_expected == 2 ? 0.8 : 0.95)
+            @test hits >= min_frac * total
+            @test alloc == 0
+            total_hits += hits
+            total_evals += total
+        end
+        @test total_hits / total_evals > 0.90
+
+        # Severe pole-subtraction cancellation right on an ultra-narrow "small" pole falls back
+        # to the exact scalar rule so single-panel error stays below 1e-13.
+        pk_cancel = KF.EnergyKernelParams(
+            KF.EnergyParams(1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1, "small", "maxwellian", 1.0, true))
+        np_c, xp1_c, xp2_c, r1_c, r2_c, _ = KF._energy_poles(pk_cancel)
+        f_cancel = KF.ResonantIntegrandU(pk_cancel, np_c, xp1_c, xp2_c, r1_c, r2_c)
+        a_c, b_c = 1.1925638338888604, 1.192582403567252
+        @test !KF._gk15_segment_simd(f_cancel, a_c, b_c)[1]
+        @test KF._gk15_segment(f_cancel, a_c, b_c) == KF._gk15_segment_scalar(f_cancel, a_c, b_c)
+
+        # Severe cancellation between two subtracted pole terms on a tail panel also falls back
+        # to the exact scalar rule.
+        pk_p2c = KF.EnergyKernelParams(
+            KF.EnergyParams(-36378.15215, -1e4, 1.8e5, 1e4, 8.5e4, 1e3, -1.0, 1, "zero", "maxwellian", 1.0, false))
+        np_2c, xp1_2c, xp2_2c, r1_2c, r2_2c, _ = KF._energy_poles(pk_p2c)
+        f_p2c = KF.ResonantIntegrandU(pk_p2c, np_2c, xp1_2c, xp2_2c, r1_2c, r2_2c)
+        @test !KF._gk15_segment_simd(f_p2c, 7.25, 10.0)[1]
+        @test KF._gk15_segment(f_p2c, 7.25, 10.0) == KF._gk15_segment_scalar(f_p2c, 7.25, 10.0)
+    end
+
+    # =========================================================================
+    # G-4.3: Estrin exp and u³-cleared harmonic-ν guards
+    # =========================================================================
+    @testset "G-4.3 Estrin exp and u³-cleared harmonic-ν guards" begin
+        @test KF._fast_exp_neg(0.0) === 1.0
+        ln2 = log(2.0)
+        for k in 1:1000
+            x = (k - 0.5) * ln2
+            x <= 700.0 || break
+            @test abs(KF._fast_exp_neg(x) - exp(-x)) <= 1e-15 * exp(-x)
+        end
+
+        # _fast_abs_complex agrees with hypot across normal, zero, tiny, and huge scales.
+        for z in (0.0 + 0.0im, 3.0 + 4.0im, -1.5 + 2.7im, 1e-200 + 2e-200im, 1e200 - 3e200im)
+            got = KF._fast_abs_complex(z)
+            ref = abs(z)
+            @test (ref == 0.0 ? got === 0.0 : isapprox(got, ref; rtol=1e-15))
+        end
+
+        # Harmonic-ν extreme-magnitude and tiny-u³ underflow guards must fall back bit-identically.
+        p_hbig = KF.EnergyParams(1e150, 1e150, 1e150, 1e150, 1e150, 1e150, 1.0, 1, "harmonic", "maxwellian", 1.0, false)
+        f_hbig = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_hbig), 0, zero(ComplexF64), zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+        @test !KF._gk15_segment_simd(f_hbig, 0.0, 1.0)[1]
+        @test KF._gk15_segment(f_hbig, 0.0, 1.0) == KF._gk15_segment_scalar(f_hbig, 0.0, 1.0)
+
+        p_htiny = KF.EnergyParams(1e-150, 1e-150, 1e-150, 1e-150, 1e-150, 1e-150, 1.0, 1, "harmonic", "maxwellian", 1.0, false)
+        f_htiny = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_htiny), 0, zero(ComplexF64), zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+        @test !KF._gk15_segment_simd(f_htiny, 0.0, 1.0)[1]
+        @test KF._gk15_segment(f_htiny, 0.0, 1.0) == KF._gk15_segment_scalar(f_htiny, 0.0, 1.0)
+
+        p_hnorm = KF.EnergyParams(1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1, "harmonic", "maxwellian", 1.0, false)
+        f_hnorm = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_hnorm), 0, zero(ComplexF64), zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+        # Panel [0, 1e-110]: u_lo ~ 4e-113 so u_lo^3 underflows to 0.0 — must fall back to scalar.
+        @test !KF._gk15_segment_simd(f_hnorm, 0.0, 1e-110)[1]
+        @test KF._gk15_segment(f_hnorm, 0.0, 1e-110) == KF._gk15_segment_scalar(f_hnorm, 0.0, 1e-110)
+
+        # Sub-physical tiny num_re / b_d on [0.5e-20, 1.5e-20] where u^3 > 0 but num_re*u^3 or
+        # b_d*u^3 would underflow to 0.0 must also fall back bit-identically to scalar.
+        for p_uf in (
+            KF.EnergyParams(1e-166, 0.0, 0.0, 0.0, 0.0, 1e-70, 0.0, 1, "harmonic", "maxwellian", 1.0, false),
+            KF.EnergyParams(1e95, 0.0, 1e-265, 0.0, 0.0, 1e-70, 0.0, 1, "harmonic", "maxwellian", 1.0, false)
+        )
+            f_uf = KF.ResonantIntegrandU(KF.EnergyKernelParams(p_uf), 0,
+                zero(ComplexF64), zero(ComplexF64), zero(ComplexF64), zero(ComplexF64))
+            @test !KF._gk15_segment_simd(f_uf, 0.5e-20, 1.5e-20)[1]
+            @test KF._gk15_segment(f_uf, 0.5e-20, 1.5e-20) == KF._gk15_segment_scalar(f_uf, 0.5e-20, 1.5e-20)
+        end
+
+        # General harmonic panels: < 1e-14 relative error vs scalar across npole 0:2 and qt/f0type.
+        for (args, f0, qt) in (
+            ((1e3, 2e3, 5e4, 1e4, 3e4, 1e3, 1.0, 1), "maxwellian", false),
+            ((1e3, 2e3, -5e4, 1e4, 3e4, 1e3, 1.0, 1), "maxwellian", true),
+            ((1e3, 2e3, 6e4, 1e4, -5e4, 1e3, 1.0, 1), "park", false)
+        )
+            pk = KF.EnergyKernelParams(KF.EnergyParams(args..., "harmonic", f0, 1.0, qt))
+            np, xp1, xp2, r1, r2, _ = KF._energy_poles(pk)
+            f_h = KF.ResonantIntegrandU(pk, np, xp1, xp2, r1, r2)
+            ok, s_simd = KF._gk15_segment_simd(f_h, 0.1, 3.5)
+            s_scal = KF._gk15_segment_scalar(f_h, 0.1, 3.5)
+            @test ok
+            @test isapprox(s_simd.I, s_scal.I; rtol=1e-14)
+        end
+    end
+
+    # =========================================================================
+    # K4b: Fused co+counter passing GK15 single-heap energy integral
+    # =========================================================================
+    @testset "K4b fused co+counter passing GK15 energy integration" begin
+        segbuf = KF._alloc_energy_segbuf()
+        ptsbuf = Vector{Float64}(undef, KF.MAX_ENERGY_BREAKS)
+
+        # Sweep across circulating regimes: normal, 2-pole split, 2-pole same-branch, near-pole,
+        # wb=0 coincident pole, all 4 nutypes (zero/small/krook/harmonic), all 3 f0types
+        # (maxwellian/park/cgl), and qt=false/true.
+        cases = [
+            ("harmonic maxwellian normal", 1e3, 2e3, 5e4, 1e2, 3e4, 1e3, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic maxwellian qt=true", 1e3, 2e3, 5e4, 1e2, 3e4, 1e3, 2.5, 1, 1.0, true, 4, 1),
+            ("harmonic maxwellian 2-pole split", 1e3, 2e3, -2e4, 5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic maxwellian 2-pole same", 1e3, 2e3, 2e4, 5e3, 1.8e4, 2e2, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic maxwellian narrow pole", 1e3, 2e3, -2e4, 5e3, 1.5e4, 1.0, 2.5, 1, 1.0, false, 4, 1),
+            ("harmonic park", 1e3, 2e3, 5e4, 1e2, 3e4, 1e3, 2.5, 1, 1.0, false, 4, 2),
+            ("harmonic park qt=true", 1e3, 2e3, -2e4, 5e3, 1.5e4, 5e2, 2.5, 1, 1.0, true, 4, 2),
+            ("krook maxwellian", 1e3, 2e3, -2e4, 5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 3, 1),
+            ("small maxwellian", 1e3, 2e3, -2e4, 5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 2, 1),
+            ("zero maxwellian (real poles)", 1e3, 2e3, -2e4, 5e3, 1.5e4, 0.0, 2.5, 1, 1.0, false, 1, 1),
+            ("wb=0 coincident pole", 1e3, 2e3, -2e4, 5e3, 0.0, 5e2, 2.5, 1, 1.0, false, 4, 1),
+            ("cgl", 1e3, 2e3, 5e4, 1e2, 3e4, 1e3, 2.5, 1, 1.0, false, 4, 3),
+            ("cgl qt=true", 1e3, 2e3, 5e4, 1e2, 3e4, 1e3, 2.5, 1, 1.0, true, 4, 3)
+        ]
+        for (label, wn, wt, we, wd, wb, nuk, leff, n, nufac, qt, nuid, f0id) in cases
+            pk_co = KF.EnergyKernelParams(wn, wt, we, wd, wb, nuk, leff, n, nufac, qt, nuid, f0id)
+            pk_ctr = KF.EnergyKernelParams(wn, wt, we, wd, -wb, nuk, leff, n, nufac, qt, nuid, f0id)
+            v_sep = KF._integrate_energy_fast(pk_co, 1e-10, 1e-8, segbuf, ptsbuf) +
+                    KF._integrate_energy_fast(pk_ctr, 1e-10, 1e-8, segbuf, ptsbuf)
+            v_fus, hits, alloc = _k4b_alloc_and_val(pk_co, 1e-10, 1e-8)
+            @test isapprox(v_fus, v_sep; atol=1e-10, rtol=1e-8)
+            if f0id != 3
+                @test alloc == 0
+                @test hits > 0
+            end
+        end
+
+        # Per-panel SIMD vs exact scalar parity (< 1e-13) and domain-guard fallback trigger.
+        pk_split = KF.EnergyKernelParams(1e3, 2e3, -2e4, 5e3, 1.5e4, 5e2, 2.5, 1, 1.0, false, 4, 1)
+        pk_split_ctr = KF.EnergyKernelParams(1e3, 2e3, -2e4, 5e3, -1.5e4, 5e2, 2.5, 1, 1.0, false, 4, 1)
+        np1, xp1, xp2, r1, r2, _ = KF._energy_poles(pk_split)
+        np2, xp3, xp4, r3, r4, _ = KF._energy_poles(pk_split_ctr)
+        f_cc = KF.ResonantCoCounterIntegrandU(
+            KF.ResonantIntegrandU(pk_split, np1, xp1, xp2, r1, r2),
+            KF.ResonantIntegrandU(pk_split_ctr, np2, xp3, xp4, r3, r4))
+        f_union = KF.ResonantIntegrandU(pk_split, 2, xp1, xp3, r1, r3)
+        pre = KF._prep_gk15_simd(f_union, Val(2), Val(true))
+        ok_p, seg_p = KF._gk15_segment_simd_co_counter_pre(pre, 0.5, 1.0, Val(2), Val(true))
+        seg_s = KF._gk15_segment_scalar(f_cc, 0.5, 1.0)
+        @test ok_p
+        @test abs(seg_p.I - seg_s.I) / abs(seg_s.I) < 1e-13
+        # Fallback domain triggers: b > _SIMD_UMAX, tiny u near 0 for harmonic, and out-of-range a_d.
+        ok_hi, _ = KF._gk15_segment_simd_co_counter_pre(pre, 0.5, 30.0, Val(2), Val(true))
+        @test !ok_hi
+        ok_lo, _ = KF._gk15_segment_simd_co_counter_pre(pre, 0.0, 1e-25, Val(2), Val(true))
+        @test !ok_lo
+        pk_extreme = KF.EnergyKernelParams(1e3, 2e3, 5e4, 1e2, 3e4, 1e80, 2.5, 1, 1.0, false, 3, 1)
+        pk_extreme_ctr = KF.EnergyKernelParams(1e3, 2e3, 5e4, 1e2, -3e4, 1e80, 2.5, 1, 1.0, false, 3, 1)
+        hits_ex = Ref(0)
+        v_ex_fus = KF._integrate_energy_co_counter_fast(pk_extreme, 0.0, 1e-12, segbuf, ptsbuf, hits_ex)
+        v_ex_sep = KF._integrate_energy_fast(pk_extreme, 0.0, 1e-12, segbuf, ptsbuf) +
+                   KF._integrate_energy_fast(pk_extreme_ctr, 0.0, 1e-12, segbuf, ptsbuf)
+        @test hits_ex[] == 0
+        @test isapprox(v_ex_fus, v_ex_sep; rtol=1e-10)
     end
 end
