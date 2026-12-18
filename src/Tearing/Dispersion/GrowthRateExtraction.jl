@@ -65,8 +65,8 @@ GrowthRateResult(Q_root, omega, gamma, Q_root_secondary, omega_secondary,
 """
     find_growth_rates(scan::ScanResult, tauk::Real; re_target=0.0, im_target=0.0, pole_threshold=10.0,
                       filter_above_poles=true, filter_outside_re=true, gamma_gap_threshold=1e3, residual=nothing,
-                      polish_maxit=20, validity_rtol=1e-3, polish=true, classification=:threshold,
-                      winding_rfrac=0.5) -> GrowthRateResult
+                      polish_maxit=20, validity_rtol=1e-3, polish=true, polish_poles=false,
+                      classification=:threshold, winding_rfrac=0.5) -> GrowthRateResult
 
 Extract tearing eigenvalues from a brute-force `ScanResult` by intersecting the Re(Δ) and Im(Δ) contours. `tauk`
 converts `Q` to physical units (`SurfaceCoupling.tauk` for one surface; `mc.surfaces[mc.ref_idx].tauk` for coupled scans).
@@ -81,10 +81,14 @@ converts `Q` to physical units (`SurfaceCoupling.tauk` for one surface; `mc.surf
   - `gamma_gap_threshold` - `:gap` warning when the top root is unstable and its γ exceeds the next by more than this, in 1/s
   - `residual` - optional callable `f(Q)`; when given, each root is polished to a true zero of `f` within a
     neighbour-aware trust region, making it resolution- and thread-independent
-  - `polish_maxit` - max polish iterations per root; a failed polish keeps the contour point
+  - `polish_maxit` - max polish iterations per root (and per pole when `polish_poles=true`); a failed polish keeps the
+    contour point
   - `validity_rtol` - with `residual`, keep a polished root only if `|f| < validity_rtol · median(|Δ|)`; the rest go to
     `filtered_roots` with `:spurious`
   - `polish` - polish roots when `residual` is given
+  - `polish_poles` - when `true` and `residual` is given, refine each classified pole by polishing a zero of `1 / f(Q)`
+    inside its neighbour-aware trust region (accepting only strictly larger `|f|`, else keeping the contour crossing);
+    defaults to `false` to preserve legacy contour-crossing pole coordinates
   - `classification` - `:threshold` (default) or `:winding`
   - `winding_rfrac` - `:winding` circle radius in units of the local contour-segment length, capped at 0.45 × the
     distance to the nearest other intersection
@@ -113,6 +117,7 @@ function find_growth_rates(scan::ScanResult, tauk::Real;
     polish_maxit::Integer=20,
     validity_rtol::Real=1e-3,
     polish::Bool=true,
+    polish_poles::Bool=false,
     classification::Symbol=:threshold,
     winding_rfrac::Real=0.5)
     _check_classification(classification, residual)
@@ -129,6 +134,7 @@ function find_growth_rates(scan::ScanResult, tauk::Real;
         validity_scale=_residual_scale(scan.Δ),
         validity_rtol=Float64(validity_rtol),
         polish=polish,
+        polish_poles=polish_poles,
         classification=classification,
         winding_rfrac=Float64(winding_rfrac))
 end
@@ -136,8 +142,9 @@ end
 """
     find_growth_rates(amr::AMRResult, tauk::Real; kwargs...) -> GrowthRateResult
 
-Same as the `ScanResult` method, with contours extracted by Delaunay triangulation and marching triangles on the
-scattered AMR points, so hanging nodes from mixed refinement levels are ordinary vertices.
+Same as the `ScanResult` method (including optional `polish_poles::Bool=false`), with contours extracted by Delaunay
+triangulation and marching triangles on the scattered AMR points, so hanging nodes from mixed refinement levels are
+ordinary vertices.
 """
 function find_growth_rates(amr::AMRResult, tauk::Real;
     re_target::Real=0.0, im_target::Real=0.0,
@@ -149,6 +156,7 @@ function find_growth_rates(amr::AMRResult, tauk::Real;
     polish_maxit::Integer=20,
     validity_rtol::Real=1e-3,
     polish::Bool=true,
+    polish_poles::Bool=false,
     classification::Symbol=:threshold,
     winding_rfrac::Real=0.5)
     _check_classification(classification, residual)
@@ -164,6 +172,7 @@ function find_growth_rates(amr::AMRResult, tauk::Real;
         validity_scale=_residual_scale(amr.Δ),
         validity_rtol=Float64(validity_rtol),
         polish=polish,
+        polish_poles=polish_poles,
         classification=classification,
         winding_rfrac=Float64(winding_rfrac))
 end
@@ -481,6 +490,34 @@ function _polish_root(f, Q0::ComplexF64, R::Float64; maxit::Int=8,
     return (abest < a0 ? Qbest : Q0, nev, abest < a0)
 end
 
+# Reciprocal residual wrapper for pole polishing: preserves `_residual_domain_radius` of the underlying callable
+# and maps zero or non-finite values (or reciprocal overflow) to NaN so `_polish_root` backtracks or falls back safely.
+struct _ReciprocalResidual{F}
+    f::F
+end
+
+@inline function (r::_ReciprocalResidual)(Q::Number)
+    v = ComplexF64(r.f(ComplexF64(Q)))
+    (isfinite(v) && !iszero(v)) || return ComplexF64(NaN, NaN)
+    iv = inv(v)
+    return isfinite(iv) ? iv : ComplexF64(NaN, NaN)
+end
+
+_residual_domain_radius(r::_ReciprocalResidual, Q::ComplexF64) = _residual_domain_radius(r.f, Q)
+
+# Refine a classified pole `Q0` by finding a zero of `1 / residual(Q)` inside the trust disk of radius `R`.
+# `_ReciprocalResidual` rejects zero/non-finite residuals and overflowed reciprocals as `NaN`, and
+# `_polish_root` already guarantees trust-region containment and a strict decrease `|1 / f(Q_pol)| < |1 / f(Q0)|`
+# without re-evaluating `residual(Q0)` or `residual(Q_pol)`.
+function _polish_pole(residual, Q0::ComplexF64, R::Float64; maxit::Int=20)
+    isfinite(Q0) || return (Q0, 0, false)
+    R_eff = min(R, _residual_domain_radius(residual, Q0))
+    (R_eff > 0) || return (Q0, 0, false)
+    inv_res = _ReciprocalResidual(residual)
+    Q_pol, nev, improved = _polish_root(inv_res, Q0, R_eff; maxit=maxit, tol_f=1e-12)
+    return (improved && isfinite(Q_pol)) ? (Q_pol, nev, true) : (Q0, nev, false)
+end
+
 # Median |Δ| over the finite scan values — the "typical residual magnitude"
 # reference for the validity gate. A genuine root drives the polished |residual|
 # orders of magnitude below this; a near-miss stays near it.
@@ -509,6 +546,7 @@ function _run_analysis(re_paths::Vector{Vector{ComplexF64}},
     validity_scale::Float64=0.0,
     validity_rtol::Float64=1e-3,
     polish::Bool=true,
+    polish_poles::Bool=false,
     classification::Symbol=:threshold,
     winding_rfrac::Float64=0.5)
     winding = classification === :winding
@@ -520,9 +558,11 @@ function _run_analysis(re_paths::Vector{Vector{ComplexF64}},
     w_valid, w_poles, w_filtered = Float64[], Float64[], Float64[]
     warning_flags = Symbol[]
 
-    # Polish each non-pole intersection to the zero of `f`, with trust radii capped by the neighbour spacing.
+    # Polish each non-pole intersection to the zero of `f` (and optionally each pole to the zero of `1 / f`),
+    # with trust radii capped by the neighbour spacing.
     do_polish = polish && residual !== nothing
-    h_grid = (do_polish || winding) ? _median_segment_length(re_paths, im_paths) : 0.0
+    do_polish_poles = polish_poles && residual !== nothing
+    h_grid = (do_polish || do_polish_poles || winding) ? _median_segment_length(re_paths, im_paths) : 0.0
     # Contours crossing at a shared vertex are reported once per adjacent segment pair; a winding count needs each once.
     winding && (raw_intersections = _dedupe_points(raw_intersections, 1e-9 * max(h_grid, eps())))
     # Validity gate: a true root polishes to |f| ≈ 0, a contour near-miss (e.g. a failed Δ' BVP) stays near the
@@ -539,6 +579,10 @@ function _run_analysis(re_paths::Vector{Vector{ComplexF64}},
             kind, W, r = _winding_classify(residual, raw_intersections, i_pt, re_paths, im_paths, h_grid;
                 rfrac=winding_rfrac)
             if kind === :pole
+                if do_polish_poles
+                    pt, nev, _ = _polish_pole(residual, pt, r; maxit=polish_maxit)
+                    polish_evals += nev
+                end
                 push!(poles, pt)
                 push!(w_poles, W)
                 continue
@@ -565,6 +609,11 @@ function _run_analysis(re_paths::Vector{Vector{ComplexF64}},
         end
 
         if is_pole
+            if do_polish_poles
+                R_pole = _polish_trust_radius(raw_intersections, i_pt, h_grid)
+                pt, nev, _ = _polish_pole(residual, pt, R_pole; maxit=polish_maxit)
+                polish_evals += nev
+            end
             push!(poles, pt)
             continue
         end
@@ -805,6 +854,7 @@ function _extract_growth_rates(re_axis::Vector{Float64},
     validity_scale::Float64=0.0,
     validity_rtol::Float64=1e-3,
     polish::Bool=true,
+    polish_poles::Bool=false,
     classification::Symbol=:threshold,
     winding_rfrac::Float64=0.5)
     re_field = real.(Δ_grid)
@@ -828,6 +878,7 @@ function _extract_growth_rates(re_axis::Vector{Float64},
         validity_scale=validity_scale,
         validity_rtol=validity_rtol,
         polish=polish,
+        polish_poles=polish_poles,
         classification=classification,
         winding_rfrac=winding_rfrac)
 end
@@ -881,6 +932,15 @@ end
 @inline function _cross_edge(pa::ComplexF64, pb::ComplexF64,
     fa::Float64, fb::Float64,
     ga::Float64, gb::Float64, L::Float64)
+    # Adjacent triangles can traverse this edge in opposite directions. Round the
+    # crossing identically on both sides so _chain_segments sees one dictionary key.
+    if fa > fb
+        pa, pb = pb, pa
+        fa, fb = fb, fa
+        ga, gb = gb, ga
+    end
+    fa == L && return (pa, ga)
+    fb == L && return (pb, gb)
     denom = fb - fa
     t = denom == 0 ? 0.0 : (L - fa) / denom
     t = clamp(t, 0.0, 1.0)
@@ -982,6 +1042,7 @@ function _extract_growth_rates_amr(Q::Vector{ComplexF64},
     validity_scale::Float64=0.0,
     validity_rtol::Float64=1e-3,
     polish::Bool=true,
+    polish_poles::Bool=false,
     classification::Symbol=:threshold,
     winding_rfrac::Float64=0.5)
     length(Q) == length(Δ) ||
@@ -1027,6 +1088,7 @@ function _extract_growth_rates_amr(Q::Vector{ComplexF64},
         validity_scale=validity_scale,
         validity_rtol=validity_rtol,
         polish=polish,
+        polish_poles=polish_poles,
         classification=classification,
         winding_rfrac=winding_rfrac)
 end

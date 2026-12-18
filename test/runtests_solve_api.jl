@@ -715,6 +715,74 @@ include("display_check.jl")
                 @test sort(abs.(only(reference.scan_data).Δ)) ≈ sort(abs.(only(api.scan_data).Δ)) rtol = 1e-8
             end
 
+            # SLAYER opt-in pole polishing reaches the same polished poles from both [Tearing.search]
+            # in a gpec.toml deck and `solve(TearingProblem(...), SLAYERModel(); config=...)`.
+            mktempdir() do dir
+                sl_dir = joinpath(@__DIR__, "..", "examples", "DIIID-like_SLAYER_example")
+                sl_deck = TOML.parsefile(joinpath(sl_dir, "gpec.toml"))
+                sl_deck["Equilibrium"]["eq_filename"] = abspath(joinpath(sl_dir, sl_deck["Equilibrium"]["eq_filename"]))
+                sl_deck["Equilibrium"]["kinetic_file"] = abspath(joinpath(sl_dir, sl_deck["Equilibrium"]["kinetic_file"]))
+                sl_deck["Equilibrium"]["mtheta"] = 128
+                sl_deck["Equilibrium"]["psi_accuracy"] = 0.02
+                delete!(sl_deck, "LocalStability")
+                delete!(sl_deck, "Ballooning")
+                delete!(sl_deck["Tearing"], "CriticalResonantField")
+                sl_deck["ForceFreeStates"]["qhigh"] = 2.5
+                sl_deck["ForceFreeStates"]["truncate_at_rational_offset"] = false
+                sl_deck["Tearing"]["search"] = Dict{String,Any}(
+                    "scan_mode" => "amr",
+                    "Q_re_range" => [-2.0, 2.0],
+                    "Q_im_range" => [-0.5, 3.0],
+                    "nre" => 15,
+                    "nim" => 12,
+                    "amr_passes" => 2,
+                    "pole_threshold_adaptive" => true,
+                    "filter_above_poles" => true,
+                    "filter_outside_re" => true,
+                    "polish_roots" => true,
+                    "polish_poles" => true,
+                    "store_scan" => false
+                )
+                sl_deck["Run"] = Dict{String,Any}("verbose" => false)
+                open(joinpath(dir, "gpec.toml"), "w") do io
+                    TOML.print(io, sl_deck)
+                end
+                deck_run = GPEC.main([dir]; write_output=false)
+                deck_tr = deck_run.tearing
+                @test deck_tr.config.polish_poles === true
+
+                cfg_on = TearingConfig(; scan_mode=:amr, Q_re_range=(-2.0, 2.0), Q_im_range=(-0.5, 3.0),
+                    nre=15, nim=12, amr_passes=2, pole_threshold_adaptive=true,
+                    filter_above_poles=true, filter_outside_re=true, polish_roots=true, polish_poles=true)
+                cfg_off = TearingConfig(; scan_mode=:amr, Q_re_range=(-2.0, 2.0), Q_im_range=(-0.5, 3.0),
+                    nre=15, nim=12, amr_passes=2, pole_threshold_adaptive=true,
+                    filter_above_poles=true, filter_outside_re=true, polish_roots=true, polish_poles=false)
+                prob_sl = TearingProblem(deck_run.ffs)
+                api_on = solve(prob_sl, SLAYERModel(); config=cfg_on)
+                api_off = solve(prob_sl, SLAYERModel(); config=cfg_off)
+
+                @test isequal(deck_tr.Q_root, api_on.Q_root)
+                @test isequal(deck_tr.gamma, api_on.gamma) && isequal(deck_tr.omega, api_on.omega)
+                @test length(deck_tr.per_surface_extraction) == length(api_on.per_surface_extraction)
+                for (d_ex, a_ex) in zip(deck_tr.per_surface_extraction, api_on.per_surface_extraction)
+                    @test d_ex.poles ≈ a_ex.poles rtol = 1e-12
+                end
+                # Confirm default polish_poles=false stays distinct and produces an observable pole shift
+                # relative to both deck_tr and api_on (so silently dropping forwarding in both paths fails).
+                @test api_off.config.polish_poles === false
+                @test length(api_on.per_surface_extraction) == length(api_off.per_surface_extraction)
+                @test any(ex -> !isempty(ex.poles), api_on.per_surface_extraction)
+                max_pole_shift = 0.0
+                for (on_ex, off_ex) in zip(api_on.per_surface_extraction, api_off.per_surface_extraction)
+                    isempty(on_ex.poles) && continue
+                    @test length(on_ex.poles) == length(off_ex.poles)
+                    for p_on in on_ex.poles
+                        max_pole_shift = max(max_pole_shift, minimum(abs(p_on - p_off) for p_off in off_ex.poles))
+                    end
+                end
+                @test max_pole_shift > 1e-3
+            end
+
             # A forward solve has no Δ′ to match against, so the deck stops at parse time instead of after the solve.
             mktempdir() do dir
                 deck_dir = _stage_deck(dir; extra_sections=Dict{String,Any}("Match" => Dict{String,Any}("ideal" => true)))
