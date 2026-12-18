@@ -816,22 +816,23 @@ include("display_check.jl")
         end
 
         @testset "opt-in Ballooning numerical keywords" begin
-            # [Ballooning] fast_alpha_scan deck vs API parity.
+            # [Ballooning] fast_eval & fast_alpha_scan deck vs API parity.
             mktempdir() do dir
                 deck_dir = _stage_deck(dir;
                     ffs_overrides=Dict{String,Any}("nn" => [1, 2], "vac_flag" => false),
                     extra_sections=Dict{String,Any}(
                         "LocalStability" => Dict{String,Any}("theta_k" => 0.0, "alpha_boundary_scan" => true),
-                        "Ballooning" => Dict{String,Any}("fast_alpha_scan" => true)
+                        "Ballooning" => Dict{String,Any}("fast_eval" => true, "fast_alpha_scan" => true)
                     ))
                 deck_in = TOML.parsefile(joinpath(deck_dir, "gpec.toml"))
                 bal_deck = GPEC.local_stability_from_deck(deck_in).algorithm
                 @test bal_deck isa Ballooning
+                @test bal_deck.fast_eval == true
                 @test bal_deck.fast_alpha_scan == true
 
                 reference = GPEC.main([deck_dir])
                 api_ls = solve(LocalStabilityProblem(equil; theta_k=0.0, alpha_boundary_scan=true),
-                    Ballooning(; fast_alpha_scan=true))
+                    Ballooning(; fast_eval=true, fast_alpha_scan=true))
                 @test api_ls.ballooning_Delta_prime == reference.local_stability.ballooning_Delta_prime
                 @test isequal(api_ls.alpha_critical, reference.local_stability.alpha_critical)
             end
