@@ -15,6 +15,7 @@ suitable for the perturbed equilibrium pipeline.
 """
 
 using FastInterpolations: cubic_interp, PeriodicBC, DerivOp
+import ..Utilities
 
 # Default toroidal points per period when nzeta_coil is not specified
 const NZETA_POINTS_PER_PERIOD = 32
@@ -73,8 +74,9 @@ function sample_boundary_grid(equil::Equilibrium.PlasmaEquilibrium, mtheta::Int,
     for (i, θ_sfl) in enumerate(theta_grid)
         r_minor = sqrt(equil.rzphi_rsquared((psi, θ_sfl); hint=hint2d))
         θ_cyl = 2π * (θ_sfl + equil.rzphi_offset((psi, θ_sfl); hint=hint2d))
-        R_arr[i] = equil.ro + r_minor * cos(θ_cyl)
-        Z_arr[i] = equil.zo + r_minor * sin(θ_cyl)
+        s, c = sincos(θ_cyl)
+        R_arr[i] = equil.ro + r_minor * c
+        Z_arr[i] = equil.zo + r_minor * s
     end
 
     # Compute dR/dθ_norm and dZ/dθ_norm via periodic cubic splines on the boundary contour.
@@ -147,6 +149,80 @@ function project_normal_flux!(
     end
 end
 
+# Separable 2D Fourier contraction using caller-owned length-`mtheta` scratch vectors:
+#   Σ_{i,j} bn[i,j] exp(-i(m·θᵢ - n·ζⱼ)) = Σᵢ exp(-i·m·θᵢ) · (Σⱼ bn[i,j] exp(+i·n·ζⱼ))
+# Pure Julia loops with no BLAS calls, so concurrent outer threads are race-free.
+function _fourier_decompose_bn!(
+    bn_z_re::Vector{Float64},
+    bn_z_im::Vector{Float64},
+    tw_c::Vector{Float64},
+    tw_s::Vector{Float64},
+    bn::Matrix{Float64},
+    grid::BoundaryGrid,
+    n::Int,
+    m_low::Int,
+    m_high::Int
+)
+    mtheta = grid.mtheta
+    nzeta = grid.nzeta
+    expected = mtheta * nzeta
+    length(bn) == expected ||
+        throw(DimensionMismatch("fourier_decompose_bn: expected $expected entries (mtheta=$mtheta, nzeta=$nzeta), got $(length(bn))"))
+
+    m_range = m_low:m_high
+    mpert = length(m_range)
+    mpert == 0 && return ForcingMode[]
+    if mtheta == 0 || nzeta == 0
+        return [ForcingMode(; n=n, m=m, amplitude=ComplexF64(NaN, NaN)) for m in m_range]
+    end
+
+    bn_mat = size(bn) == (mtheta, nzeta) ? bn : reshape(bn, mtheta, nzeta)
+
+    # Contract along toroidal angle ζ with exp(+i·n·ζⱼ), streaming column-major over θ.
+    fill!(bn_z_re, 0.0)
+    fill!(bn_z_im, 0.0)
+    zeta_step = 2π / nzeta
+    @inbounds for j in 1:nzeta
+        s, c = sincos(n * ((j - 1) * zeta_step))
+        @simd for i in 1:mtheta
+            v = bn_mat[i, j]
+            bn_z_re[i] = muladd(v, c, bn_z_re[i])
+            bn_z_im[i] = muladd(v, s, bn_z_im[i])
+        end
+    end
+
+    # Build uniform poloidal twiddle table exp(-i·k·2π/mtheta) for k ∈ 0:mtheta-1;
+    # exp(-i·m·θᵢ) = twiddle[mod(m·(i-1), mtheta) + 1] with zero recurrence drift.
+    theta_step = 2π / mtheta
+    @inbounds for k in 0:(mtheta-1)
+        s, c = sincos(k * theta_step)
+        tw_c[k+1] = c
+        tw_s[k+1] = -s
+    end
+
+    # Contract along poloidal angle θ for each requested mode m.
+    scale = 2.0 / expected
+    modes = Vector{ForcingMode}(undef, mpert)
+    @inbounds for (idx, m) in enumerate(m_range)
+        acc_re = 0.0
+        acc_im = 0.0
+        step_k = mod(m, mtheta)
+        k = 0
+        for i in 1:mtheta
+            c = tw_c[k+1]
+            s = tw_s[k+1]
+            zr = bn_z_re[i]
+            zi = bn_z_im[i]
+            acc_re = muladd(c, zr, muladd(-s, zi, acc_re))
+            acc_im = muladd(c, zi, muladd(s, zr, acc_im))
+            k += step_k
+            k >= mtheta && (k -= mtheta)
+        end
+        modes[idx] = ForcingMode(; n=n, m=m, amplitude=ComplexF64(acc_re * scale, acc_im * scale))
+    end
+    return modes
+end
+
 """
     fourier_decompose_bn(bn, grid, n, m_low, m_high) -> Vector{ForcingMode}
 
@@ -170,22 +246,11 @@ function fourier_decompose_bn(
     m_high::Int
 )
     mtheta = grid.mtheta
-    nzeta = grid.nzeta
-
-    # Build Fourier basis: exp(-i*(m*θ - n*ζ))
-    # Using 3D call with npert=1, nlow=n gives shape (mpert, mtheta*nzeta)
-    basis = compute_fourier_coefficients(mtheta, m_low:m_high, nzeta, [n])
-
-    bn_flat = vec(bn)  # column-major: bn_flat[i + (j-1)*mtheta] = bn[i,j]
-    scale = 2.0 / (mtheta * nzeta)
-
-    bmn = scale .* (basis * bn_flat)
-
-    modes = ForcingMode[]
-    for (idx, m) in enumerate(m_low:m_high)
-        push!(modes, ForcingMode(; n=n, m=m, amplitude=bmn[idx]))
-    end
-    return modes
+    bn_z_re = Vector{Float64}(undef, mtheta)
+    bn_z_im = Vector{Float64}(undef, mtheta)
+    tw_c = Vector{Float64}(undef, mtheta)
+    tw_s = Vector{Float64}(undef, mtheta)
+    return _fourier_decompose_bn!(bn_z_re, bn_z_im, tw_c, tw_s, bn, grid, n, m_low, m_high)
 end
 
 """
@@ -234,20 +299,100 @@ end
 
 The plasma-boundary sampling that every coil-field evaluation for one equilibrium and
 toroidal mode number shares: the `BoundaryGrid` at the control surface and its observation
-points laid out in cylindrical `(R, φ, Z)`. Build it once and evaluate any number of coil
-sets against it with [`coil_forcing_modes`](@ref).
+points laid out in cylindrical `(R, φ, Z)` together with precomputed Cartesian `(x, y)` and
+`(cos φ, sin φ)` for Biot-Savart evaluation. Build it once and evaluate any number of coil
+sets against it with [`coil_forcing_modes`](@ref). The cylindrical observation vectors may
+be updated between evaluations. A change to radius or angle causes a local rebuild for
+that call. Treat the derived arrays and snapshots as read-only and keep the grid stable
+while evaluations are running.
 
 ## Fields
 
   - `grid::BoundaryGrid` - boundary geometry and unit-norm metric
   - `obs_R`, `obs_phi`, `obs_Z` - observation points `[mtheta × nzeta]`, θ-major, with the
     SFL toroidal offset applied
+  - `obs_x`, `obs_y`, `cos_phi`, `sin_phi` - precomputed Cartesian coordinates and toroidal trig
+    factors matching `(obs_R, obs_phi)`
+  - `snap_obs_R`, `snap_obs_phi` - copies of the observation coordinates used to compute the cached arrays
 """
 struct CoilForcingGrid
     grid::BoundaryGrid
     obs_R::Vector{Float64}
     obs_phi::Vector{Float64}
     obs_Z::Vector{Float64}
+    obs_x::Vector{Float64}
+    obs_y::Vector{Float64}
+    cos_phi::Vector{Float64}
+    sin_phi::Vector{Float64}
+    snap_obs_R::Vector{Float64}
+    snap_obs_phi::Vector{Float64}
+end
+
+# Preserve the 4-argument positional constructor for callers constructing a grid directly.
+function CoilForcingGrid(
+    grid::BoundaryGrid,
+    obs_R::AbstractVector{<:Real},
+    obs_phi::AbstractVector{<:Real},
+    obs_Z::AbstractVector{<:Real}
+)
+    obs_R_v = obs_R isa Vector{Float64} ? obs_R : Vector{Float64}(obs_R)
+    obs_phi_v = obs_phi isa Vector{Float64} ? obs_phi : Vector{Float64}(obs_phi)
+    obs_Z_v = obs_Z isa Vector{Float64} ? obs_Z : Vector{Float64}(obs_Z)
+    nobs = length(obs_R_v)
+    length(obs_phi_v) == nobs && length(obs_Z_v) == nobs ||
+        throw(DimensionMismatch("CoilForcingGrid: obs_R, obs_phi, obs_Z must have equal length"))
+    obs_x = Vector{Float64}(undef, nobs)
+    obs_y = Vector{Float64}(undef, nobs)
+    cos_phi = Vector{Float64}(undef, nobs)
+    sin_phi = Vector{Float64}(undef, nobs)
+    @inbounds for i in 1:nobs
+        sp, cp = sincos(obs_phi_v[i])
+        sin_phi[i] = sp
+        cos_phi[i] = cp
+        obs_x[i] = obs_R_v[i] * cp
+        obs_y[i] = obs_R_v[i] * sp
+    end
+    return CoilForcingGrid(grid, obs_R_v, obs_phi_v, obs_Z_v, obs_x, obs_y, cos_phi, sin_phi)
+end
+
+# Preserve the converting constructor for callers supplying precomputed arrays.
+function CoilForcingGrid(grid, obs_R, obs_phi, obs_Z, obs_x, obs_y, cos_phi, sin_phi)
+    return CoilForcingGrid(grid, obs_R, obs_phi, obs_Z, obs_x, obs_y, cos_phi, sin_phi, copy(obs_R), copy(obs_phi))
+end
+
+# Only radius and angle feed the cache. Rebuild locally so concurrent readers can share the grid.
+function _refreshed_coil_forcing_grid(fg::CoilForcingGrid)
+    nobs = fg.grid.mtheta * fg.grid.nzeta
+    length(fg.obs_R) == nobs && length(fg.obs_phi) == nobs && length(fg.obs_Z) == nobs ||
+        throw(DimensionMismatch("CoilForcingGrid: observations must have mtheta*nzeta=$nobs entries"))
+    isequal(fg.obs_R, fg.snap_obs_R) && isequal(fg.obs_phi, fg.snap_obs_phi) && return fg
+    return CoilForcingGrid(fg.grid, fg.obs_R, fg.obs_phi, fg.obs_Z)
+end
+
+# Task-local reusable buffers for repeated `coil_forcing_modes` calls on one `CoilForcingGrid`.
+struct _CoilForcingScratch
+    B_R::Vector{Float64}
+    B_Z::Vector{Float64}
+    bn::Matrix{Float64}
+    bn_z_re::Vector{Float64}
+    bn_z_im::Vector{Float64}
+    tw_c::Vector{Float64}
+    tw_s::Vector{Float64}
+end
+
+function _CoilForcingScratch(forcing_grid::CoilForcingGrid)
+    nobs = length(forcing_grid.obs_R)
+    mtheta = forcing_grid.grid.mtheta
+    nzeta = forcing_grid.grid.nzeta
+    return _CoilForcingScratch(
+        Vector{Float64}(undef, nobs),
+        Vector{Float64}(undef, nobs),
+        Matrix{Float64}(undef, mtheta, nzeta),
+        Vector{Float64}(undef, mtheta),
+        Vector{Float64}(undef, mtheta),
+        Vector{Float64}(undef, mtheta),
+        Vector{Float64}(undef, mtheta)
+    )
 end
 
 """
@@ -278,14 +423,15 @@ function CoilForcingGrid(equil::Equilibrium.PlasmaEquilibrium, cfg::CoilConfig, 
 end
 
 """
-    coil_forcing_modes(coil_sets, forcing_grid::CoilForcingGrid, n, m_low, m_high; verbose=false) -> Vector{ForcingMode}
+    coil_forcing_modes(coil_sets, forcing_grid::CoilForcingGrid, n, m_low, m_high; verbose=false, threaded=true) -> Vector{ForcingMode}
 
 Fourier mode amplitudes, in the unit-norm `Φ_x` convention, of the normal flux that
 `coil_sets` — a `Vector{CoilSet}` or a single `CoilSet` — drive on the boundary sampled by
-`forcing_grid`: threaded Biot-Savart at every observation point, projection onto the boundary
+`forcing_grid`: Biot-Savart at every observation point, projection onto the boundary
 normal, then the 2D decomposition for toroidal mode `n` and `m_low:m_high`. The field is
 linear in the coils, so evaluating sets one at a time on the same grid gives each set's own
-spectrum, and the sum of those is the spectrum of the assembly.
+spectrum, and the sum of those is the spectrum of the assembly. Pass `threaded=false` when
+parallelizing across multiple coil evaluations externally.
 """
 function coil_forcing_modes(
     coil_sets::Vector{CoilSet},
@@ -293,22 +439,30 @@ function coil_forcing_modes(
     n::Int,
     m_low::Int,
     m_high::Int;
-    verbose::Bool=false
+    verbose::Bool=false,
+    threaded::Bool=true,
+    _scratch::Union{Nothing,_CoilForcingScratch}=nothing
 )
-    nobs = length(forcing_grid.obs_R)
-    B_R = zeros(nobs)
-    B_phi = zeros(nobs)
-    B_Z = zeros(nobs)
-    compute_biot_savart_boundary!(B_R, B_phi, B_Z, forcing_grid.obs_R, forcing_grid.obs_phi, forcing_grid.obs_Z, coil_sets)
+    forcing_grid = _refreshed_coil_forcing_grid(forcing_grid)
+    sc = _scratch === nothing ? _CoilForcingScratch(forcing_grid) : _scratch
+    _compute_biot_savart_precomputed!(
+        sc.B_R, nothing, sc.B_Z,
+        forcing_grid.obs_x, forcing_grid.obs_y, forcing_grid.obs_Z,
+        forcing_grid.cos_phi, forcing_grid.sin_phi,
+        coil_sets;
+        threaded=threaded
+    )
 
-    verbose && @info "  Max |B_R| = $(maximum(abs, B_R)) T, Max |B_Z| = $(maximum(abs, B_Z)) T"
+    verbose && @info "  Max |B_R| = $(maximum(abs, sc.B_R)) T, Max |B_Z| = $(maximum(abs, sc.B_Z)) T"
 
-    bn = zeros(forcing_grid.grid.mtheta, forcing_grid.grid.nzeta)
-    project_normal_flux!(bn, B_R, B_Z, forcing_grid.grid)
+    project_normal_flux!(sc.bn, sc.B_R, sc.B_Z, forcing_grid.grid)
 
-    verbose && @info "  Max |bn| = $(maximum(abs, bn)) T·m²"
+    verbose && @info "  Max |bn| = $(maximum(abs, sc.bn)) T·m²"
 
-    return fourier_decompose_bn(bn, forcing_grid.grid, n, m_low, m_high)
+    return _fourier_decompose_bn!(
+        sc.bn_z_re, sc.bn_z_im, sc.tw_c, sc.tw_s,
+        sc.bn, forcing_grid.grid, n, m_low, m_high
+    )
 end
 
 coil_forcing_modes(coil_set::CoilSet, forcing_grid::CoilForcingGrid, args...; kwargs...) = coil_forcing_modes([coil_set], forcing_grid, args...; kwargs...)

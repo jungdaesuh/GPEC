@@ -37,6 +37,19 @@ include("error_fields_fixture.jl")
         @test 1.0 + Δx + 2Δy ≈ 0 atol = 1e-14
     end
 
+    @testset "resolution of in-plane coil differences" begin
+        warn = EF._warn_unresolved_inplane_response
+        for scale in (1e-20, 1.0, 1e20)
+            # Both in-plane differences vanish for an even response. A strong
+            # vertical response supplies no information about these offsets.
+            diffs = scale .* [0.0 1e-12; eps() 0.0; 0.1 0.1]
+            @test_logs (:warn, r"in-plane shift") warn(diffs, scale, "shift")
+            @test_logs (:warn, r"in-plane tilt") warn(reverse(diffs; dims=2), scale, "tilt")
+            @test_logs warn(fill(1e-12 * scale, 3, 2), scale, "resolved")
+        end
+        @test_logs warn(zeros(3, 2), 0.0, "no nominal field")
+    end
+
     @testset "locking risk convolution" begin
         # A flat |δ| distribution on [0, 2δ₀] against thresholds spread across it. Both halves are
         # constructed, so the answer is arithmetic rather than whatever a fixture happens to produce.
@@ -469,6 +482,20 @@ include("error_fields_fixture.jl")
             set_pivot = EF.compute_coil_sensitivities(sets[1:1], rc, ffs.equil, cfg,
                 EF.ErrorFieldsControl(; rotation_center="set"); psi=ffs.psilim, b_t0=sens.b_t0)
             @test set_pivot.tilt_sensitivity_per_deg ≈ sens.tilt_sensitivity_per_deg[:, :, 1:1] rtol = 1e-10
+
+            # Threaded multi-tap compute_coil_sensitivities matches direct serial per-tap applied_spectrum.
+            grids_ref = EF.forcing_grids(rc, ffs.equil, cfg; psi=ffs.psilim)
+            ctrl_def = EF.ErrorFieldsControl()
+            b0_ref = EF.applied_spectrum(sets[1], rc, grids_ref)
+            @test sens.field_as_designed[:, 1] == b0_ref
+            for axis in 1:3
+                p_s = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :shift, axis, ctrl_def.fd_step_shift_m, nothing), rc, grids_ref)
+                m_s = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :shift, axis, -ctrl_def.fd_step_shift_m, nothing), rc, grids_ref)
+                @test sens.shift_sensitivity_per_m[:, axis, 1] == (p_s .- m_s) ./ (2 * ctrl_def.fd_step_shift_m)
+                p_t = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :tilt, axis, ctrl_def.fd_step_tilt_deg, nothing), rc, grids_ref)
+                m_t = EF.applied_spectrum(EF._rigidly_perturbed(sets[1], :tilt, axis, -ctrl_def.fd_step_tilt_deg, nothing), rc, grids_ref)
+                @test sens.tilt_sensitivity_per_deg[:, axis, 1] == (p_t .- m_t) ./ (2 * ctrl_def.fd_step_tilt_deg)
+            end
 
             # The one-call overlap path. Built in memory from the same coupling the table used, so
             # the comparison is exact rather than up to an SVD phase.
