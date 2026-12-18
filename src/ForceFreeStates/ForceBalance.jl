@@ -92,11 +92,20 @@ ffs = solve(prob, Riccati())
 ffs = solve(eq, Riccati(); nn=1, vac_flag=true)   # equivalent one-line form
 ```
 """
-function CommonSolve.solve(prob::ForceBalanceProblem, alg::AbstractIntegrator; verbose::Bool=false)
+function CommonSolve.solve(
+    prob::ForceBalanceProblem,
+    alg::AbstractIntegrator;
+    verbose::Bool=false,
+    _store_solution::Bool=true,
+    _retain_mats::Bool=true
+)
     total_start = time()
     ctrl, intr, equil, metric, mats, layer_overlap = _prepare_solve(prob, alg; verbose)
-    result = run_force_free_states(ctrl, equil, mats, intr, metric; cut_solution=alg isa Galerkin && alg.cut_solution)
-    result = _with(result; problem=prob, algorithm=alg, layer_overlap=layer_overlap)
+    result = run_force_free_states(ctrl, equil, mats, intr, metric;
+        cut_solution=alg isa Galerkin && alg.cut_solution,
+        _store_solution=_store_solution, _retain_mats=_retain_mats)
+    solved_prob = equil === prob.equil ? prob : _with(prob; equil=equil)
+    result = _with(result; problem=solved_prob, algorithm=alg, layer_overlap=layer_overlap)
 
     @info "Force-Free States completed in $(@sprintf("%.3f", time() - total_start)) s"
 
@@ -168,13 +177,68 @@ equilibrium and the problem keywords, then solves it with `alg`.
 CommonSolve.solve(equil::Equilibrium.PlasmaEquilibrium, alg::AbstractIntegrator; verbose::Bool=false, kwargs...) =
     CommonSolve.solve(ForceBalanceProblem(equil; kwargs...), alg; verbose)
 
+const _AUTO_EQUIL_REUSE_HITS = Threads.Atomic{Int}(0)
+_reset_auto_equil_reuse_hits!() = (_AUTO_EQUIL_REUSE_HITS[] = 0)
+
+# Check that every rational surface in `nlow:nhigh` keeps its Δ′ crossing stencil
+# `[p ± singfac_min / (nlow * |q′(p)|)]` clear of radial knots; a wide superset range can cap
+# brackets against neighboring higher-n surfaces and crowd a lower-n crossing.
+function _auto_grid_clears_stencils(
+    equil::Equilibrium.PlasmaEquilibrium,
+    nlow::Int,
+    nhigh::Int,
+    singfac_min::Float64
+)::Bool
+    singfac_min > 0 || return true
+    xs = equil.profiles.xs
+    nxs = length(xs)
+    hint = Ref(1)
+    for p in rational_psi_nodes(equil; nlow, nhigh)
+        q1 = abs(Float64(equil.profiles.q_deriv(p; hint)))
+        q1 > 0 || continue
+        dpsi = singfac_min / (nlow * q1)
+        k = searchsortedfirst(xs, p)
+        if (k <= nxs && abs(xs[k] - p) < dpsi) || (k > 1 && abs(p - xs[k-1]) < dpsi)
+            return false
+        end
+    end
+    return true
+end
+
+"""
+    _auto_refinement_covers(equil, intr, ctrl) -> Bool
+
+Whether `equil`'s recorded two-pass refinement is valid for `intr` and `ctrl`: same `psi_accuracy`,
+`singfac_min`, attached kinetic profiles (by identity), and kinetic model. With a kinetic model the
+grid is tied to the exact rational set, so the mode range must match exactly; otherwise a wider-or-equal
+range covers a subset provided no knot crowds the requested modes' crossing stencils.
+"""
+function _auto_refinement_covers(
+    equil::Equilibrium.PlasmaEquilibrium,
+    intr::ForceFreeStatesInternal,
+    ctrl::ForceFreeStatesControl
+)::Bool
+    ref = equil.auto_refinement
+    ref === nothing && return false
+    isequal(ref.psi_accuracy, equil.config.psi_accuracy) || return false
+    isequal(ref.singfac_min, ctrl.singfac_min) || return false
+    ref.kinetic_data === equil.kinetic || return false
+    src = kinetic_source(ctrl.kinetic)
+    isequal(ref.kinetic_source, src) || return false
+    (ref.nlow == intr.nlow && ref.nhigh == intr.nhigh) && return true
+    src !== nothing && return false
+    (ref.nlow <= intr.nlow && intr.nhigh <= ref.nhigh) || return false
+    return _auto_grid_clears_stencils(equil, intr.nlow, intr.nhigh, Float64(ctrl.singfac_min))
+end
+
 """
     maybe_reform_equilibrium(equil, intr, ctrl) -> equil
 
 Two-pass auto grid: measure the pass-1 equilibrium's curvature (profiles, geometry, and the kinetic
 model's view of its attached kinetic profiles), pin knots on rational surfaces, and re-form on the refined
 grid with `Equilibrium.reform` from the source the equilibrium remembers. Returns `equil` untouched
-when its configuration wants a single pass.
+when its configuration wants a single pass, or when its recorded `Equilibrium.AutoGridRefinement` already
+covers the requested modes and kinetic model.
 """
 function maybe_reform_equilibrium(
     equil::Equilibrium.PlasmaEquilibrium,
@@ -183,6 +247,10 @@ function maybe_reform_equilibrium(
 )
     eq_config = equil.config
     Equilibrium.wants_two_pass(eq_config) || return equil
+    if _auto_refinement_covers(equil, intr, ctrl)
+        Threads.atomic_add!(_AUTO_EQUIL_REUSE_HITS, 1)
+        return equil
+    end
 
     mandatory = rational_psi_nodes(equil; nlow=intr.nlow, nhigh=intr.nhigh)
     # Kinetic-resonance nodes are located here rather than at the call site so the validity
@@ -193,10 +261,17 @@ function maybe_reform_equilibrium(
     n_min = minimum(abs(n) for n in intr.nlow:intr.nhigh if n != 0)
     isempty(pinned) ||
         @info "Pinning $(length(pinned)) kinetic-resonance surfaces into the ψ grid: $(round.(sort(pinned); digits=3))"
+    input_kinetic = equil.kinetic
     psi_nodes = Equilibrium.refined_psi_grid(equil;
         tau=eq_config.psi_accuracy, kin=kinetic_profiles, mandatory=mandatory, pinned=pinned,
         singfac_min=ctrl.singfac_min, n_min=n_min)
     equil = Equilibrium.reform(equil, psi_nodes)
+    # Record the kinetic profile identity that actually shaped `psi_nodes`; if `input_kinetic` was
+    # cleared (`nothing`) while `config.kinetic_file` is set, `reform` reloads the file, so recording
+    # `input_kinetic` ensures the next call sees the mismatch instead of reusing a profile-less grid.
+    equil.auto_refinement = Equilibrium.AutoGridRefinement(
+        intr.nlow, intr.nhigh, Float64(ctrl.singfac_min), Float64(eq_config.psi_accuracy),
+        input_kinetic, kinetic_source(ctrl.kinetic))
     implied = Equilibrium.implied_knot_count(equil; tau=eq_config.psi_accuracy, kin=kinetic_profiles)
     if implied > 1.5 * (length(psi_nodes) - 1)
         @warn "Two-pass psi grid: refined equilibrium implies $implied knots vs $(length(psi_nodes) - 1) used — " *
@@ -205,6 +280,41 @@ function maybe_reform_equilibrium(
     @info "Two-pass psi grid: $(length(psi_nodes)) knots, $(length(mandatory)) rational surfaces pinned (n=$(_mode_range_label(intr)))"
 
     return equil
+end
+
+"""
+    refine_equilibrium(equil, nn; singfac_min=nothing, kinetic=nothing, verbose=false) -> PlasmaEquilibrium
+
+Refine `equil`'s two-pass auto grid once for the toroidal modes `nn` (an integer or a contiguous
+integer vector) and record the refinement, so later solves over a covered mode range reuse the same
+equilibrium object instead of re-forming it. When `singfac_min` is `nothing`, `ForceFreeStatesControl`
+supplies its default for the chosen `kinetic` setting (`5e-4` ideal, `1e-5` kinetic).
+"""
+function refine_equilibrium(
+    equil::Equilibrium.PlasmaEquilibrium,
+    nn::Union{Integer,AbstractVector{<:Integer}};
+    singfac_min::Union{Nothing,Real}=nothing,
+    kinetic=nothing,
+    verbose::Bool=false
+)::Equilibrium.PlasmaEquilibrium
+    if nn isa Integer
+        Int(nn) >= 1 || error("refine_equilibrium: nn = $nn must be a positive toroidal mode number")
+        nlo = nhi = Int(nn)
+    else
+        isempty(nn) && error("refine_equilibrium: nn must not be empty")
+        nlo, nhi = extrema(nn)
+        nlo >= 1 || error("refine_equilibrium: nn = $nn must contain positive toroidal mode numbers")
+        collect(nlo:nhi) == sort(unique(nn)) ||
+            error("refine_equilibrium: nn = $nn must list consecutive toroidal mode numbers")
+    end
+    ctrl = if singfac_min === nothing
+        ForceFreeStatesControl(; nn_low=nlo, nn_high=nhi, kinetic)
+    else
+        ForceFreeStatesControl(; nn_low=nlo, nn_high=nhi, singfac_min=Float64(singfac_min), kinetic)
+    end
+    intr = ForceFreeStatesInternal(; verbose)
+    resolve_mode_space!(intr, ctrl)
+    return maybe_reform_equilibrium(equil, intr, ctrl)
 end
 
 """
@@ -274,7 +384,11 @@ function prepare_force_free_states!(
         @info "Computing F, G, and K matrices"
     end
 
-    mats = build_matrix_splines(equil, intr, metric)
+    # Only build the splines some production path actually reads.
+    # A/B/C are kept for all algorithms because Matching (`compute_node_xi_s!`) and FieldReconstruction read them.
+    need_primitives = (ctrl.kinetic !== nothing) || ctrl.write_el_matrices
+    mats = build_matrix_splines(equil, intr, metric;
+        need_primitives, need_abc=true, need_f_gal=false)
 
     km = nothing
     if ctrl.kinetic isa KineticMatrices
@@ -288,7 +402,23 @@ function prepare_force_free_states!(
         calculated_cb, axis_psi_c = kinetic_model_source(ctrl.kinetic, equil, intr)
         km = evaluate_kinetic_matrices(ctrl, equil, mats, intr, metric; calculated_source=calculated_cb, axis_validity_psi_c=axis_psi_c)
     end
-    km === nothing || (mats = build_kinetic_matrix_splines(mats, equil, intr, metric, km, ctrl.kinetic_factor))
+    if km !== nothing
+        mats = build_kinetic_matrix_splines(mats, equil, intr, metric, km, ctrl.kinetic_factor)
+        if !ctrl.write_el_matrices
+            # The primitive splines were only needed for the kinetic reduction; release them now.
+            # A/B/C stay because FieldReconstruction.jl may still read them.
+            ideal = mats.ideal
+            empty_spline = _empty_series_interp_complex(1; extrap=ExtendExtrap())
+            mats = MatrixSplines(;
+                ideal=IdealMatrices(;
+                    A_spline=ideal.A_spline, B_spline=ideal.B_spline, C_spline=ideal.C_spline,
+                    D_spline_prim=empty_spline, E_spline_prim=empty_spline, H_spline=empty_spline,
+                    F_spline_lower=ideal.F_spline_lower, F_spline_prim=empty_spline,
+                    F_spline_gal=ideal.F_spline_gal, K_spline=ideal.K_spline,
+                    G_spline=ideal.G_spline, J_spline=ideal.J_spline),
+                kinetic=mats.kinetic, _hint=mats._hint)
+        end
+    end
 
     # Kinetically displaced singular surfaces (zeros of det(F̄)) for ODE crossings; singfac_min == 0 keeps a single chunk.
     if ctrl.kinetic !== nothing && ctrl.singfac_min > 0

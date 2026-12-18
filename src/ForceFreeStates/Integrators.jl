@@ -6,6 +6,14 @@ problem; each integrator carries its own accuracy, storage, and discretization s
 """
 abstract type AbstractIntegrator end
 
+const _FORWARD_ODE_SOLVERS = (:vern9, :vern8, :vern7)
+
+function _validate_forward_ode_solver(sym::Symbol)
+    sym in _FORWARD_ODE_SOLVERS || throw(ArgumentError(
+        "Unknown Forward ode_solver `:$sym`. Expected one of :vern9, :vern8, :vern7."))
+    return sym
+end
+
 """
     Forward(; kwargs...)
 
@@ -18,6 +26,9 @@ Serial forward integration with Gaussian reduction and dense solution profiles.
   - `numsteps_init::Int` - Initial capacity for stored ODE solution steps.
   - `numunorms_init::Int` - Initial capacity for solution-normalization records.
   - `save_interval::Int` - Save every Nth ODE step; always retain steps near rational surfaces.
+  - `decouple_toroidal_modes::Bool` - Opt-in per-toroidal-mode (`mpert × mpert`) block solve in
+    `el_derivatives!` for axisymmetric block-diagonal multi-`n` ideal runs (default `false`).
+  - `ode_solver::Symbol` - Adaptive Verner stepper (`:vern9` default, `:vern8`, or `:vern7`).
 """
 @kwdef struct Forward <: AbstractIntegrator
     eulerlagrange_tolerance::Float64 = 1e-8
@@ -25,7 +36,24 @@ Serial forward integration with Gaussian reduction and dense solution profiles.
     numsteps_init::Int = 4000
     numunorms_init::Int = 100
     save_interval::Int = 1
+    decouple_toroidal_modes::Bool = false
+    ode_solver::Symbol = :vern9
+
+    function Forward(eulerlagrange_tolerance::Float64, renorm_threshold::Float64,
+        numsteps_init::Int, numunorms_init::Int, save_interval::Int,
+        decouple_toroidal_modes::Bool, ode_solver::Symbol)
+        _validate_forward_ode_solver(ode_solver)
+        return new(eulerlagrange_tolerance, renorm_threshold, numsteps_init, numunorms_init,
+            save_interval, decouple_toroidal_modes, ode_solver)
+    end
 end
+
+Forward(eulerlagrange_tolerance::Real, renorm_threshold::Real, numsteps_init::Integer,
+    numunorms_init::Integer, save_interval::Integer,
+    decouple_toroidal_modes::Bool=false, ode_solver::Symbol=:vern9) =
+    Forward(Float64(eulerlagrange_tolerance), Float64(renorm_threshold),
+        Int(numsteps_init), Int(numunorms_init), Int(save_interval),
+        decouple_toroidal_modes, ode_solver)
 
 """
     Riccati(; kwargs...)
