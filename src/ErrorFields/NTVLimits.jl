@@ -158,10 +158,21 @@ function _bracketed_zero(g, a::Float64, b::Float64)
     return find_zero(g, (a, b), Brent())
 end
 
+# Positive cache-hit diagnostic counter: number of `_scan_spline` constructions.
+const _NTV_SCAN_SPLINE_BUILDS = Threads.Atomic{Int}(0)
+_reset_ntv_scan_spline_builds!() = (_NTV_SCAN_SPLINE_BUILDS[] = 0)
+
 # Spline of a tabulated torque against the rotation shift; a scan too short for a cubic falls back to linear.
 function _scan_spline(c::EFCCoupling, field::Symbol)
+    Threads.atomic_add!(_NTV_SCAN_SPLINE_BUILDS, 1)
     x, y = c.rotation_shift, _scan_values(c, field)
     return length(x) >= 4 ? cubic_interp(x, y) : linear_interp(x, y)
+end
+
+@inline function _torque_at_spline(x::Vector{Float64}, T::Vector{Float64}, spl, Δω::Real, hint::Base.RefValue{Int})
+    length(x) == 1 && return T[1]
+    (Δω < x[1] || Δω > x[end]) && return NaN
+    return spl(Float64(Δω); hint=hint)
 end
 
 """
@@ -170,12 +181,13 @@ end
 The tabulated torque, N·m per kAt², at rotation shift `Δω` from a cubic spline through the scan
 points; `NaN` outside the scanned span. Without a scan the nominal torque, for any shift.
 """
-function torque_at(c::EFCCoupling, Δω::Real; field::Symbol=:residual)
+function torque_at(c::EFCCoupling, Δω::Real; field::Symbol=:residual, _spl=nothing)
     T = _scan_values(c, field)
     x = c.rotation_shift
     length(x) == 1 && return T[1]
     (Δω < x[1] || Δω > x[end]) && return NaN
-    return _scan_spline(c, field)(Float64(Δω))
+    spl = _spl === nothing ? _scan_spline(c, field) : _spl
+    return spl(Float64(Δω))
 end
 
 """
@@ -211,18 +223,21 @@ unshifted state: the first root met walking from `Δω = 0` in the direction the
 span that was too small; the scan settings say which). `torque_budget` is `T_0`, N·m; the
 reference rotation may be overridden, e.g. by the rotation at the dominant rational surface.
 """
-function rotation_shift(c::EFCCoupling, current::Real; torque_budget::Real, omega_reference::Real=c.omega_reference, field::Symbol=:residual)
+function rotation_shift(c::EFCCoupling, current::Real; torque_budget::Real, omega_reference::Real=c.omega_reference, field::Symbol=:residual, _spl=nothing)
     has_rotation_scan(c) || throw(ArgumentError("rotation_shift needs a coupling with a rotation scan (see NTVControl.rotation_scan)"))
     torque_budget > 0 || throw(ArgumentError("torque_budget must be positive"))
     isfinite(omega_reference) && omega_reference != 0 || throw(ArgumentError("omega_reference must be finite and nonzero"))
     current == 0 && return 0.0
-    friction = torque_budget / omega_reference
-    g(Δ) = Δ * friction - TORQUE_ROTATION_SIGN * torque_at(c, Δ; field) * current^2
     x = c.rotation_shift
     i0 = findfirst(==(0.0), x)
     i0 === nothing && throw(ArgumentError("the rotation scan must contain the unshifted point"))
-    T0 = _scan_values(c, field)[i0]
+    T = _scan_values(c, field)
+    T0 = T[i0]
     T0 == 0 && return 0.0
+    friction = torque_budget / omega_reference
+    spl = _spl === nothing ? _scan_spline(c, field) : _spl
+    hint = Ref(i0)
+    g(Δ) = Δ * friction - TORQUE_ROTATION_SIGN * _torque_at_spline(x, T, spl, Δ, hint) * current^2
     # Walk outward in the direction the torque pushes the rotation (sign of Δ ≈ ω_ref·T·I²/T_0).
     step = sign(TORQUE_ROTATION_SIGN * T0 * omega_reference) > 0 ? 1 : -1
     i = i0
@@ -246,12 +261,12 @@ or once the rotation is brought to rest), or `1 − |T|·I²/T_0` for `model = :
 selects the residual (default) or the whole field's torque.
 """
 function threshold_factor(c::EFCCoupling, current::Real; torque_budget::Real, rotation_exponent::Real=1.0,
-    omega_reference::Real=c.omega_reference, model::Symbol=:torque_balance, field::Symbol=:residual)
+    omega_reference::Real=c.omega_reference, model::Symbol=:torque_balance, field::Symbol=:residual, _spl=nothing)
     if model === :linear
         T = field === :residual ? c.torque_residual_per_kat2 : c.torque_full_per_kat2
         return 1 - abs(T) * current^2 / torque_budget
     elseif model === :torque_balance
-        Δ = rotation_shift(c, current; torque_budget, omega_reference, field)
+        Δ = rotation_shift(c, current; torque_budget, omega_reference, field, _spl)
         isnan(Δ) && return NaN
         ratio = 1 + Δ / omega_reference
         ratio > 0 || return NaN                     # the rotation is brought to rest: nothing left to protect the threshold
@@ -278,7 +293,7 @@ returned current is the lower edge of the correctable window; [`correction_curre
 gives the upper edge, past which the over-correction is itself above threshold.
 """
 function correction_current(δ_ef::Real, c::EFCCoupling; delta_threshold::Real, torque_budget::Real, safety_factor::Real=1.0, ntv::Bool=true,
-    model::Symbol=:auto, rotation_exponent::Real=1.0, omega_reference::Real=c.omega_reference)
+    model::Symbol=:auto, rotation_exponent::Real=1.0, omega_reference::Real=c.omega_reference, _spl=nothing)
     target = safety_factor * delta_threshold
     excess = δ_ef - target
     excess <= 0 && return 0.0
@@ -293,14 +308,15 @@ function correction_current(δ_ef::Real, c::EFCCoupling; delta_threshold::Real, 
         # The budget must not be exhausted at the root: a negative threshold is no correction (OMFIT masked these).
         return abs(c.torque_residual_per_kat2) * I^2 < torque_budget ? I : NaN
     end
-    h(I) = δ_ef - c.delta_per_kat * I - target * threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model)
+    spl = _spl !== nothing ? _spl : ((model === :torque_balance && has_rotation_scan(c)) ? _scan_spline(c, :residual) : nothing)
+    h(I) = δ_ef - c.delta_per_kat * I - target * threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, _spl=spl)
     I_lin = excess / c.delta_per_kat
     h_lin = h(I_lin)
     isnan(h_lin) && return NaN                      # the linear current alone already collapses the rotation
     h_lin <= 0 && return _bracketed_zero(h, 0.0, I_lin)     # an accelerating torque: less current than the linear one
     # A braking torque: the root lies above the linear current, before the balance fails. Find the minimum of h
     # there (the root is a tangency at the correctable limit) and bisect down to the smaller root.
-    I_hi = _largest_finite(I -> threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model), I_lin, 1e3 * I_lin)
+    I_hi = _largest_finite(I -> threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, _spl=spl), I_lin, 1e3 * I_lin)
     isinf(I_hi) && (I_hi = 1e3 * I_lin)
     I_star = _argmin_unimodal(h, I_lin, I_hi)
     h(I_star) > 0 && return NaN
@@ -348,7 +364,7 @@ to rest or breaks the balance.
 `Inf` when there is no limit inside the model's reach.
 """
 function max_correctable_overlap(c::EFCCoupling; delta_threshold::Real, torque_budget::Real, safety_factor::Real=1.0, model::Symbol=:auto,
-    rotation_exponent::Real=1.0, omega_reference::Real=c.omega_reference)
+    rotation_exponent::Real=1.0, omega_reference::Real=c.omega_reference, _spl_res=nothing, _spl_full=nothing)
     target = safety_factor * delta_threshold
     model = _resolve_model(c, model)
     if model === :linear
@@ -366,13 +382,16 @@ function max_correctable_overlap(c::EFCCoupling; delta_threshold::Real, torque_b
         torque_only = t_full > 0 ? c.delta_per_kat * sqrt(torque_budget / t_full) : Inf
         return (; with_ntv, residual_only, torque_only)
     end
-    kw = (; delta_threshold, torque_budget, safety_factor, model, rotation_exponent, omega_reference)
+    can_scan = model === :torque_balance && has_rotation_scan(c)
+    spl_res = _spl_res !== nothing ? _spl_res : (can_scan ? _scan_spline(c, :residual) : nothing)
+    spl_full = _spl_full !== nothing ? _spl_full : (can_scan ? _scan_spline(c, :full) : nothing)
+    kw = (; delta_threshold, torque_budget, safety_factor, model, rotation_exponent, omega_reference, _spl=spl_res)
     with_ntv = _largest_finite(δ -> correction_current(δ, c; kw...), target, 1e4 * target)
     # The whole field's torque alone brings the rotation to rest (factor 0) or breaks the balance.
-    stops(I) = (f = threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, field=:full); isfinite(f) && f > 0 ? f : NaN)
+    stops(I) = (f = threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, field=:full, _spl=spl_full); isfinite(f) && f > 0 ? f : NaN)
     torque_only = c.delta_per_kat * _largest_finite(stops, 0.0, 1e4 * (target / c.delta_per_kat))
     # The residual torque alone brings the rotation to rest or breaks the balance: the zero-rotation limit.
-    stops_res(I) = (f = threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, field=:residual); isfinite(f) && f > 0 ? f : NaN)
+    stops_res(I) = (f = threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, field=:residual, _spl=spl_res); isfinite(f) && f > 0 ? f : NaN)
     residual_only = c.delta_per_kat * _largest_finite(stops_res, 0.0, 1e4 * (target / c.delta_per_kat))
     return (; with_ntv, residual_only, torque_only)
 end
@@ -405,11 +424,13 @@ larger root of the same quadratic, capped at `I_max`; for `:torque_balance` it i
 balance fails if that comes first. `NaN` whenever [`correction_current`](@ref) is `NaN`.
 """
 function correction_current_upper(δ_ef::Real, c::EFCCoupling; delta_threshold::Real, torque_budget::Real, safety_factor::Real=1.0, ntv::Bool=true,
-    model::Symbol=:auto, rotation_exponent::Real=1.0, omega_reference::Real=c.omega_reference)
+    model::Symbol=:auto, rotation_exponent::Real=1.0, omega_reference::Real=c.omega_reference, _spl=nothing)
     target = safety_factor * delta_threshold
-    isnan(correction_current(δ_ef, c; delta_threshold, torque_budget, safety_factor, ntv, model, rotation_exponent, omega_reference)) && return NaN
+    resolved = _resolve_model(c, model)
+    spl = _spl !== nothing ? _spl : ((ntv && resolved === :torque_balance && has_rotation_scan(c)) ? _scan_spline(c, :residual) : nothing)
+    isnan(correction_current(δ_ef, c; delta_threshold, torque_budget, safety_factor, ntv, model, rotation_exponent, omega_reference, _spl=spl)) && return NaN
     ntv || return (δ_ef + target) / c.delta_per_kat
-    model = _resolve_model(c, model)
+    model = resolved
     if model === :linear
         t_res = abs(c.torque_residual_per_kat2)
         t_res == 0 && return (δ_ef + target) / c.delta_per_kat
@@ -419,11 +440,11 @@ function correction_current_upper(δ_ef::Real, c::EFCCoupling; delta_threshold::
         upper = 2(δ_ef + target) / (c.delta_per_kat + sqrt(c.delta_per_kat^2 + 4a * (δ_ef + target)))
         return min(upper, sqrt(torque_budget / t_res))
     end
-    g(I) = c.delta_per_kat * I - δ_ef - target * threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model)
+    g(I) = c.delta_per_kat * I - δ_ef - target * threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, _spl=spl)
     I_null = max(δ_ef / c.delta_per_kat, 0.0)
     isnan(g(I_null)) && return NaN
     span = 1e3 * max(I_null, target / c.delta_per_kat)
-    I_hi = _largest_finite(I -> threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model), I_null, span)
+    I_hi = _largest_finite(I -> threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, _spl=spl), I_null, span)
     isinf(I_hi) && (I_hi = span)
     root = _bracketed_zero(g, I_null, I_hi)
     return isnan(root) ? I_hi : root       # no crossing before the balance fails: the failure is the edge
@@ -448,20 +469,24 @@ function efc_current_curve(c::EFCCoupling; delta_threshold::Real, torque_budget:
     (0 <= torque_rtol < 1 && 0 <= budget_rtol < 1) ||
         throw(ArgumentError("torque_rtol and budget_rtol are fractional uncertainties in [0, 1); got $torque_rtol and $budget_rtol"))
     model = _resolve_model(c, model)
-    kw(budget) = (; delta_threshold, torque_budget=budget, safety_factor, model, rotation_exponent, omega_reference)
+    can_scan = model === :torque_balance && has_rotation_scan(c)
+    spl_res = can_scan ? _scan_spline(c, :residual) : nothing
+    spl_full = can_scan ? _scan_spline(c, :full) : nothing
+    kw(budget) = (; delta_threshold, torque_budget=budget, safety_factor, model, rotation_exponent, omega_reference, _spl=spl_res)
+    kw_lim(budget) = (; delta_threshold, torque_budget=budget, safety_factor, model, rotation_exponent, omega_reference, _spl_res=spl_res, _spl_full=spl_full)
     δ = collect(range(0.0, delta_max * delta_threshold; length=npoints))
     lin = [correction_current(d, c; delta_threshold, torque_budget, safety_factor, ntv=false) for d in δ]
     ntv_at(budget) = [correction_current(d, c; kw(budget)...) for d in δ]
     ntv = ntv_at(torque_budget)
     upper = [correction_current_upper(d, c; kw(torque_budget)...) for d in δ]
-    factor = [isnan(I) ? NaN : threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model) for I in ntv]
+    factor = [isnan(I) ? NaN : threshold_factor(c, I; torque_budget, rotation_exponent, omega_reference, model, _spl=spl_res) for I in ntv]
     pessimistic = torque_budget * (1 - budget_rtol) / (1 + torque_rtol)
     optimistic = torque_budget * (1 + budget_rtol) / (1 - torque_rtol)
     return (; delta_ef=δ, current_linear=lin, current_ntv=ntv, current_ntv_upper=upper, threshold_factor=factor, model,
         current_ntv_pessimistic=ntv_at(pessimistic), current_ntv_optimistic=ntv_at(optimistic),
-        limits_pessimistic=max_correctable_overlap(c; kw(pessimistic)...),
-        limits_optimistic=max_correctable_overlap(c; kw(optimistic)...),
-        max_correctable_overlap(c; kw(torque_budget)...)...)
+        limits_pessimistic=max_correctable_overlap(c; kw_lim(pessimistic)...),
+        limits_optimistic=max_correctable_overlap(c; kw_lim(optimistic)...),
+        max_correctable_overlap(c; kw_lim(torque_budget)...)...)
 end
 
 """
