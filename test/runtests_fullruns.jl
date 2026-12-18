@@ -234,4 +234,140 @@ using TOML
         @test all(isfinite, resp_kin.C_delta_prime)
         @test all(isfinite, resp_kin.C_resonant_area_weighted_field)
     end
+
+    @testset "PerturbedEquilibrium threaded field reconstruction" begin
+        GPEC = GeneralizedPerturbedEquilibrium
+        PE = GPEC.PerturbedEquilibrium
+        UT = GPEC.Utilities
+        FT = UT.FourierTransforms
+        tj_dir = joinpath(@__DIR__, "test_data", "regression_tj_ideal_example")
+        inputs, eq_cfg, an_cfg = GPEC.build_inputs_from_toml(tj_dir)
+        equil = PlasmaEquilibrium(eq_cfg, an_cfg)
+        ffs_kw = GPEC.force_balance_keywords(inputs, tj_dir)
+        alg = GPEC.force_balance_algorithm(inputs)
+
+        # Multi-n ideal solve with >64 radial steps so multi-tile (tile_max=64) and threaded chunk paths execute.
+        ffs_mn = solve(ForceBalanceProblem(equil; merge(ffs_kw, Dict(:nn => 1:2, :delta_mlow => 1, :delta_mhigh => 1))...), alg)
+        @test size(ffs_mn.solution.u_store, 4) > 64
+        resp_mn = plasma_response(ffs_mn; compute_singular_coupling=false, verbose=false)
+        forcing_mn = RMPField([ForcingMode(; n=nn, m=m, amplitude=complex(1e-4 / (1 + abs(m - 2 * nn)), 2e-5 * nn)) for nn in 1:2 for m in (ffs_mn.mlow+1):(ffs_mn.mlow+3)])
+
+        blas_before = BLAS.get_num_threads()
+        for reg_w in (0.0, 0.05)
+            pe_ser = UT._with_inner_threads(false) do
+                perturbed_equilibrium(resp_mn, forcing_mn; regularization_width=reg_w, verbose=false)
+            end
+            pe_thr = UT._with_inner_threads(true) do
+                perturbed_equilibrium(resp_mn, forcing_mn; regularization_width=reg_w, verbose=false)
+            end
+            @test BLAS.get_num_threads() == blas_before
+            for k in keys(pe_ser.xi_modes)
+                a, b = getfield(pe_thr.xi_modes, k), getfield(pe_ser.xi_modes, k)
+                @test all(isfinite, a)
+                if k in (:R, :Z, :phi)
+                    @test a ≈ b rtol = 1e-13 atol = 1e-14
+                else
+                    @test a == b
+                end
+            end
+            for k in keys(pe_ser.b_modes)
+                a, b = getfield(pe_thr.b_modes, k), getfield(pe_ser.b_modes, k)
+                @test all(isfinite, a)
+                if k in (:R, :Z, :phi)
+                    @test a ≈ b rtol = 1e-13 atol = 1e-14
+                else
+                    @test a == b
+                end
+            end
+            @test pe_thr.b_n_modes == pe_ser.b_n_modes
+            @test pe_thr.xi_n_modes == pe_ser.xi_n_modes
+        end
+
+        # Kinetic field reconstruction (mats.kinetic !== nothing Clebsch branch): serial vs threaded parity.
+        ffs_kin = solve(ForceBalanceProblem(equil; merge(ffs_kw, Dict(:kinetic => TestKineticMatrices(; scale=1e-9)))...), alg)
+        resp_kin = plasma_response(ffs_kin; compute_singular_coupling=false, verbose=false)
+        forcing_kin = RMPField([ForcingMode(; n=1, m=m, amplitude=complex(1e-4, -3e-5)) for m in (ffs_kin.mlow+1):(ffs_kin.mlow+3)])
+        pe_k_ser = UT._with_inner_threads(false) do
+            perturbed_equilibrium(resp_kin, forcing_kin; regularization_width=0.05, verbose=false)
+        end
+        pe_k_thr = UT._with_inner_threads(true) do
+            perturbed_equilibrium(resp_kin, forcing_kin; regularization_width=0.05, verbose=false)
+        end
+        @test pe_k_thr.xi_modes.clebsch_alpha == pe_k_ser.xi_modes.clebsch_alpha
+        @test pe_k_thr.xi_modes.R ≈ pe_k_ser.xi_modes.R rtol = 1e-13 atol = 1e-14
+        @test pe_k_thr.b_n_modes == pe_k_ser.b_n_modes
+
+        # Direct reference check of batched BLAS-3 _apply_rzphi_transform across npsi = 0, 1, and 70 (> tile_max=64).
+        mtheta = 32
+        mpert = 7
+        npert = 2
+        ft = FT.FourierTransform(mtheta, mpert, -3)
+        for npsi_case in (0, 1, 70)
+            numpert = mpert * npert
+            t11 = [1.0 + 0.1 * sin(2π * it / mtheta) + 0.01 * ip for it in 1:mtheta, ip in 1:npsi_case]
+            t12 = [0.2 * cos(2π * it / mtheta) for it in 1:mtheta, ip in 1:npsi_case]
+            t21 = [-0.15 * sin(2π * it / mtheta) for it in 1:mtheta, ip in 1:npsi_case]
+            t22 = [0.9 + 0.05 * cos(2π * it / mtheta) for it in 1:mtheta, ip in 1:npsi_case]
+            t33 = [-0.2 + 0.01 * sin(2π * it / mtheta) for it in 1:mtheta, ip in 1:npsi_case]
+            J_theta = [1.5 + 0.2 * cos(2π * it / mtheta) for it in 1:mtheta, ip in 1:npsi_case]
+            if npsi_case >= 1
+                J_theta[1, 1] = 0.0  # exercise abs(J) <= 1e-30 zero-guard branch
+            end
+            geom = (; t11, t12, t21, t22, t33, J_theta)
+            psi_in = [complex(sin(0.3 * ip + j), cos(0.2 * ip - j)) for ip in 1:npsi_case, j in 1:numpert]
+            th_in = [complex(cos(0.4 * ip + j), -sin(0.1 * ip + j)) for ip in 1:npsi_case, j in 1:numpert]
+            ze_in = [complex(0.5 * sin(0.2 * ip + 2 * j), 0.3 * cos(0.3 * ip - j)) for ip in 1:npsi_case, j in 1:numpert]
+
+            R_ser, Z_ser, P_ser = UT._with_inner_threads(false) do
+                PE._apply_rzphi_transform(geom, ft, mtheta, psi_in, th_in, ze_in)
+            end
+            R_thr, Z_thr, P_thr = UT._with_inner_threads(true) do
+                PE._apply_rzphi_transform(geom, ft, mtheta, psi_in, th_in, ze_in)
+            end
+            @test size(R_ser) == (npsi_case, numpert)
+            @test R_thr ≈ R_ser rtol = 1e-13 atol = 1e-14
+            @test Z_thr ≈ Z_ser rtol = 1e-13 atol = 1e-14
+            @test P_thr ≈ P_ser rtol = 1e-13 atol = 1e-14
+
+            # Independent per-surface DFT oracle (using inverse_transform!/transform!).
+            if npsi_case > 0
+                R_ref = zeros(ComplexF64, npsi_case, numpert)
+                Z_ref = zeros(ComplexF64, npsi_case, numpert)
+                P_ref = zeros(ComplexF64, npsi_case, numpert)
+                psi_f = zeros(ComplexF64, mtheta)
+                th_f = zeros(ComplexF64, mtheta)
+                ze_f = zeros(ComplexF64, mtheta)
+                Rf = zeros(ComplexF64, mtheta)
+                Zf = zeros(ComplexF64, mtheta)
+                Pf = zeros(ComplexF64, mtheta)
+                out_m = zeros(ComplexF64, mpert)
+                for ip in 1:npsi_case, in_idx in 1:npert
+                    blk = ((in_idx-1)*mpert+1):(in_idx*mpert)
+                    FT.inverse_transform!(psi_f, ft, view(psi_in, ip, blk))
+                    FT.inverse_transform!(th_f, ft, view(th_in, ip, blk))
+                    FT.inverse_transform!(ze_f, ft, view(ze_in, ip, blk))
+                    for it in 1:mtheta
+                        J = J_theta[it, ip]
+                        if abs(J) > 1e-30
+                            Rf[it] = (t11[it, ip] * psi_f[it] + t12[it, ip] * th_f[it]) / J
+                            Zf[it] = (t21[it, ip] * psi_f[it] + t22[it, ip] * th_f[it]) / J
+                        else
+                            Rf[it] = zero(ComplexF64)
+                            Zf[it] = zero(ComplexF64)
+                        end
+                        Pf[it] = t33[it, ip] * ze_f[it]
+                    end
+                    FT.transform!(out_m, ft, Rf)
+                    R_ref[ip, blk] .= out_m
+                    FT.transform!(out_m, ft, Zf)
+                    Z_ref[ip, blk] .= out_m
+                    FT.transform!(out_m, ft, Pf)
+                    P_ref[ip, blk] .= out_m
+                end
+                @test R_thr ≈ R_ref rtol = 1e-13 atol = 1e-14
+                @test Z_thr ≈ Z_ref rtol = 1e-13 atol = 1e-14
+                @test P_thr ≈ P_ref rtol = 1e-13 atol = 1e-14
+            end
+        end
+    end
 end

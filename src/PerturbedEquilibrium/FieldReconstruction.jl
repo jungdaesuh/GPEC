@@ -78,10 +78,8 @@ function reconstruct_physical_fields(
     psi_grid = solution.psi_store[1:npsi]
 
     # Pin BLAS to one thread: the ψ loops are already threaded and call only small BLAS kernels,
-    # so a threaded BLAS oversubscribes the cores. Restored in `finally`.
-    _blas_nthreads = BLAS.get_num_threads()
-    BLAS.set_num_threads(1)
-    try
+    # so a threaded BLAS oversubscribes the cores (restored on normal return or exception).
+    return Utilities.with_blas_threads(1) do
         # Sum weighted eigenmode contributions to get ξ_ψ, dξ_ψ/dψ, and ξ_s in mode space
         xi_psi_modes, xi_psi1_modes, xi_s_modes = sum_eigenmode_contributions(
             response_vector,
@@ -126,9 +124,22 @@ function reconstruct_physical_fields(
         # J·b^ψ / area for HDF5 output — matches Fortran gpout_xbnormal fast path; area = <J·|∇ψ|>_θ
         mthsurf = length(equil.rzphi_ys) - 1
         Jb_psi_modes = similar(b_psi_modes)
-        # Surfaces are independent; :static keeps threadid() stable for any per-thread state.
-        Threads.@threads :static for ipsi in 1:npsi
-            Jb_psi_modes[ipsi, :] = b_psi_modes[ipsi, :] ./ Equilibrium.flux_surface_area(equil, psi_grid[ipsi], mthsurf)
+        nmodes_b = size(b_psi_modes, 2)
+        @inline function _area_weight_surface!(ipsi::Int)
+            inv_area = inv(Equilibrium.flux_surface_area(equil, psi_grid[ipsi], mthsurf))
+            @inbounds for j in 1:nmodes_b
+                Jb_psi_modes[ipsi, j] = b_psi_modes[ipsi, j] * inv_area
+            end
+            return nothing
+        end
+        if Utilities._use_threads() && npsi >= 2
+            Threads.@threads :greedy for ipsi in 1:npsi
+                _area_weight_surface!(ipsi)
+            end
+        else
+            for ipsi in 1:npsi
+                _area_weight_surface!(ipsi)
+            end
         end
 
         # R,Z,φ cylindrical components (Fortran gpeq_rzphi): ξ uses J·ξ^ψ (xwp) and regularized ξ^θ (xmt),
@@ -170,8 +181,6 @@ function reconstruct_physical_fields(
         )
 
         return xi_modes, b_modes
-    finally
-        BLAS.set_num_threads(_blas_nthreads)
     end
 end
 
@@ -206,8 +215,7 @@ function sum_eigenmode_contributions(
     xi_psi_modes = zeros(ComplexF64, npsi, numpert_total)
     xi_psi1_modes = zeros(ComplexF64, npsi, numpert_total)
     xi_s_modes = zeros(ComplexF64, npsi, numpert_total)
-    # Surfaces are independent; threaded over ψ (run with `julia -t N` or JULIA_NUM_THREADS).
-    Threads.@threads :static for ipsi in 1:npsi
+    @inline function _sum_eigenmode_surface!(ipsi::Int)
         # u_store[:,:,1] = Ξ_ψ (radial displacement). @view avoids copying the numpert_total²
         # eigenmode-matrix slice on every surface (mul! takes the view directly).
         mul!(view(xi_psi_modes, ipsi, :),
@@ -221,6 +229,17 @@ function sum_eigenmode_contributions(
         mul!(view(xi_s_modes, ipsi, :),
             @view(solution.xi_s_store[:, :, ipsi]),
             alpha)
+        return nothing
+    end
+    # Surfaces are independent; threaded over ψ (run with `julia -t N` or JULIA_NUM_THREADS).
+    if Utilities._use_threads() && npsi >= 2
+        Threads.@threads :greedy for ipsi in 1:npsi
+            _sum_eigenmode_surface!(ipsi)
+        end
+    else
+        for ipsi in 1:npsi
+            _sum_eigenmode_surface!(ipsi)
+        end
     end
 
     return xi_psi_modes, xi_psi1_modes, xi_s_modes
@@ -255,7 +274,7 @@ function compute_perturbed_field_modes(
 
     chi1 = 2π * equil.psio
 
-    Threads.@threads :static for ipsi in 1:npsi
+    @inline function _perturbed_field_surface!(ipsi::Int)
         psi_norm = psi_grid[ipsi]
         q = equil.profiles.q_spline(psi_norm)
         q1 = equil.profiles.q_deriv(psi_norm)
@@ -272,6 +291,17 @@ function compute_perturbed_field_modes(
             b_psi_modes[ipsi, ipert] = chi1 * singfac * 2π * im * xsp
             b_theta_modes[ipsi, ipert] = -(chi1 * xsp1 + 2π * im * nn * xss)
             b_zeta_modes[ipsi, ipert] = -(chi1 * (q1 * xsp + q * xsp1) + 2π * im * m * xss)
+        end
+        return nothing
+    end
+
+    if Utilities._use_threads() && npsi >= 2
+        Threads.@threads :greedy for ipsi in 1:npsi
+            _perturbed_field_surface!(ipsi)
+        end
+    else
+        for ipsi in 1:npsi
+            _perturbed_field_surface!(ipsi)
         end
     end
 
@@ -324,9 +354,9 @@ function compute_clebsch_displacements(
 
     # Kinetic runs regularize the stored ξ_s directly
     if mats.kinetic !== nothing
-        hint = Ref(1)
+        kin_hint = Ref(1)
         for ipsi in 1:npsi
-            q = equil.profiles.q_spline(psi_grid[ipsi]; hint=hint)
+            q = equil.profiles.q_spline(psi_grid[ipsi]; hint=kin_hint)
             for ipert in 1:mpert
                 m, nn = _mode_mn(ffs, ipert)
                 singfac = m - nn * q
@@ -338,51 +368,60 @@ function compute_clebsch_displacements(
         return clebsch_psi, clebsch_psi1, clebsch_alpha
     end
 
-    # Per-thread workspaces: matrix ops and spline hints are not safe to share across threads.
-    # Size by maxthreadid() and index by threadid() under :static scheduling (GPEC convention).
-    nt = Threads.maxthreadid()
-    amat_bufs = [Matrix{ComplexF64}(undef, numpert_total, numpert_total) for _ in 1:nt]
-    bmat_bufs = [Matrix{ComplexF64}(undef, numpert_total, numpert_total) for _ in 1:nt]
-    cmat_bufs = [Matrix{ComplexF64}(undef, numpert_total, numpert_total) for _ in 1:nt]
-    xmp1_vecs = [Vector{ComplexF64}(undef, mpert) for _ in 1:nt]
-    xms_vecs = [Vector{ComplexF64}(undef, mpert) for _ in 1:nt]
-    hints = [Ref(1) for _ in 1:nt]
+    # Chunk-local workspaces: matrix ops and spline hints stay private per chunk task.
+    function _clebsch_range!(irange::UnitRange{Int})
+        amat = Matrix{ComplexF64}(undef, numpert_total, numpert_total)
+        bmat = Matrix{ComplexF64}(undef, numpert_total, numpert_total)
+        cmat_buf = Matrix{ComplexF64}(undef, numpert_total, numpert_total)
+        xmp1_vec = Vector{ComplexF64}(undef, mpert)
+        xms_vec = Vector{ComplexF64}(undef, mpert)
+        thint = Ref(1)
 
-    Threads.@threads :static for ipsi in 1:npsi
-        tid = Threads.threadid()
-        amat = amat_bufs[tid]
-        bmat = bmat_bufs[tid]
-        cmat_buf = cmat_bufs[tid]
-        xmp1_vec = xmp1_vecs[tid]
-        xms_vec = xms_vecs[tid]
-        hint = hints[tid]
+        for ipsi in irange
+            psi_norm = psi_grid[ipsi]
+            q = equil.profiles.q_spline(psi_norm)
 
-        psi_norm = psi_grid[ipsi]
-        q = equil.profiles.q_spline(psi_norm)
+            # Apply diagonal regularization to xsp1 → xmp1
+            for ipert in 1:mpert
+                m, nn = _mode_mn(ffs, ipert)
+                singfac = m - nn * q
+                reg_factor = singfac^2 / (singfac^2 + reg_spot^2)
+                clebsch_psi1[ipsi, ipert] = xi_psi1_modes[ipsi, ipert] * reg_factor
+                xmp1_vec[ipert] = clebsch_psi1[ipsi, ipert]
+            end
 
-        # Apply diagonal regularization to xsp1 → xmp1
-        for ipert in 1:mpert
-            m, nn = _mode_mn(ffs, ipert)
-            singfac = m - nn * q
-            reg_factor = singfac^2 / (singfac^2 + reg_spot^2)
-            clebsch_psi1[ipsi, ipert] = xi_psi1_modes[ipsi, ipert] * reg_factor
-            xmp1_vec[ipert] = clebsch_psi1[ipsi, ipert]
+            # Compute regularized xms = -A⁻¹(B·xmp1 + C·xsp)
+            mats.ideal.A_spline(view(amat, :), psi_norm; hint=thint)
+            mats.ideal.B_spline(view(bmat, :), psi_norm; hint=thint)
+            mats.ideal.C_spline(view(cmat_buf, :), psi_norm; hint=thint)
+
+            xsp_vec = view(xi_psi_modes, ipsi, :)
+            mul!(xms_vec, bmat, xmp1_vec)                     # xms = B*xmp1
+            mul!(xms_vec, cmat_buf, xsp_vec, 1.0 + 0.0im, 1.0 + 0.0im)  # xms += C*xsp
+            # ideal A only; the kinetic A is non-Hermitian and is treated separately above
+            amat_fact = cholesky!(Hermitian(amat, :L))
+            ldiv!(amat_fact, xms_vec)                          # xms = A\(B*xmp1 + C*xsp)
+            xms_vec .*= -1                                     # xms = -A\(B*xmp1 + C*xsp)
+
+            clebsch_alpha[ipsi, :] .= xms_vec ./ chi1         # ξ^α/χ₁
         end
+        return nothing
+    end
 
-        # Compute regularized xms = -A⁻¹(B·xmp1 + C·xsp)
-        mats.ideal.A_spline(view(amat, :), psi_norm; hint=hint)
-        mats.ideal.B_spline(view(bmat, :), psi_norm; hint=hint)
-        mats.ideal.C_spline(view(cmat_buf, :), psi_norm; hint=hint)
-
-        xsp_vec = view(xi_psi_modes, ipsi, :)
-        mul!(xms_vec, bmat, xmp1_vec)                     # xms = B*xmp1
-        mul!(xms_vec, cmat_buf, xsp_vec, 1.0 + 0.0im, 1.0 + 0.0im)  # xms += C*xsp
-        # ideal A only; the kinetic A is non-Hermitian and is treated separately above
-        amat_fact = cholesky!(Hermitian(amat, :L))
-        ldiv!(amat_fact, xms_vec)                          # xms = A\(B*xmp1 + C*xsp)
-        xms_vec .*= -1                                     # xms = -A\(B*xmp1 + C*xsp)
-
-        clebsch_alpha[ipsi, :] .= xms_vec ./ chi1         # ξ^α/χ₁
+    if npsi > 0
+        if Utilities._use_threads() && npsi >= 2
+            # Warm surface 1 serially so lazy spline transposes initialize once before spawning tasks.
+            _clebsch_range!(1:1)
+            rem = npsi - 1
+            nchunk = min(Threads.nthreads(), rem)
+            Threads.@threads :greedy for t in 1:nchunk
+                i1 = 2 + div((t - 1) * rem, nchunk)
+                i2 = 1 + div(t * rem, nchunk)
+                _clebsch_range!(i1:i2)
+            end
+        else
+            _clebsch_range!(1:npsi)
+        end
     end
 
     return clebsch_psi, clebsch_psi1, clebsch_alpha
@@ -415,7 +454,7 @@ function compute_modified_field_modes(
     b_theta_reg = zeros(ComplexF64, npsi, mpert)
     b_zeta_reg = zeros(ComplexF64, npsi, mpert)
 
-    Threads.@threads :static for ipsi in 1:npsi
+    @inline function _modified_field_surface!(ipsi::Int)
         psi_norm = psi_grid[ipsi]
         q = equil.profiles.q_spline(psi_norm)
         q1 = equil.profiles.q_deriv(psi_norm)
@@ -428,6 +467,17 @@ function compute_modified_field_modes(
 
             b_theta_reg[ipsi, ipert] = -(chi1 * xmp1 + 2π * im * nn * xms)
             b_zeta_reg[ipsi, ipert] = -(chi1 * (q1 * xsp + q * xmp1) + 2π * im * m * xms)
+        end
+        return nothing
+    end
+
+    if Utilities._use_threads() && npsi >= 2
+        Threads.@threads :greedy for ipsi in 1:npsi
+            _modified_field_surface!(ipsi)
+        end
+    else
+        for ipsi in 1:npsi
+            _modified_field_surface!(ipsi)
         end
     end
 
@@ -460,82 +510,114 @@ function compute_contra_displacements(
     reg_spot = regularization_width  # Fortran gpec reg_spot
     fc = metric.fourier_coeffs
 
-    xwp_modes = zeros(ComplexF64, npsi, numpert_total)
-    xwt_modes = zeros(ComplexF64, npsi, numpert_total)
-    xwz_modes = zeros(ComplexF64, npsi, numpert_total)
-
-    # Per-thread Fourier coefficient vectors and spline hints (not safe to share across threads).
-    vlen = 2 * mpert - 1
-    nt = Threads.maxthreadid()
-    jmat_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    jmat1_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    jmat_hints = [Ref(1) for _ in 1:nt]
-    jmat1_hints = [Ref(1) for _ in 1:nt]
+    xwp_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    xwt_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    xwz_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
 
     # Build cubic spline interpolants for Jacobian Fourier coefficients (quantities 7, 8).
     # Matches Fortran cspline_eval(metric%cs, psi, 0) which interpolates smoothly.
     jmat_interp = _build_metric_interp(fc, 7)
     jmat1_interp = _build_metric_interp(fc, 8)
+    vlen = 2 * mpert - 1
 
-    Threads.@threads :static for ipsi in 1:npsi
-        tid = Threads.threadid()
-        jmat = jmat_bufs[tid]
-        jmat1 = jmat1_bufs[tid]
-        jmat_hint = jmat_hints[tid]
-        jmat1_hint = jmat1_hints[tid]
+    function _contra_range!(irange::UnitRange{Int})
+        jmat = Vector{ComplexF64}(undef, vlen)
+        jmat1 = Vector{ComplexF64}(undef, vlen)
+        jtmp = Vector{ComplexF64}(undef, mpert)
+        jtmp1 = Vector{ComplexF64}(undef, mpert)
+        xsp_row = Vector{ComplexF64}(undef, mpert)
+        xmp1_row = Vector{ComplexF64}(undef, mpert)
+        xms_row = Vector{ComplexF64}(undef, mpert)
+        jmat_hint = Ref(1)
+        jmat1_hint = Ref(1)
+        q_hint = Ref(1)
+        inv_chi1 = inv(chi1)
 
-        psi_norm = psi_grid[ipsi]
-        q = equil.profiles.q_spline(psi_norm)
+        @inbounds for ipsi in irange
+            psi_norm = psi_grid[ipsi]
+            q = equil.profiles.q_spline(psi_norm; hint=q_hint)
 
-        # Interpolate Jacobian Fourier coefficients at this psi
-        jmat_vals = jmat_interp(psi_norm; hint=jmat_hint)
-        jmat1_vals = jmat1_interp(psi_norm; hint=jmat1_hint)
-        for m in 0:(mpert-1)
-            jmat[mpert-m] = jmat_vals[m+1]
-            jmat1[mpert-m] = jmat1_vals[m+1]
-        end
-        for k in 1:(mpert-1)
-            jmat[k+mpert] = conj(jmat[mpert-k])
-            jmat1[k+mpert] = conj(jmat1[mpert-k])
-        end
-
-        # Matches Fortran gpeq_contra: uses regularized xmp1/xms for theta/zeta components
-        for in in 1:npert, ipert in 1:mpert
-            nn = nlow + in - 1
-            off = (in - 1) * mpert
-            m = mlow + ipert - 1
-            singfac = m - nn * q
-            twopi_i_singfac = 2π * im * singfac
-
-            xwp_acc = zero(ComplexF64)
-            xwt_acc = zero(ComplexF64)
-            xwz_acc = zero(ComplexF64)
-
-            for dm in (1-ipert):(mpert-ipert)
-                jpert = off + ipert + dm
-                dmidx = dm + mpert
-
-                xsp_j = xi_psi_modes[ipsi, jpert]
-                xmp1_j = clebsch_psi1[ipsi, jpert]
-                xms_j = clebsch_alpha[ipsi, jpert] * chi1  # undo χ₁ division
-
-                # ξ^ψ·J: Jacobian-weighted psi displacement
-                xwp_acc += jmat[dmidx] * xsp_j
-
-                # theta and zeta numerators (matches Fortran gpeq_contra)
-                xwt_acc += jmat[dmidx] * xmp1_j + jmat1[dmidx] * xsp_j +
-                           2π * im * nn / chi1 * jmat[dmidx] * xms_j
-                xwz_acc += q * jmat[dmidx] * xmp1_j + q * jmat1[dmidx] * xsp_j +
-                           2π * im * m / chi1 * jmat[dmidx] * xms_j
+            # Interpolate Jacobian Fourier coefficients in place at this psi
+            jmat_interp(jtmp, psi_norm; hint=jmat_hint)
+            jmat1_interp(jtmp1, psi_norm; hint=jmat1_hint)
+            for m in 0:(mpert-1)
+                jmat[mpert-m] = jtmp[m+1]
+                jmat1[mpert-m] = jtmp1[m+1]
+            end
+            for k in 1:(mpert-1)
+                jmat[k+mpert] = conj(jmat[mpert-k])
+                jmat1[k+mpert] = conj(jmat1[mpert-k])
             end
 
-            xwp_modes[ipsi, off+ipert] = xwp_acc
+            # Matches Fortran gpeq_contra: uses regularized xmp1/xms for theta/zeta components
+            for in_idx in 1:npert
+                nn = nlow + in_idx - 1
+                off = (in_idx - 1) * mpert
+                # Gather stride-npsi row slice once into contiguous L1 scratch before O(mpert^2) convolution.
+                for j in 1:mpert
+                    jpert = off + j
+                    xsp_row[j] = xi_psi_modes[ipsi, jpert]
+                    xmp1_row[j] = clebsch_psi1[ipsi, jpert]
+                    xms_row[j] = clebsch_alpha[ipsi, jpert] * chi1
+                end
+                c_t = 2π * im * nn * inv_chi1
+                for ipert in 1:mpert
+                    m = mlow + ipert - 1
+                    singfac = m - nn * q
+                    twopi_i_singfac = 2π * im * singfac
+                    c_z = 2π * im * m * inv_chi1
 
-            # Divide by 2πi·singfac (avoid division by zero near rational surfaces)
-            if abs(twopi_i_singfac) > 1e-30
-                xwt_modes[ipsi, off+ipert] = -xwt_acc / twopi_i_singfac
-                xwz_modes[ipsi, off+ipert] = -xwz_acc / twopi_i_singfac
+                    xwp_acc = zero(ComplexF64)
+                    xwt_acc = zero(ComplexF64)
+                    xwz_acc = zero(ComplexF64)
+
+                    for dm in (1-ipert):(mpert-ipert)
+                        j = ipert + dm
+                        dmidx = dm + mpert
+                        jm = jmat[dmidx]
+                        jm1 = jmat1[dmidx]
+                        xsp_j = xsp_row[j]
+                        xmp1_j = xmp1_row[j]
+                        xms_j = xms_row[j]
+
+                        # ξ^ψ·J: Jacobian-weighted psi displacement
+                        xwp_acc += jm * xsp_j
+
+                        # theta and zeta numerators (matches Fortran gpeq_contra)
+                        jm_xmp1_plus_jm1_xsp = jm * xmp1_j + jm1 * xsp_j
+                        jm_xms = jm * xms_j
+                        xwt_acc += jm_xmp1_plus_jm1_xsp + c_t * jm_xms
+                        xwz_acc += q * jm_xmp1_plus_jm1_xsp + c_z * jm_xms
+                    end
+
+                    xwp_modes[ipsi, off+ipert] = xwp_acc
+
+                    # Divide by 2πi·singfac (avoid division by zero near rational surfaces)
+                    if abs(twopi_i_singfac) > 1e-30
+                        xwt_modes[ipsi, off+ipert] = -xwt_acc / twopi_i_singfac
+                        xwz_modes[ipsi, off+ipert] = -xwz_acc / twopi_i_singfac
+                    else
+                        xwt_modes[ipsi, off+ipert] = zero(ComplexF64)
+                        xwz_modes[ipsi, off+ipert] = zero(ComplexF64)
+                    end
+                end
             end
+        end
+        return nothing
+    end
+
+    if npsi > 0
+        if Utilities._use_threads() && npsi >= 2
+            _contra_range!(1:1)
+            rem = npsi - 1
+            nchunk = min(Threads.nthreads(), rem)
+            Threads.@threads :greedy for t in 1:nchunk
+                i1 = 2 + div((t - 1) * rem, nchunk)
+                i2 = 1 + div(t * rem, nchunk)
+                _contra_range!(i1:i2)
+            end
+        else
+            _contra_range!(1:npsi)
         end
     end
 
@@ -543,15 +625,25 @@ function compute_contra_displacements(
     xmt_modes = copy(xwt_modes)
     xmz_modes = copy(xwz_modes)
     if reg_spot > 0
-        Threads.@threads :static for ipsi in 1:npsi
+        @inline function _reg_contra_surface!(ipsi::Int)
             psi_norm = psi_grid[ipsi]
             q = equil.profiles.q_spline(psi_norm)
-            for ipert in 1:numpert_total
+            @inbounds for ipert in 1:numpert_total
                 m, nn = _mode_mn(ffs, ipert)
                 singfac = m - nn * q
                 reg_factor = singfac^2 / (singfac^2 + reg_spot^2)
                 xmt_modes[ipsi, ipert] = xwt_modes[ipsi, ipert] * reg_factor
                 xmz_modes[ipsi, ipert] = xwz_modes[ipsi, ipert] * reg_factor
+            end
+            return nothing
+        end
+        if Utilities._use_threads() && npsi >= 2
+            Threads.@threads :greedy for ipsi in 1:npsi
+                _reg_contra_surface!(ipsi)
+            end
+        else
+            for ipsi in 1:npsi
+                _reg_contra_surface!(ipsi)
             end
         end
     end
@@ -589,91 +681,125 @@ function compute_cova_components(
     (; mpert, npert) = ffs
     fc = metric.fourier_coeffs
 
-    xvp_modes = zeros(ComplexF64, npsi, numpert_total)
-    xvt_modes = zeros(ComplexF64, npsi, numpert_total)
-    xvz_modes = zeros(ComplexF64, npsi, numpert_total)
-    bvp_modes = zeros(ComplexF64, npsi, numpert_total)
-    bvt_modes = zeros(ComplexF64, npsi, numpert_total)
-    bvz_modes = zeros(ComplexF64, npsi, numpert_total)
-
-    # Per-thread metric Fourier coefficient vectors and spline hints (not safe to share).
-    vlen = 2 * mpert - 1
-    nt = Threads.maxthreadid()
-    g11_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    g22_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    g33_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    g23_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    g31_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    g12_bufs = [Vector{ComplexF64}(undef, vlen) for _ in 1:nt]
-    g_hints_bufs = [[Ref(1) for _ in 1:6] for _ in 1:nt]
+    xvp_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    xvt_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    xvz_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    bvp_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    bvt_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    bvz_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
 
     # Build cubic spline interpolants for metric tensor Fourier coefficients (quantities 1-6).
     # Matches Fortran cspline_eval(metric%cs, psi, 0) which interpolates smoothly.
-    g_interps = [_build_metric_interp(fc, qty) for qty in 1:6]
+    g_interps = ntuple(qty -> _build_metric_interp(fc, qty), 6)
+    vlen = 2 * mpert - 1
 
-    Threads.@threads :static for ipsi in 1:npsi
-        tid = Threads.threadid()
-        g11 = g11_bufs[tid]
-        g22 = g22_bufs[tid]
-        g33 = g33_bufs[tid]
-        g23 = g23_bufs[tid]
-        g31 = g31_bufs[tid]
-        g12 = g12_bufs[tid]
-        g_hints = g_hints_bufs[tid]
+    function _cova_range!(irange::UnitRange{Int})
+        g11 = Vector{ComplexF64}(undef, vlen)
+        g22 = Vector{ComplexF64}(undef, vlen)
+        g33 = Vector{ComplexF64}(undef, vlen)
+        g23 = Vector{ComplexF64}(undef, vlen)
+        g31 = Vector{ComplexF64}(undef, vlen)
+        g12 = Vector{ComplexF64}(undef, vlen)
+        g_hints = ntuple(_ -> Ref(1), 6)
+        g_tmp = Vector{ComplexF64}(undef, mpert)
+        xwp_row = Vector{ComplexF64}(undef, mpert)
+        xmt_row = Vector{ComplexF64}(undef, mpert)
+        xmz_row = Vector{ComplexF64}(undef, mpert)
+        bwp_row = Vector{ComplexF64}(undef, mpert)
+        bmt_row = Vector{ComplexF64}(undef, mpert)
+        bmz_row = Vector{ComplexF64}(undef, mpert)
 
-        psi_norm = psi_grid[ipsi]
+        @inbounds for ipsi in irange
+            psi_norm = psi_grid[ipsi]
 
-        # Interpolate metric tensor Fourier coefficients at this psi
-        g_vals = [g_interps[qty](psi_norm; hint=g_hints[qty]) for qty in 1:6]
-        for m in 0:(mpert-1)
-            idx = mpert - m
-            g11[idx] = g_vals[1][m+1]
-            g22[idx] = g_vals[2][m+1]
-            g33[idx] = g_vals[3][m+1]
-            g23[idx] = g_vals[4][m+1]
-            g31[idx] = g_vals[5][m+1]
-            g12[idx] = g_vals[6][m+1]
-        end
-        for k in 1:(mpert-1)
-            g11[k+mpert] = conj(g11[mpert-k])
-            g22[k+mpert] = conj(g22[mpert-k])
-            g33[k+mpert] = conj(g33[mpert-k])
-            g23[k+mpert] = conj(g23[mpert-k])
-            g31[k+mpert] = conj(g31[mpert-k])
-            g12[k+mpert] = conj(g12[mpert-k])
-        end
-
-        # Tensor contraction with poloidal mode coupling within each n block (matches Fortran gpeq_cova)
-        for in in 1:npert, ipert in 1:mpert
-            off = (in - 1) * mpert
-            xvp_acc = zero(ComplexF64)
-            xvt_acc = zero(ComplexF64)
-            xvz_acc = zero(ComplexF64)
-            bvp_acc = zero(ComplexF64)
-            bvt_acc = zero(ComplexF64)
-            bvz_acc = zero(ComplexF64)
-
-            for dm in (1-ipert):(mpert-ipert)
-                jpert = off + ipert + dm
-                dmidx = dm + mpert
-
-                # Displacement covariant: ξ_i = g_ij · ξ^j (tensor contraction)
-                xvp_acc += g11[dmidx] * xwp_modes[ipsi, jpert] + g12[dmidx] * xmt_modes[ipsi, jpert] + g31[dmidx] * xmz_modes[ipsi, jpert]
-                xvt_acc += g12[dmidx] * xwp_modes[ipsi, jpert] + g22[dmidx] * xmt_modes[ipsi, jpert] + g23[dmidx] * xmz_modes[ipsi, jpert]
-                xvz_acc += g31[dmidx] * xwp_modes[ipsi, jpert] + g23[dmidx] * xmt_modes[ipsi, jpert] + g33[dmidx] * xmz_modes[ipsi, jpert]
-
-                # B-field covariant: b_i = g_ij · b^j
-                bvp_acc += g11[dmidx] * bwp_modes[ipsi, jpert] + g12[dmidx] * bmt_modes[ipsi, jpert] + g31[dmidx] * bmz_modes[ipsi, jpert]
-                bvt_acc += g12[dmidx] * bwp_modes[ipsi, jpert] + g22[dmidx] * bmt_modes[ipsi, jpert] + g23[dmidx] * bmz_modes[ipsi, jpert]
-                bvz_acc += g31[dmidx] * bwp_modes[ipsi, jpert] + g23[dmidx] * bmt_modes[ipsi, jpert] + g33[dmidx] * bmz_modes[ipsi, jpert]
+            # Interpolate metric tensor Fourier coefficients at this psi (in-place, one scratch vector)
+            for (qty, gq) in enumerate((g11, g22, g33, g23, g31, g12))
+                g_interps[qty](g_tmp, psi_norm; hint=g_hints[qty])
+                for m in 0:(mpert-1)
+                    gq[mpert-m] = g_tmp[m+1]
+                end
+            end
+            for k in 1:(mpert-1)
+                g11[k+mpert] = conj(g11[mpert-k])
+                g22[k+mpert] = conj(g22[mpert-k])
+                g33[k+mpert] = conj(g33[mpert-k])
+                g23[k+mpert] = conj(g23[mpert-k])
+                g31[k+mpert] = conj(g31[mpert-k])
+                g12[k+mpert] = conj(g12[mpert-k])
             end
 
-            xvp_modes[ipsi, off+ipert] = xvp_acc
-            xvt_modes[ipsi, off+ipert] = xvt_acc
-            xvz_modes[ipsi, off+ipert] = xvz_acc
-            bvp_modes[ipsi, off+ipert] = bvp_acc
-            bvt_modes[ipsi, off+ipert] = bvt_acc
-            bvz_modes[ipsi, off+ipert] = bvz_acc
+            # Tensor contraction with poloidal mode coupling within each n block (matches Fortran gpeq_cova)
+            for in_idx in 1:npert
+                off = (in_idx - 1) * mpert
+                # Gather stride-npsi row slices once into contiguous L1 scratch before O(mpert^2) loop.
+                for j in 1:mpert
+                    jpert = off + j
+                    xwp_row[j] = xwp_modes[ipsi, jpert]
+                    xmt_row[j] = xmt_modes[ipsi, jpert]
+                    xmz_row[j] = xmz_modes[ipsi, jpert]
+                    bwp_row[j] = bwp_modes[ipsi, jpert]
+                    bmt_row[j] = bmt_modes[ipsi, jpert]
+                    bmz_row[j] = bmz_modes[ipsi, jpert]
+                end
+                for ipert in 1:mpert
+                    xvp_acc = zero(ComplexF64)
+                    xvt_acc = zero(ComplexF64)
+                    xvz_acc = zero(ComplexF64)
+                    bvp_acc = zero(ComplexF64)
+                    bvt_acc = zero(ComplexF64)
+                    bvz_acc = zero(ComplexF64)
+
+                    for dm in (1-ipert):(mpert-ipert)
+                        j = ipert + dm
+                        dmidx = dm + mpert
+                        c11 = g11[dmidx]
+                        c22 = g22[dmidx]
+                        c33 = g33[dmidx]
+                        c23 = g23[dmidx]
+                        c31 = g31[dmidx]
+                        c12 = g12[dmidx]
+                        xw = xwp_row[j]
+                        xt = xmt_row[j]
+                        xz = xmz_row[j]
+                        bw = bwp_row[j]
+                        bt = bmt_row[j]
+                        bz = bmz_row[j]
+
+                        # Displacement covariant: ξ_i = g_ij · ξ^j (tensor contraction)
+                        xvp_acc += c11 * xw + c12 * xt + c31 * xz
+                        xvt_acc += c12 * xw + c22 * xt + c23 * xz
+                        xvz_acc += c31 * xw + c23 * xt + c33 * xz
+
+                        # B-field covariant: b_i = g_ij · b^j
+                        bvp_acc += c11 * bw + c12 * bt + c31 * bz
+                        bvt_acc += c12 * bw + c22 * bt + c23 * bz
+                        bvz_acc += c31 * bw + c23 * bt + c33 * bz
+                    end
+
+                    xvp_modes[ipsi, off+ipert] = xvp_acc
+                    xvt_modes[ipsi, off+ipert] = xvt_acc
+                    xvz_modes[ipsi, off+ipert] = xvz_acc
+                    bvp_modes[ipsi, off+ipert] = bvp_acc
+                    bvt_modes[ipsi, off+ipert] = bvt_acc
+                    bvz_modes[ipsi, off+ipert] = bvz_acc
+                end
+            end
+        end
+        return nothing
+    end
+
+    if npsi > 0
+        if Utilities._use_threads() && npsi >= 2
+            _cova_range!(1:1)
+            rem = npsi - 1
+            nchunk = min(Threads.nthreads(), rem)
+            Threads.@threads :greedy for t in 1:nchunk
+                i1 = 2 + div((t - 1) * rem, nchunk)
+                i2 = 1 + div(t * rem, nchunk)
+                _cova_range!(i1:i2)
+            end
+        else
+            _cova_range!(1:npsi)
         end
     end
 
@@ -737,39 +863,69 @@ function compute_b_n_xi_n_modes(
     # exp(+2πi*m*θ) for IDFT; exp(-2πi*m*θ) for forward DFT
     phase_fwd = [exp(twopi * im * m_vals[ipert] * thetas[k]) for k in 1:mthsurf, ipert in 1:mpert]
     phase_back = [exp(-twopi * im * m_vals[ipert] * thetas[k]) for k in 1:mthsurf, ipert in 1:mpert]
+    phase_back_t = Matrix(transpose(phase_back))   # (mpert × mthsurf), contiguous; NOT adjoint
 
-    Threads.@threads :static for ipsi in 1:npsi
-        psi = solution.psi_store[ipsi]
+    # Chunk-local scratch (task-migration safe; avoids threadid() indexing).
+    function _normal_range!(irange::UnitRange{Int})
+        jd = Vector{Float64}(undef, mthsurf)
+        bwp = Vector{ComplexF64}(undef, mthsurf)
+        xwp = Vector{ComplexF64}(undef, mthsurf)
+        bno = Vector{ComplexF64}(undef, mthsurf)
+        xno = Vector{ComplexF64}(undef, mthsurf)
+        mode_out = Vector{ComplexF64}(undef, mpert)
         hint2d_psi = (Ref(1), Ref(1))
 
-        delpsis = zeros(Float64, mthsurf)
-        jacs = zeros(Float64, mthsurf)
-        for k in 1:mthsurf
-            m = Equilibrium.flux_surface_metric(equil, psi, thetas[k]; hint=hint2d_psi)
-            delpsis[k] = m.delpsi
-            jacs[k] = m.jac
+        for ipsi in irange
+            psi = solution.psi_store[ipsi]
+
+            @inbounds for k in 1:mthsurf
+                m = Equilibrium.flux_surface_metric(equil, psi, thetas[k]; hint=hint2d_psi)
+                jd[k] = m.jac * m.delpsi
+            end
+
+            for in in 1:npert
+                blk = ((in-1)*mpert+1):(in*mpert)
+                # IDFT: mode space → theta space
+                mul!(bwp, phase_fwd, @view b_psi_modes[ipsi, blk])   # [mthsurf] — J·b^ψ
+                mul!(xwp, phase_fwd, @view xwp_modes[ipsi, blk])     # [mthsurf] — J·ξ^ψ (J-weighted from gpeq_contra)
+
+                # Divide by J·|∇ψ| → physical normal components in theta space (matches Fortran gpeq_normal)
+                @inbounds for k in 1:mthsurf
+                    bno[k] = bwp[k] / jd[k]
+                    xno[k] = xwp[k] / jd[k]
+                end
+
+                # Forward DFT: theta space → mode space (1/mthsurf normalization matches Fortran iscdftf).
+                # phase_back_t holds exp(-2πi·m·θ) (transpose, not adjoint).
+                mul!(mode_out, phase_back_t, bno)
+                @inbounds for ipert in 1:mpert
+                    b_n_modes[ipsi, blk[ipert]] = mode_out[ipert] / mthsurf
+                end
+                mul!(mode_out, phase_back_t, xno)
+                @inbounds for ipert in 1:mpert
+                    xi_n_modes[ipsi, blk[ipert]] = mode_out[ipert] / mthsurf
+                end
+            end
         end
-
-        jd = jacs .* delpsis
-
-        for in in 1:npert
-            blk = ((in-1)*mpert+1):(in*mpert)
-            # IDFT: mode space → theta space
-            bwp_fun = phase_fwd * b_psi_modes[ipsi, blk]   # [mthsurf] — J·b^ψ
-            xwp_fun = phase_fwd * xwp_modes[ipsi, blk]     # [mthsurf] — J·ξ^ψ (J-weighted from gpeq_contra)
-
-            # Divide by J·|∇ψ| → physical normal components in theta space (matches Fortran gpeq_normal)
-            bno_fun = bwp_fun ./ jd
-            xno_fun = xwp_fun ./ jd
-
-            # Forward DFT: theta space → mode space (1/mthsurf normalization matches Fortran iscdftf).
-            # Must use transpose (not adjoint) so the phase is exp(-2πi·m·θ), not exp(+2πi·m·θ).
-            b_n_modes[ipsi, blk] = (transpose(phase_back) * bno_fun) ./ mthsurf
-            xi_n_modes[ipsi, blk] = (transpose(phase_back) * xno_fun) ./ mthsurf
-        end
+        return nothing
     end
 
-    return b_n_modes, xi_n_modes
+    return Utilities.with_blas_threads(1) do
+        if npsi > 0
+            if Utilities._use_threads() && npsi >= 2
+                nchunk = min(Threads.nthreads(), npsi)
+                Threads.@threads :greedy for t in 1:nchunk
+                    i1 = 1 + div((t - 1) * npsi, nchunk)
+                    i2 = div(t * npsi, nchunk)
+                    _normal_range!(i1:i2)
+                end
+            else
+                _normal_range!(1:npsi)
+            end
+        end
+
+        return b_n_modes, xi_n_modes
+    end
 end
 
 """
@@ -794,35 +950,45 @@ function _build_rzphi_geometry(
     knot_psi = collect(equil.rzphi_xs)   # coarse equilibrium ψ-knots
     nknot = length(knot_psi)
 
-    # Sample the smooth rzphi primitives at the coarse ψ-knots × DFT θ grid, packed into a
-    # single [nknot, 5·mtheta] matrix so one cubic Series interpolant (over ψ) carries every
-    # (primitive, θ) channel. Block o·mtheta .+ (1:mtheta) holds primitive o at all θ.
-    # Channels: r2(0), deta(1), jac(2), dr2_dtheta(3), doff_dtheta(4). The ψ-derivatives of
-    # r2/deta come from differentiating this spline (see below).
-    nch = 5
-    knot_vals = Matrix{Float64}(undef, nknot, nch * mtheta)
+    # Sample the smooth rzphi primitives at the coarse ψ-knots × DFT θ grid, split into
+    # the 2 channels that need ψ-derivatives (r2, deta) and the 3 value-only channels
+    # (jac, dr2_dtheta, doff_dtheta) so differentiation never computes 3 unused channels.
+    knot_rd = Matrix{Float64}(undef, nknot, 2 * mtheta)
+    knot_other = Matrix{Float64}(undef, nknot, 3 * mtheta)
 
-    hints = [(Ref(1), Ref(1)) for _ in 1:Threads.maxthreadid()]
+    function _sample_knots!(krange::UnitRange{Int})
+        hint = (Ref(1), Ref(1))
+        @inbounds for ik in krange
+            psi = knot_psi[ik]
+            for itheta in 1:mtheta
+                theta = (itheta - 1) / mtheta  # SFL theta ∈ [0, 1)
+                g = Equilibrium.rzphi_primitives(equil, psi, theta; hint=hint)
 
-    Threads.@threads :static for ik in 1:nknot
-        hint = hints[Threads.threadid()]
-        psi = knot_psi[ik]
-
-        for itheta in 1:mtheta
-            theta = (itheta - 1) / mtheta  # SFL theta ∈ [0, 1)
-            g = Equilibrium.rzphi_primitives(equil, psi, theta; hint=hint)
-
-            knot_vals[ik, 0*mtheta+itheta] = g.r2
-            knot_vals[ik, 1*mtheta+itheta] = g.deta
-            knot_vals[ik, 2*mtheta+itheta] = g.jac
-            knot_vals[ik, 3*mtheta+itheta] = g.r2_y
-            knot_vals[ik, 4*mtheta+itheta] = g.deta_y
+                knot_rd[ik, itheta] = g.r2
+                knot_rd[ik, mtheta+itheta] = g.deta
+                knot_other[ik, itheta] = g.jac
+                knot_other[ik, mtheta+itheta] = g.r2_y
+                knot_other[ik, 2*mtheta+itheta] = g.deta_y
+            end
         end
+        return nothing
     end
 
-    # Cubic-in-ψ interpolant of every (primitive, θ) channel; matches the metric-coeff
-    # resampling convention used in `_build_metric_interp`.
-    geom_interp = cubic_interp(knot_psi, Series(knot_vals); bc=CubicFit(), extrap=ExtendExtrap())
+    use_threads = Utilities._use_threads()
+    if use_threads && nknot >= 2
+        nchunk_knots = min(Threads.nthreads(), nknot)
+        Threads.@threads :greedy for t in 1:nchunk_knots
+            k1 = 1 + div((t - 1) * nknot, nchunk_knots)
+            k2 = div(t * nknot, nchunk_knots)
+            _sample_knots!(k1:k2)
+        end
+    else
+        _sample_knots!(1:nknot)
+    end
+
+    # Cubic-in-ψ interpolants matching `_build_metric_interp`.
+    rd_interp = cubic_interp(knot_psi, Series(knot_rd); bc=CubicFit(), extrap=ExtendExtrap())
+    other_interp = cubic_interp(knot_psi, Series(knot_other); bc=CubicFit(), extrap=ExtendExtrap())
 
     t11 = Matrix{Float64}(undef, mtheta, npsi)
     t12 = Matrix{Float64}(undef, mtheta, npsi)
@@ -831,49 +997,74 @@ function _build_rzphi_geometry(
     t33 = Matrix{Float64}(undef, mtheta, npsi)
     J_theta = Matrix{Float64}(undef, mtheta, npsi)
 
-    hints1d = [Ref(1) for _ in 1:Threads.maxthreadid()]
+    function _eval_geom_range!(irange::UnitRange{Int})
+        rd_val = Vector{Float64}(undef, 2 * mtheta)
+        rd_dpsi = Vector{Float64}(undef, 2 * mtheta)
+        other_val = Vector{Float64}(undef, 3 * mtheta)
+        h_rd = Ref(1)
+        h_ot = Ref(1)
+        inv_mtheta = inv(Float64(mtheta))
 
-    Threads.@threads :static for ipsi in 1:npsi
-        h = hints1d[Threads.threadid()]
-        psi = psi_grid[ipsi]
-        raw = geom_interp(psi; hint=h)                    # values: r2, deta, jac, dr2_dθ, doff_dθ
-        draw = geom_interp(psi; deriv=DerivOp(1), hint=h) # ψ-derivatives of those channels
+        @inbounds for ipsi in irange
+            psi = psi_grid[ipsi]
+            rd_interp(rd_val, psi; hint=h_rd)
+            rd_interp(rd_dpsi, psi; deriv=DerivOp(1), hint=h_rd)
+            other_interp(other_val, psi; hint=h_ot)
 
-        # Assemble the transform matrices at the fine grid (Fortran gpeq.f:458-475). The trig
-        # is evaluated here, not resampled, because deta(ψ) makes c/s oscillate in ψ.
-        for itheta in 1:mtheta
-            theta = (itheta - 1) / mtheta
-            r2 = raw[0*mtheta+itheta]
-            deta = raw[1*mtheta+itheta]
-            jac = raw[2*mtheta+itheta]
-            dr2_dtheta = raw[3*mtheta+itheta]
-            doff_dtheta = raw[4*mtheta+itheta]
-            dr2_dpsi = draw[0*mtheta+itheta]   # d(r2)/dψ
-            doff_dpsi = draw[1*mtheta+itheta]  # d(deta)/dψ
+            # Assemble the transform matrices at the fine grid (Fortran gpeq.f:458-475). The trig
+            # is evaluated here, not resampled, because deta(ψ) makes c/s oscillate in ψ.
+            for itheta in 1:mtheta
+                theta = (itheta - 1) * inv_mtheta
+                r2 = rd_val[itheta]
+                deta = rd_val[mtheta+itheta]
+                dr2_dpsi = rd_dpsi[itheta]
+                doff_dpsi = rd_dpsi[mtheta+itheta]
+                jac = other_val[itheta]
+                dr2_dtheta = other_val[mtheta+itheta]
+                doff_dtheta = other_val[2*mtheta+itheta]
 
-            rfac = sqrt(max(0.0, r2))
-            eta = 2π * (theta + deta)
-            s, c = sincos(eta)
-            R_here = R0 + rfac * c
+                rfac = sqrt(max(0.0, r2))
+                eta = 2π * (theta + deta)
+                s, c = sincos(eta)
+                R_here = R0 + rfac * c
 
-            if rfac > 1e-30
-                v11 = dr2_dpsi / (2 * rfac)
-                v12 = doff_dpsi * 2π * rfac
-                v21 = dr2_dtheta / (2 * rfac)
-                v22 = (1 + doff_dtheta) * 2π * rfac
-            else
-                v11 = 0.0
-                v12 = 0.0
-                v21 = 0.0
-                v22 = 0.0
+                if rfac > 1e-30
+                    inv_2rfac = 0.5 / rfac
+                    twopi_rfac = 2π * rfac
+                    v11 = dr2_dpsi * inv_2rfac
+                    v12 = doff_dpsi * twopi_rfac
+                    v21 = dr2_dtheta * inv_2rfac
+                    v22 = (1 + doff_dtheta) * twopi_rfac
+                else
+                    v11 = 0.0
+                    v12 = 0.0
+                    v21 = 0.0
+                    v22 = 0.0
+                end
+
+                t11[itheta, ipsi] = c * v11 - s * v12
+                t12[itheta, ipsi] = c * v21 - s * v22
+                t21[itheta, ipsi] = s * v11 + c * v12
+                t22[itheta, ipsi] = s * v21 + c * v22
+                t33[itheta, ipsi] = -1.0 / (2π * R_here)
+                J_theta[itheta, ipsi] = jac
             end
+        end
+        return nothing
+    end
 
-            t11[itheta, ipsi] = c * v11 - s * v12
-            t12[itheta, ipsi] = c * v21 - s * v22
-            t21[itheta, ipsi] = s * v11 + c * v12
-            t22[itheta, ipsi] = s * v21 + c * v22
-            t33[itheta, ipsi] = -1.0 / (2π * R_here)
-            J_theta[itheta, ipsi] = jac
+    if npsi > 0
+        if use_threads && npsi >= 2
+            _eval_geom_range!(1:1)
+            rem = npsi - 1
+            nchunk_psi = min(Threads.nthreads(), rem)
+            Threads.@threads :greedy for t in 1:nchunk_psi
+                i1 = 2 + div((t - 1) * rem, nchunk_psi)
+                i2 = 1 + div(t * rem, nchunk_psi)
+                _eval_geom_range!(i1:i2)
+            end
+        else
+            _eval_geom_range!(1:npsi)
         end
     end
 
@@ -907,61 +1098,128 @@ function _apply_rzphi_transform(
     mpert = ft.mpert
     npert = numpert_total ÷ mpert
 
-    R_modes = zeros(ComplexF64, npsi, numpert_total)
-    Z_modes = zeros(ComplexF64, npsi, numpert_total)
-    phi_modes = zeros(ComplexF64, npsi, numpert_total)
+    R_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    Z_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    phi_modes = Matrix{ComplexF64}(undef, npsi, numpert_total)
+    npsi == 0 && return R_modes, Z_modes, phi_modes
 
-    # Per-thread scratch (the immutable `ft` functor and `geom` are shared read-only): θ-space
-    # transform inputs/outputs (length mtheta) and mode-space forward-DFT outputs (length mpert),
-    # so the DFTs run in place with no per-surface allocation.
-    bufs = [
-        (R=zeros(ComplexF64, mtheta), Z=zeros(ComplexF64, mtheta), P=zeros(ComplexF64, mtheta),
-            psi=zeros(ComplexF64, mtheta), th=zeros(ComplexF64, mtheta), ze=zeros(ComplexF64, mtheta),
-            Ro=zeros(ComplexF64, mpert), Zo=zeros(ComplexF64, mpert), Po=zeros(ComplexF64, mpert))
-        for _ in 1:Threads.maxthreadid()
-    ]
+    # Precompute contiguous adjoint basis once and run L2-resident batched BLAS-3 zgemm tiles.
+    basis_fwd = ft.basis
+    basis_adj = Matrix{ComplexF64}(adjoint(basis_fwd))
+    inv_mtheta = inv(Float64(mtheta))
+    tile_max = min(64, npsi)
+    t11 = geom.t11
+    t12 = geom.t12
+    t21 = geom.t21
+    t22 = geom.t22
+    t33 = geom.t33
+    J_theta = geom.J_theta
 
-    Threads.@threads :static for ipsi in 1:npsi
-        buf = bufs[Threads.threadid()]
-        R_fun = buf.R
-        Z_fun = buf.Z
-        phi_fun = buf.P
-        psi_fun = buf.psi
-        theta_fn = buf.th
-        zeta_fn = buf.ze
+    function _transform_range!(irange::UnitRange{Int})
+        m_tile = Matrix{ComplexF64}(undef, mpert, tile_max)
+        psi_th = Matrix{ComplexF64}(undef, mtheta, tile_max)
+        th_th = Matrix{ComplexF64}(undef, mtheta, tile_max)
+        ze_th = Matrix{ComplexF64}(undef, mtheta, tile_max)
 
-        for in in 1:npert
-            blk = ((in-1)*mpert+1):(in*mpert)
-            # Inverse DFT: modes → theta-space (in place)
-            Utilities.FourierTransforms.inverse_transform!(psi_fun, ft, view(psi_input, ipsi, blk))
-            Utilities.FourierTransforms.inverse_transform!(theta_fn, ft, view(theta_input, ipsi, blk))
-            Utilities.FourierTransforms.inverse_transform!(zeta_fn, ft, view(cova_zeta_input, ipsi, blk))
+        i_start = first(irange)
+        i_end = last(irange)
+        for i1 in i_start:tile_max:i_end
+            i2 = min(i1 + tile_max - 1, i_end)
+            B = i2 - i1 + 1
+            m_v = @view m_tile[:, 1:B]
+            psi_v = @view psi_th[:, 1:B]
+            th_v = @view th_th[:, 1:B]
+            ze_v = @view ze_th[:, 1:B]
 
-            # Pointwise transformation (Fortran gpeq_rzphi, gpeq.f:484-489)
-            for itheta in 1:mtheta
-                J = geom.J_theta[itheta, ipsi]
-                xwp = psi_fun[itheta]
-                xwt = theta_fn[itheta]
-                xvz = zeta_fn[itheta]
-
-                if abs(J) > 1e-30
-                    R_fun[itheta] = (geom.t11[itheta, ipsi] * xwp + geom.t12[itheta, ipsi] * xwt) / J
-                    Z_fun[itheta] = (geom.t21[itheta, ipsi] * xwp + geom.t22[itheta, ipsi] * xwt) / J
-                else
-                    R_fun[itheta] = zero(ComplexF64)
-                    Z_fun[itheta] = zero(ComplexF64)
+            for in_idx in 1:npert
+                off = (in_idx - 1) * mpert
+                # Inverse DFT: modes -> theta space via batched BLAS-3 zgemm.
+                @inbounds for k in 1:B
+                    ipsi = i1 + k - 1
+                    for j in 1:mpert
+                        m_v[j, k] = psi_input[ipsi, off+j]
+                    end
                 end
-                phi_fun[itheta] = geom.t33[itheta, ipsi] * xvz
-            end
+                mul!(psi_v, basis_adj, m_v)
 
-            # Forward DFT: theta-space → modes (in place)
-            Utilities.FourierTransforms.transform!(buf.Ro, ft, R_fun)
-            Utilities.FourierTransforms.transform!(buf.Zo, ft, Z_fun)
-            Utilities.FourierTransforms.transform!(buf.Po, ft, phi_fun)
-            R_modes[ipsi, blk] .= buf.Ro
-            Z_modes[ipsi, blk] .= buf.Zo
-            phi_modes[ipsi, blk] .= buf.Po
+                @inbounds for k in 1:B
+                    ipsi = i1 + k - 1
+                    for j in 1:mpert
+                        m_v[j, k] = theta_input[ipsi, off+j]
+                    end
+                end
+                mul!(th_v, basis_adj, m_v)
+
+                @inbounds for k in 1:B
+                    ipsi = i1 + k - 1
+                    for j in 1:mpert
+                        m_v[j, k] = cova_zeta_input[ipsi, off+j]
+                    end
+                end
+                mul!(ze_v, basis_adj, m_v)
+
+                # Pointwise transformation in place (R -> psi_v, Z -> th_v, phi -> ze_v).
+                @inbounds for k in 1:B
+                    ipsi = i1 + k - 1
+                    for itheta in 1:mtheta
+                        J = J_theta[itheta, ipsi]
+                        xwp = psi_v[itheta, k]
+                        xwt = th_v[itheta, k]
+                        xvz = ze_v[itheta, k]
+                        if abs(J) > 1e-30
+                            invJ = inv(J)
+                            psi_v[itheta, k] = (t11[itheta, ipsi] * xwp + t12[itheta, ipsi] * xwt) * invJ
+                            th_v[itheta, k] = (t21[itheta, ipsi] * xwp + t22[itheta, ipsi] * xwt) * invJ
+                        else
+                            psi_v[itheta, k] = zero(ComplexF64)
+                            th_v[itheta, k] = zero(ComplexF64)
+                        end
+                        ze_v[itheta, k] = t33[itheta, ipsi] * xvz
+                    end
+                end
+
+                # Forward DFT: theta space -> modes via batched BLAS-3 zgemm.
+                mul!(m_v, basis_fwd, psi_v)
+                @inbounds for k in 1:B
+                    ipsi = i1 + k - 1
+                    for j in 1:mpert
+                        R_modes[ipsi, off+j] = m_v[j, k] * inv_mtheta
+                    end
+                end
+
+                mul!(m_v, basis_fwd, th_v)
+                @inbounds for k in 1:B
+                    ipsi = i1 + k - 1
+                    for j in 1:mpert
+                        Z_modes[ipsi, off+j] = m_v[j, k] * inv_mtheta
+                    end
+                end
+
+                mul!(m_v, basis_fwd, ze_v)
+                @inbounds for k in 1:B
+                    ipsi = i1 + k - 1
+                    for j in 1:mpert
+                        phi_modes[ipsi, off+j] = m_v[j, k] * inv_mtheta
+                    end
+                end
+            end
         end
+        return nothing
+    end
+
+    if Utilities._use_threads() && npsi >= 2
+        nchunk = min(Threads.nthreads(), cld(npsi, tile_max))
+        if nchunk > 1
+            Threads.@threads :greedy for t in 1:nchunk
+                i1 = 1 + div((t - 1) * npsi, nchunk)
+                i2 = div(t * npsi, nchunk)
+                _transform_range!(i1:i2)
+            end
+        else
+            _transform_range!(1:npsi)
+        end
+    else
+        _transform_range!(1:npsi)
     end
 
     return R_modes, Z_modes, phi_modes
