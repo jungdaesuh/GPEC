@@ -83,6 +83,12 @@ function _k4b_alloc_and_val(pk_co, atol, rtol)
     return val, hits[], alloc
 end
 
+function _d9_check_locate_alloc(tf, th)
+    loc = GeneralizedPerturbedEquilibrium.KineticForces._locate_tspl_cell
+    loc(tf, th)
+    return @allocated loc(tf, th)
+end
+
 @testset "KineticForces Unit Tests" begin
 
     KF = GeneralizedPerturbedEquilibrium.KineticForces
@@ -91,6 +97,18 @@ end
     # powspace grid generation
     # =========================================================================
     @testset "powspace" begin
+        @testset "scale before translating the orbit grid" begin
+            for pow in (2, 4), n in (16, 128), (lo, hi) in ((-0.167, 0.399), (0.875, 1.025))
+                x = collect(range(-1.0, 1.0; length=n))
+                raw = KF._powspace_antideriv(x, pow)
+                scale = (hi - lo) / (raw[end] - raw[1])
+                scaled = raw .* scale
+                pts, wts = KF.powspace(lo, hi, pow, n, "both")
+                @test pts == (scaled .- scaled[1]) .+ lo
+                @test wts == (abs.((x .- 1) .* (x .+ 1)) .^ pow .* scale) .* 2
+            end
+        end
+
         @testset "basic properties" begin
             for pow in 1:9
                 pts, wts = KF.powspace(0.0, 1.0, pow, 100, "both")
@@ -1711,5 +1729,142 @@ end
         KF._reset_pitch_caches!()
         @test isempty(KF._PITCH_SCALAR_SCRATCH_POOL) && isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
         @test KF._PITCH_SCRATCH_HITS[] == 0
+    end
+
+    # =========================================================================
+    # Direct 4-ch tspl cache, 0 B cell lookup, and pooled BounceScratch
+    # =========================================================================
+    @testset "Direct 4-ch tspl cache and pooled BounceScratch" begin
+        E = GeneralizedPerturbedEquilibrium.Equilibrium
+
+        # Direct 4-ch uniform periodic tspl (Vector and Range) matches FastInterpolations bit-for-bit,
+        # and falls back cleanly on non-uniform grids, non-periodic BCs, and custom callbacks.
+        xs_vec = collect(range(0.0, 1.0; length=65))
+        xs_rng = range(0.0, 1.0; length=65)
+        B = @. 1.0 + 0.3 * cos(2pi * xs_vec) + 0.05 * sin(4pi * xs_vec)
+        dBdpsi = @. 0.1 * B + 0.02 * sin(2pi * xs_vec)
+        dBdth = @. -0.3 * 2pi * sin(2pi * xs_vec) + 0.05 * 4pi * cos(4pi * xs_vec)
+        jac = @. 1.2 + 0.15 * cos(2pi * xs_vec)
+        djdpsi = @. 0.04 * jac - 0.01 * cos(4pi * xs_vec)
+        mat5 = hcat(B, dBdpsi, dBdth, jac, djdpsi)
+        mat5[end, :] .= mat5[1, :]
+        tspl_vec = cubic_interp(xs_vec, Series(mat5); bc=PeriodicBC())
+        tspl_rng = cubic_interp(xs_rng, Series(mat5); bc=PeriodicBC())
+        scr = KF.BounceScratch(64, 5; do_matrices=false)
+        KF._reset_tspl_4ch_hits!()
+        tf_vec = KF._prepare_tspl_4ch!(scr, tspl_vec)
+        tf_rng = KF._prepare_tspl_4ch!(scr, tspl_rng)
+        @test tf_vec isa KF._Tspl4ChFastVec
+        @test tf_rng isa KF._Tspl4ChFastRange
+        @test KF._TSPL_4CH_HITS[] == 2
+        out5 = zeros(Float64, 5)
+        h5 = Ref(1)
+        for th in (0.0, 1e-15, 0.123456, 0.5, 0.999999999999999, 1.0 - 1e-15)
+            tspl_vec(out5, th; hint=h5)
+            b1, db1, j1, dj1 = KF._eval_tspl_4ch(tf_vec, th)
+            # `-Cgeneric` compiles FastInterpolations `muladd` without FMA while `_series_*`
+            # explicitly calls `fma` (1-2 ULP difference on non-FMA targets).
+            @test isapprox(b1, out5[1]; rtol=1e-15, atol=1e-15)
+            @test isapprox(db1, out5[2]; rtol=1e-15, atol=1e-15)
+            @test isapprox(j1, out5[4]; rtol=1e-15, atol=1e-15)
+            @test isapprox(dj1, out5[5]; rtol=1e-15, atol=1e-15)
+            b2, j2 = KF._eval_tspl_2ch(tf_vec, th)
+            @test isapprox(b2, out5[1]; rtol=1e-15, atol=1e-15)
+            @test isapprox(j2, out5[4]; rtol=1e-15, atol=1e-15)
+            tspl_rng(out5, th; hint=h5)
+            br, dbr, jr, djr = KF._eval_tspl_4ch(tf_rng, th)
+            @test isapprox(br, out5[1]; rtol=1e-15, atol=1e-15)
+            @test isapprox(dbr, out5[2]; rtol=1e-15, atol=1e-15)
+            @test isapprox(jr, out5[4]; rtol=1e-15, atol=1e-15)
+            @test isapprox(djr, out5[5]; rtol=1e-15, atol=1e-15)
+        end
+        @test all(isnan, KF._eval_tspl_4ch(tf_vec, NaN))
+        @test all(isnan, KF._eval_tspl_4ch(tf_rng, Inf))
+
+        # Zero-allocation cell lookup (via top-level typed helper to avoid Core.Box capture).
+        @test _d9_check_locate_alloc(tf_vec, 0.123456) == 0
+        @test _d9_check_locate_alloc(tf_rng, 0.123456) == 0
+
+        # Guard fallbacks: non-uniform grid, non-periodic BC, and custom callable return nothing.
+        xs_nonunif = @. xs_vec^1.4
+        xs_nonunif[end] = 1.0
+        tspl_nonunif = cubic_interp(xs_nonunif, Series(mat5); bc=PeriodicBC())
+        tspl_cubicfit = cubic_interp(xs_vec, Series(mat5); bc=CubicFit())
+        custom_tspl = (out, th) -> (out[1] = 1.0; out[2] = 0.2; out[3] = 0.0; out[4] = 1.1; out[5] = 0.05; out)
+        @test KF._prepare_tspl_4ch!(scr, tspl_nonunif) === nothing
+        @test KF._prepare_tspl_4ch!(scr, tspl_cubicfit) === nothing
+        @test KF._prepare_tspl_4ch!(scr, custom_tspl) === nothing
+        @test KF._eval_tspl_4ch_or_fallback(nothing, custom_tspl, zeros(5), 0.3, Ref(1)) == (1.0, 0.2, 1.1, 0.05)
+
+        # Docstring bindings intact on BounceScratch & reset_caches!
+        @test haskey(Docs.meta(KF), Base.Docs.Binding(KF, :BounceScratch))
+        @test haskey(Docs.meta(KF), Base.Docs.Binding(KF, :reset_caches!))
+
+        # Pooled scratch activation, oversized-buffer rejection, reset_caches!, and 10-iteration zero-leak check.
+        eq_config = E.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+            grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995, mpsi=16, mtheta=64, flux_surface_rtol=1e-7)
+        equil = E.PlasmaEquilibrium(eq_config, E.SolovevConfig())
+        psi_k = collect(range(0.0, 1.0; length=21))
+        kdata = E.KineticProfileData(;
+            psi=psi_k,
+            n_i=@.(5.0e19 * (1.0 - 0.5 * psi_k)),
+            n_e=@.(5.5e19 * (1.0 - 0.5 * psi_k)),
+            T_i=@.(2.0e3 * (1.0 - 0.5 * psi_k)),
+            T_e=@.(2.5e3 * (1.0 - 0.5 * psi_k)),
+            omega_E=@.(2.0e4 * (1.0 - 0.4 * psi_k)))
+        kprof = E.kinetic_profile_splines(kdata; zi=1, zimp=6, mi=2, mimp=12, chi1=2π * equil.psio)
+        kf_intr = KF.KineticForcesInternal(equil; verbose=false)
+        kf_intr.mlow, kf_intr.mhigh, kf_intr.mpert = -2, 2, 5
+        kf_intr.nlow, kf_intr.nhigh, kf_intr.npert, kf_intr.numpert_total = 1, 1, 1, 5
+        kf_intr.mfac = collect(-2:2)
+        kf_intr.psilow, kf_intr.psilim = 0.05, 0.95
+        kf_intr.sing_psis = Float64[]
+        psi_p = collect(range(0.0, 1.0; length=17))
+        db_mat = [ComplexF64(0.05 * (1 + k) * (0.2 + p), 0.01 * k) for p in psi_p, k in 1:5]
+        dv_mat = [ComplexF64(0.02 * (0.3 + p), -0.01 * k) for p in psi_p, k in 1:5]
+        kf_intr.dbob_m = cubic_interp(psi_p, Series(db_mat); extrap=ExtendExtrap())
+        kf_intr.divx_m = cubic_interp(psi_p, Series(dv_mat); extrap=ExtendExtrap())
+        kf_ctrl = KF.KineticForcesControl(; bounce_harmonic_max=2, rtol_psi=1e-1, rtol_pitch=1e-2, axis_validity_suppression=false)
+
+        KF.reset_caches!()
+        @test isempty(KF._QUAD_WEIGHTS)
+        @test isempty(KF._POWSPACE_TEMPLATE_CACHE)
+        @test isempty(KF._BOUNCE_SCRATCH_POOL)
+        @test isempty(KF._PITCH_SCALAR_SCRATCH_POOL)
+        @test isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
+        @test KF._BOUNCE_SCRATCH_HITS[] == 0 && KF._TSPL_4CH_HITS[] == 0 && KF._PITCH_SCRATCH_HITS[] == 0
+
+        pool_snap = Tuple{Int,Int,Int,Int}[]
+        for _ in 1:10
+            st = KF.KineticForcesState()
+            KF.compute_torque_all_methods!(st, kf_intr, kf_ctrl, equil, kprof; z=1, m=2)
+            push!(
+                pool_snap,
+                (
+                    length(KF._BOUNCE_SCRATCH_POOL),
+                    sum(length, values(KF._BOUNCE_SCRATCH_POOL); init=0),
+                    length(KF._PITCH_SCALAR_SCRATCH_POOL),
+                    sum(length, values(KF._PITCH_VECTOR_SCRATCH_POOL); init=0)
+                )
+            )
+        end
+        @test KF._BOUNCE_SCRATCH_HITS[] > 0
+        @test KF._TSPL_4CH_HITS[] > 0
+        @test KF._PITCH_SCRATCH_HITS[] > 0
+        @test all(s -> s[1] == pool_snap[1][1] && s[2] <= max(8, 2 * Threads.nthreads()) &&
+                           s[3] <= max(8, 2 * Threads.nthreads()) && s[4] == 0, pool_snap)
+        @test pool_snap[end][1] == pool_snap[2][1] && pool_snap[end][4] == 0
+
+        # Oversized bounce scratch buffer must be rejected on checkin.
+        KF.reset_caches!()
+        big_b = KF.BounceScratch(16, 2; do_matrices=false)
+        big_b.tspl_y4 = Matrix{Float64}(undef, 4, KF._BOUNCE_SCRATCH_MAX_TSPL_PTS + 1)
+        KF._checkin_bounce_scratch!(16, 2, false, big_b)
+        @test isempty(KF._BOUNCE_SCRATCH_POOL)
+
+        KF.reset_caches!()
+        @test isempty(KF._QUAD_WEIGHTS) && isempty(KF._POWSPACE_TEMPLATE_CACHE)
+        @test isempty(KF._BOUNCE_SCRATCH_POOL) && isempty(KF._PITCH_SCALAR_SCRATCH_POOL) && isempty(KF._PITCH_VECTOR_SCRATCH_POOL)
+        @test KF._BOUNCE_SCRATCH_HITS[] == 0 && KF._TSPL_4CH_HITS[] == 0 && KF._PITCH_SCRATCH_HITS[] == 0
     end
 end

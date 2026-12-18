@@ -19,6 +19,9 @@ const HINT_STEP_BUDGET = 8
 # Slack on the root-count tests below. Generous by design: a wrongly admitted repeated
 # root is a near-touch at a stationary point, which the monotone-window filter rejects.
 const ROOT_COUNT_TOL = 64 * eps(Float64)
+# Positive fast-path activation counter for direct 4-channel uniform periodic `tspl` eval.
+const _TSPL_4CH_HITS = Threads.Atomic{Int}(0)
+_reset_tspl_4ch_hits!() = (_TSPL_4CH_HITS[] = 0)
 
 # ============================================================================
 # BounceData struct
@@ -134,36 +137,68 @@ function powspace(xmin::Float64, xmax::Float64, pow::Int, num::Int, endpoints::S
     if xmax <= xmin
         error("powspace: xmax ($xmax) must be greater than xmin ($xmin)")
     end
-
-    # Linear base grid in [-1,1], [0,1], or [-1,0]
-    x = if endpoints == "lower"
-        collect(range(-1.0, 0.0; length=num))
-    elseif endpoints == "upper"
-        collect(range(0.0, 1.0; length=num))
-    elseif endpoints == "both"
-        collect(range(-1.0, 1.0; length=num))
-    else
+    if !(endpoints in ("lower", "upper", "both"))
         error("powspace: invalid endpoints '$endpoints' — use lower, upper, or both")
     end
 
-    # Concentration weight: |(x-1)(x+1)|^pow
-    weights = abs.((x .- 1.0) .* (x .+ 1.0)) .^ pow
-
-    # Antiderivative of |(1-x²)|^pow — analytic for pow ≤ 9
-    points = _powspace_antideriv(x, pow)
-
-    # Stretch to desired range [xmin, xmax]
-    deltay = points[end] - points[1]
-    deltax = xmax - xmin
-    scale = deltax / deltay
-    points .= points .* scale
-    weights .= weights .* scale
-    points .= points .- points[1] .+ xmin
-
-    # Weight includes the base grid span
-    weights .= weights .* (x[end] - x[1])
-
+    points = Vector{Float64}(undef, num)
+    weights = Vector{Float64}(undef, num)
+    _fill_powspace!(points, weights, xmin, xmax, pow, endpoints)
     return points, weights
+end
+
+# Unscaled templates, immutable once built and shared read-only by every caller.
+const _POWSPACE_TEMPLATE_CACHE = Dict{Tuple{Int,Int,String},Tuple{Vector{Float64},Vector{Float64}}}()
+const _POWSPACE_CACHE_LOCK = ReentrantLock()
+
+"""
+    _powspace_template(pow, num, endpoints) → (u_pts, u_wts)
+
+Cached unscaled antiderivative and weights. The returned arrays must never be mutated.
+"""
+function _powspace_template(pow::Int, num::Int, endpoints::String)
+    lock(_POWSPACE_CACHE_LOCK) do
+        get!(_POWSPACE_TEMPLATE_CACHE, (pow, num, endpoints)) do
+            # Linear base grid in [-1,1], [0,1], or [-1,0]
+            x = if endpoints == "lower"
+                collect(range(-1.0, 0.0; length=num))
+            elseif endpoints == "upper"
+                collect(range(0.0, 1.0; length=num))
+            elseif endpoints == "both"
+                collect(range(-1.0, 1.0; length=num))
+            else
+                error("powspace: invalid endpoints '$endpoints' — use lower, upper, or both")
+            end
+
+            # Concentration weight: |(x-1)(x+1)|^pow
+            weights = abs.((x .- 1.0) .* (x .+ 1.0)) .^ pow
+
+            # Antiderivative of |(1-x²)|^pow — analytic for pow ≤ 9
+            points = _powspace_antideriv(x, pow)
+
+            (points, weights)
+        end
+    end
+end
+
+"""
+    _fill_powspace!(points, weights, xmin, xmax, pow, endpoints)
+
+Fill pre-allocated grid buffers from the cached template, avoiding per-λ allocation.
+"""
+function _fill_powspace!(points::Vector{Float64}, weights::Vector{Float64},
+    xmin::Float64, xmax::Float64, pow::Int, endpoints::String)
+    raw, density = _powspace_template(pow, length(points), endpoints)
+    # Scale the antiderivative before translating it. Mapping a pre-normalized
+    # grid changes the last bits of θ where the parallel velocity approaches zero.
+    scale = (xmax - xmin) / (raw[end] - raw[1])
+    offset = raw[1] * scale
+    span = endpoints == "both" ? 2.0 : 1.0
+    @inbounds for i in eachindex(points)
+        points[i] = raw[i] * scale - offset + xmin
+        weights[i] = (density[i] * scale) * span
+    end
+    return nothing
 end
 
 """
@@ -292,77 +327,91 @@ function compute_bounce_geometry(
 )
     mpert = length(mfac)
 
-    # Per-surface scratch, reused across all λ.
-    scr = BounceScratch(ntheta, mpert)
+    # Per-surface scratch, checked out from the bounded pool and reused across all λ.
+    scr = _checkout_bounce_scratch!(ntheta, mpert, do_matrices)
+    ok = false
+    try
+        # B(θ) decomposed into its cells and stationary points: once per surface, reused by every λ.
+        bf = surface_field === nothing ? _surface_b_field(B_vpar) : surface_field
+        bpts_buf = scr.bpts_buf
+        empty!(bpts_buf)
+        # One resumable cell hint per monotone interval; λ ascends, so each interval's
+        # crossing advances steadily and the next λ starts where the last one finished.
+        nhints = length(bf.theta) + 1
+        hints = scr.hints_buf
+        length(hints) < nhints && resize!(hints, nhints)
+        fill!(view(hints, 1:nhints), 1)
+        tspl_fast = _prepare_tspl_4ch!(scr, tspl)
 
-    # B(θ) decomposed into its cells and stationary points: once per surface, reused by every λ.
-    bf = surface_field === nothing ? _surface_b_field(B_vpar) : surface_field
-    bpts_buf = Float64[]
-    # One resumable cell hint per monotone interval; λ ascends, so each interval's
-    # crossing advances steadily and the next λ starts where the last one finished.
-    hints = ones(Int, length(bf.theta) + 1)
+        # Trapped-passing boundary and λ range
+        lmdatpb = bo / bmax
+        lmdamax = bo / bmin
 
-    # Trapped-passing boundary and λ range
-    lmdatpb = bo / bmax
-    lmdamax = bo / bmin
+        # λ grid from the method variant
+        method_char = method[1]
+        lambda = _build_lambda_grid(method_char, lmdatpb, lmdamax, nlmda)
 
-    # λ grid from the method variant
-    method_char = method[1]
-    lambda = _build_lambda_grid(method_char, lmdatpb, lmdamax, nlmda)
+        wb_arr = zeros(Float64, nlmda)
+        wd_arr = zeros(Float64, nlmda)
+        wbbar_arr = zeros(Float64, nlmda)
+        total_wb_arr = zeros(Float64, nlmda)
+        sigma_arr = zeros(Int, nlmda)
+        valid = falses(nlmda)
+        fsi_wb = zeros(Float64, ntheta, nlmda)
+        jvtheta = zeros(ComplexF64, ntheta, nlmda)
+        wmu_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
+        wen_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
 
-    wb_arr = zeros(Float64, nlmda)
-    wd_arr = zeros(Float64, nlmda)
-    wbbar_arr = zeros(Float64, nlmda)
-    total_wb_arr = zeros(Float64, nlmda)
-    sigma_arr = zeros(Int, nlmda)
-    valid = falses(nlmda)
-    fsi_wb = zeros(Float64, ntheta, nlmda)
-    jvtheta = zeros(ComplexF64, ntheta, nlmda)
-    wmu_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
-    wen_mt = do_matrices ? zeros(ComplexF64, mpert, ntheta, nlmda) : nothing
+        # Thermal speed and drift normalization
+        bhat = sqrt(2 * T_s / mass) / ro
+        dhat = (T_s / chrg) / (bo * ro^2)
 
-    # Thermal speed and drift normalization
-    bhat = sqrt(2 * T_s / mass) / ro
-    dhat = (T_s / chrg) / (bo * ro^2)
+        tdt_pts = scr.tdt_pts
+        tdt_wts = scr.tdt_wts
 
-    for ilmda in 1:nlmda
-        lmda = lambda[ilmda]
+        for ilmda in 1:nlmda
+            lmda = lambda[ilmda]
 
-        # Trapped/passing
-        sigma = lmda > (bo / bmax) ? 0 : 1
-        sigma_arr[ilmda] = sigma
+            # Trapped/passing
+            sigma = lmda > (bo / bmax) ? 0 : 1
+            sigma_arr[ilmda] = sigma
 
-        # Find bounce points and build θ sub-grid
-        _, _, tdt_pts, tdt_wts = _find_bounce_points_and_grid(
-            lmda, bo, sigma, B_vpar, theta_bmax, psi, ntheta, bf, bpts_buf, hints)
+            # Find bounce points and fill θ sub-grid into pooled scratch buffers
+            t1, t2 = _find_bounce_points_and_grid(
+                lmda, bo, sigma, B_vpar, theta_bmax, psi, ntheta, bf, bpts_buf, hints)
+            _fill_powspace!(tdt_pts, tdt_wts, t1, t2, sigma == 0 ? 4 : 2, "both")
 
-        # Bounce integrands sampled along the orbit
-        total_wb, total_wd = _bounce_samples!(
-            view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
-            do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
-            do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
-            tdt_pts, tdt_wts, lmda, n, q, bo,
-            tspl, B_vpar, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
-            do_matrices, mpert, scr)
+            # Bounce integrands sampled along the orbit
+            total_wb, total_wd = _bounce_samples!(
+                view(fsi_wb, :, ilmda), view(jvtheta, :, ilmda),
+                do_matrices ? view(wmu_mt, :, :, ilmda) : nothing,
+                do_matrices ? view(wen_mt, :, :, ilmda) : nothing,
+                tdt_pts, tdt_wts, lmda, n, q, bo,
+                tspl, B_vpar, chi1, mfac, dbob_m_f, divx_m_f, divxfac,
+                do_matrices, mpert, scr, tspl_fast)
 
-        # Degenerate orbit: every output of this λ stays zero.
-        total_wb ≈ 0.0 && continue
-        valid[ilmda] = true
-        total_wb_arr[ilmda] = total_wb
+            # Degenerate orbit: every output of this λ stays zero.
+            total_wb ≈ 0.0 && continue
+            valid[ilmda] = true
+            total_wb_arr[ilmda] = total_wb
 
-        # Units: wbbar already carries one ro and dhat removes only two, so the drift prefactor takes ro,
-        # not ro²; with ro² ω_D = wdbar·dhat would come out in m/s instead of 1/s.
-        wbbar = ro * twopi / ((2 - sigma) * total_wb)
-        wdbar = ro * bo * wdfac * wbbar * 2 * (2 - sigma) * total_wd
-        wbbar_arr[ilmda] = wbbar
+            # Units: wbbar already carries one ro and dhat removes only two, so the drift prefactor takes ro,
+            # not ro²; with ro² ω_D = wdbar·dhat would come out in m/s instead of 1/s.
+            wbbar = ro * twopi / ((2 - sigma) * total_wb)
+            wdbar = ro * bo * wdfac * wbbar * 2 * (2 - sigma) * total_wd
+            wbbar_arr[ilmda] = wbbar
 
-        # Physical frequencies
-        wb_arr[ilmda] = wbbar * bhat
-        wd_arr[ilmda] = wdbar * dhat
+            # Physical frequencies
+            wb_arr[ilmda] = wbbar * bhat
+            wd_arr[ilmda] = wdbar * dhat
+        end
+
+        ok = true
+        return BounceGeometry(nlmda, lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, total_wb_arr,
+            fsi_wb, jvtheta, wmu_mt, wen_mt, valid)
+    finally
+        ok && _checkin_bounce_scratch!(ntheta, mpert, do_matrices, scr)
     end
-
-    return BounceGeometry(nlmda, lambda, sigma_arr, wb_arr, wd_arr, wbbar_arr, total_wb_arr,
-        fsi_wb, jvtheta, wmu_mt, wen_mt, valid)
 end
 
 """
@@ -382,85 +431,83 @@ function bounce_harmonic(geometry::BounceGeometry, l::Int, n::Int, q::Float64, r
     nlmda = geometry.nlmda
     ntheta = size(geometry.fsi_wb, 1)
     do_matrices = !isnothing(smat) && !isnothing(geometry.wmu_mt)
-    scr = BounceScratch(ntheta, mpert)
+    scr = _checkout_bounce_scratch!(ntheta, mpert, do_matrices)
+    ok = false
+    try
+        dJdJ_arr = zeros(Float64, nlmda)
+        wmats_arr = do_matrices ? zeros(ComplexF64, nlmda, nqty_matrix(mpert)) : nothing
 
-    dJdJ_arr = zeros(Float64, nlmda)
-    wmats_arr = do_matrices ? zeros(ComplexF64, nlmda, nqty_matrix(mpert)) : nothing
+        for ilmda in 1:nlmda
+            geometry.valid[ilmda] || continue
+            sigma = geometry.sigma[ilmda]
+            lnq = l + sigma * n * q  # effective resonance number
 
-    for ilmda in 1:nlmda
-        geometry.valid[ilmda] || continue
-        sigma = geometry.sigma[ilmda]
-        lnq = l + sigma * n * q  # effective resonance number
+            dJdJ_val, wmats_lmda = _bounce_harmonic_tail(
+                view(geometry.fsi_wb, :, ilmda), view(geometry.jvtheta, :, ilmda),
+                do_matrices ? view(geometry.wmu_mt, :, :, ilmda) : nothing,
+                do_matrices ? view(geometry.wen_mt, :, :, ilmda) : nothing,
+                geometry.total_wb[ilmda], geometry.wbbar[ilmda], lnq, sigma, ro,
+                do_matrices, mpert, smat, tmat, xmat, ymat, zmat, scr)
+            dJdJ_arr[ilmda] = dJdJ_val
 
-        dJdJ_val, wmats_lmda = _bounce_harmonic_tail(
-            view(geometry.fsi_wb, :, ilmda), view(geometry.jvtheta, :, ilmda),
-            do_matrices ? view(geometry.wmu_mt, :, :, ilmda) : nothing,
-            do_matrices ? view(geometry.wen_mt, :, :, ilmda) : nothing,
-            geometry.total_wb[ilmda], geometry.wbbar[ilmda], lnq, sigma, ro,
-            do_matrices, mpert, smat, tmat, xmat, ymat, zmat, scr)
-        dJdJ_arr[ilmda] = dJdJ_val
-
-        if do_matrices && !isnothing(wmats_lmda)
-            @inbounds for iq in eachindex(wmats_lmda)
-                wmats_arr[ilmda, iq] = wmats_lmda[iq]
+            if do_matrices && !isnothing(wmats_lmda)
+                @inbounds for iq in eachindex(wmats_lmda)
+                    wmats_arr[ilmda, iq] = wmats_lmda[iq]
+                end
             end
         end
-    end
 
-    return BounceData(nlmda, geometry.lambda, geometry.sigma,
-        geometry.wb, geometry.wd, dJdJ_arr, wmats_arr)
+        ok = true
+        return BounceData(nlmda, geometry.lambda, geometry.sigma,
+            geometry.wb, geometry.wd, dJdJ_arr, wmats_arr)
+    finally
+        ok && _checkin_bounce_scratch!(ntheta, mpert, do_matrices, scr)
+    end
 end
 
 
 """
-    BounceScratch(ntheta, mpert)
+    BounceScratch(ntheta, mpert; do_matrices=true)
 
-Per-surface scratch for the bounce-averaging inner loops, allocated once per surface in
-`compute_bounce_geometry` and `bounce_harmonic` and reused across every λ. Sizes are fixed for a flux surface
-(`ntheta` sub-grid points, `mpert` Fourier modes). Buffers the loops populate only
-partially are `fill!`-reset per λ.
-
-## Fields
-
-  - `g_wb::Vector{Float64}`: length `ntheta` — bounce-action integrand samples
-  - `g_wd::Vector{Float64}`: length `ntheta` — drift integrand samples
-  - `cum_wb_arr::Vector{Float64}`: length `ntheta` — cumulative bounce-action integral
-  - `jvtheta::Vector{ComplexF64}`: length `ntheta` — action integrand
-  - `bj_samples::Vector{ComplexF64}`: length `ntheta` — action bounce-integral samples
-  - `wsamp::Vector{ComplexF64}`: length `ntheta` — per-mode W bounce-integral samples
-  - `wmu_mt::Matrix{ComplexF64}`: `mpert × ntheta` — W_μ per θ
-  - `wen_mt::Matrix{ComplexF64}`: `mpert × ntheta` — W_E per θ
-  - `expm::Vector{ComplexF64}`: length `mpert` — Fourier basis at a θ
-  - `pl::Vector{ComplexF64}`: length `ntheta` — bounce phase factor
-  - `wmu_ba::Vector{ComplexF64}`: length `mpert` — bounce-averaged W_μ
-  - `wen_ba::Vector{ComplexF64}`: length `mpert` — bounce-averaged W_E
-  - `wmats_lmda::Vector{ComplexF64}`: length `nqty_matrix(mpert)` — packed W outer products
-  - `tspl_f::Vector{Float64}`: length 5 — in-place tspl(θ) evaluation
-  - `int_w::Vector{Float64}`, `cumint_W::Matrix{Float64}`: precomputed exact-cubic
-    quadrature weights on the fixed unit θ-grid (`∫ = int_w·y`, `cumulative = cumint_W·y`);
-    shared read-only across surfaces, see `_quadrature_weights`
+Per-surface scratch for the bounce-averaging inner loops, checked out from `_BOUNCE_SCRATCH_POOL`
+per surface in `compute_bounce_geometry` and `bounce_harmonic` and reused across every λ. Sizes
+are fixed for a flux surface (`ntheta` sub-grid points, `mpert` Fourier modes). Buffers the loops
+populate only partially are `fill!`-reset per λ.
 """
-struct BounceScratch
+mutable struct BounceScratch
     g_wb::Vector{Float64}
     g_wd::Vector{Float64}
     cum_wb_arr::Vector{Float64}
     jvtheta::Vector{ComplexF64}
     bj_samples::Vector{ComplexF64}
     wsamp::Vector{ComplexF64}
-    wmu_mt::Matrix{ComplexF64}
-    wen_mt::Matrix{ComplexF64}
     expm::Vector{ComplexF64}
     pl::Vector{ComplexF64}
     wmu_ba::Vector{ComplexF64}
     wen_ba::Vector{ComplexF64}
     wmats_lmda::Vector{ComplexF64}
     tspl_f::Vector{Float64}
+    tdt_pts::Vector{Float64}
+    tdt_wts::Vector{Float64}
     int_w::Vector{Float64}
     cumint_W::Matrix{Float64}
+    bpts_buf::Vector{Float64}
+    hints_buf::Vector{Int}
+    tspl_y4::Matrix{Float64}
+    tspl_z4::Matrix{Float64}
 end
 
-function BounceScratch(ntheta::Int, mpert::Int)
+function BounceScratch(ntheta::Int, mpert::Int; do_matrices::Bool=true)
     int_w, cumint_W = _quadrature_weights(ntheta)
+    if do_matrices
+        wmu_ba = Vector{ComplexF64}(undef, mpert)
+        wen_ba = Vector{ComplexF64}(undef, mpert)
+        wmats_lmda = Vector{ComplexF64}(undef, nqty_matrix(mpert))
+    else
+        wmu_ba = ComplexF64[]
+        wen_ba = ComplexF64[]
+        wmats_lmda = ComplexF64[]
+    end
     return BounceScratch(
         Vector{Float64}(undef, ntheta),
         Vector{Float64}(undef, ntheta),
@@ -468,17 +515,64 @@ function BounceScratch(ntheta::Int, mpert::Int)
         Vector{ComplexF64}(undef, ntheta),
         Vector{ComplexF64}(undef, ntheta),
         Vector{ComplexF64}(undef, ntheta),
-        Matrix{ComplexF64}(undef, mpert, ntheta),
-        Matrix{ComplexF64}(undef, mpert, ntheta),
         Vector{ComplexF64}(undef, mpert),
         Vector{ComplexF64}(undef, ntheta),
-        Vector{ComplexF64}(undef, mpert),
-        Vector{ComplexF64}(undef, mpert),
-        Vector{ComplexF64}(undef, nqty_matrix(mpert)),
+        wmu_ba,
+        wen_ba,
+        wmats_lmda,
         Vector{Float64}(undef, 5),
+        Vector{Float64}(undef, ntheta),
+        Vector{Float64}(undef, ntheta),
         int_w,
-        cumint_W
+        cumint_W,
+        sizehint!(Float64[], 16),
+        Vector{Int}(undef, 16),
+        Matrix{Float64}(undef, 4, 0),
+        Matrix{Float64}(undef, 4, 0)
     )
+end
+
+# Bounded, lock-guarded pool of per-surface scratch. Keys are (ntheta, mpert, do_matrices);
+# buckets hold at most 2×threads entries and the key count is capped so a pathological mix
+# of grid sizes cannot grow memory without bound.
+const _BOUNCE_SCRATCH_POOL = Dict{Tuple{Int,Int,Bool},Vector{BounceScratch}}()
+const _BOUNCE_SCRATCH_LOCK = ReentrantLock()
+const _BOUNCE_SCRATCH_MAX_KEYS = 32
+const _BOUNCE_SCRATCH_MAX_TSPL_PTS = 4096
+const _BOUNCE_SCRATCH_HITS = Threads.Atomic{Int}(0)
+
+_reset_bounce_scratch_hits!() = (_BOUNCE_SCRATCH_HITS[] = 0)
+
+function _checkout_bounce_scratch!(ntheta::Int, mpert::Int, do_matrices::Bool)::BounceScratch
+    key = (ntheta, mpert, do_matrices)
+    scr = lock(_BOUNCE_SCRATCH_LOCK) do
+        bucket = get(_BOUNCE_SCRATCH_POOL, key, nothing)
+        if bucket !== nothing && !isempty(bucket)
+            Threads.atomic_add!(_BOUNCE_SCRATCH_HITS, 1)
+            return pop!(bucket)
+        end
+        return nothing
+    end
+    return scr === nothing ? BounceScratch(ntheta, mpert; do_matrices) : scr
+end
+
+function _checkin_bounce_scratch!(ntheta::Int, mpert::Int, do_matrices::Bool, scr::BounceScratch)
+    # Refuse to retain oversized lazily-grown buffers so pathological calls never leak pool memory.
+    if size(scr.tspl_y4, 2) > _BOUNCE_SCRATCH_MAX_TSPL_PTS ||
+       length(scr.bpts_buf) > 256 || length(scr.hints_buf) > 256
+        return nothing
+    end
+    key = (ntheta, mpert, do_matrices)
+    lock(_BOUNCE_SCRATCH_LOCK) do
+        bucket = get(_BOUNCE_SCRATCH_POOL, key, nothing)
+        if bucket === nothing
+            length(_BOUNCE_SCRATCH_POOL) >= _BOUNCE_SCRATCH_MAX_KEYS && return nothing
+            bucket = BounceScratch[]
+            _BOUNCE_SCRATCH_POOL[key] = bucket
+        end
+        length(bucket) < max(8, 2 * Threads.nthreads()) && push!(bucket, scr)
+    end
+    return nothing
 end
 
 # Exact-cubic θ-quadrature weights on the fixed unit grid, cached by ntheta.
@@ -488,11 +582,18 @@ const _QUAD_WEIGHTS_LOCK = ReentrantLock()
 """
     reset_caches!()
 
-Empty KineticForces' run-filled module-level caches (the θ-quadrature weights by ntheta). Called
-after the precompile workload so no run state is serialized into the package image.
+Empty KineticForces' run-filled module-level caches (the θ-quadrature weights by ntheta,
+powspace templates, bounce scratch pool, and pitch scratch pools) and reset
+internal fast-path counters. Called after the precompile workload so no run state is
+serialized into the package image.
 """
 function reset_caches!()
     @lock _QUAD_WEIGHTS_LOCK empty!(_QUAD_WEIGHTS)
+    @lock _POWSPACE_CACHE_LOCK empty!(_POWSPACE_TEMPLATE_CACHE)
+    @lock _BOUNCE_SCRATCH_LOCK empty!(_BOUNCE_SCRATCH_POOL)
+    _reset_bounce_scratch_hits!()
+    _reset_tspl_4ch_hits!()
+    _reset_pitch_caches!()
     return nothing
 end
 
@@ -876,8 +977,8 @@ end
 
 
 """
-Find bounce points for trapped/passing particles and build θ sub-grid.
-Returns (t1, t2, theta_points, theta_weights).
+Find bounce points for trapped/passing particles; returns the orbit interval `(t1, t2)`.
+The θ sub-grid itself is filled in place from the cached unit powspace by the caller.
 """
 function _find_bounce_points_and_grid(
     lmda::Float64, bo::Float64, sigma::Int,
@@ -908,16 +1009,12 @@ function _find_bounce_points_and_grid(
             t1, t2 = _find_deepest_well(bpts, B_vpar, lmda, bo)
         end
 
-        # Power-law grid refined near bounce points
-        tdt_pts, tdt_wts = powspace(t1, t2, 4, ntheta, "both")
-
     else  # passing — full transit
         t1 = theta_bmax
         t2 = theta_bmax + 1.0
-        tdt_pts, tdt_wts = powspace(t1, t2, 2, ntheta, "both")
     end
 
-    return t1, t2, tdt_pts, tdt_wts
+    return t1, t2
 end
 
 
@@ -959,6 +1056,228 @@ end
 
 
 """
+Evaluate a `tspl` callback into `out`. Native `CubicSeriesInterpolant`s take the resumable
+cell `hint`; any other custom callback keeps its `(out, θ) -> ...` signature (no `hint`).
+"""
+@inline _eval_tspl!(out::Vector{Float64}, tspl::FastInterpolations.CubicSeriesInterpolant, θmod::Float64, hint::Ref{Int}) =
+    tspl(out, θmod; hint=hint)
+@inline _eval_tspl!(out::Vector{Float64}, tspl, θmod::Float64, ::Ref{Int}) =
+    tspl(out, θmod)
+
+# Direct 4-channel uniform periodic cubic evaluator for `tspl` columns (1=B, 2=dB/dψ, 4=J, 5=dJ/dψ),
+# skipping unused column 3 (`dB/dθ`) and avoiding `FastInterpolations`'s per-surface lazy transpose.
+struct _Tspl4ChFastVec
+    y4::Matrix{Float64}
+    z4::Matrix{Float64}
+    x::Vector{Float64}
+    h::Vector{Float64}
+    inv_h::Vector{Float64}
+    n_cells::Int
+end
+
+struct _Tspl4ChFastRange
+    y4::Matrix{Float64}
+    z4::Matrix{Float64}
+    h::Float64
+    inv_h::Float64
+    n_cells::Int
+end
+
+@inline _prepare_tspl_4ch!(::BounceScratch, tspl) = nothing
+
+@inline function _prepare_tspl_4ch!(
+    scr::BounceScratch,
+    tspl::FastInterpolations.CubicSeriesInterpolant{Float64,Float64}
+)
+    return _prepare_tspl_4ch_axis!(scr, tspl, tspl.cache.x)
+end
+
+@inline _prepare_tspl_4ch_axis!(::BounceScratch, tspl, cx) = nothing
+
+function _pack_tspl_4ch!(scr::BounceScratch, y::Matrix{Float64}, z::Matrix{Float64}, n_pts::Int)
+    if size(scr.tspl_y4, 2) != n_pts
+        scr.tspl_y4 = Matrix{Float64}(undef, 4, n_pts)
+        scr.tspl_z4 = Matrix{Float64}(undef, 4, n_pts)
+    end
+    y4 = scr.tspl_y4
+    z4 = scr.tspl_z4
+    @inbounds for j in 1:n_pts
+        y4[1, j] = y[j, 1]
+        z4[1, j] = z[j, 1]
+        y4[2, j] = y[j, 2]
+        z4[2, j] = z[j, 2]
+        y4[3, j] = y[j, 4]
+        z4[3, j] = z[j, 4]
+        y4[4, j] = y[j, 5]
+        z4[4, j] = z[j, 5]
+    end
+    return y4, z4
+end
+
+function _prepare_tspl_4ch_axis!(
+    scr::BounceScratch,
+    tspl::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedVector{Float64,Float64}
+)::Union{Nothing,_Tspl4ChFastVec}
+    tspl.bc_for_solve isa FastInterpolations.PeriodicBC || return nothing
+    n_pts = size(tspl.y, 1)
+    (n_pts >= 2 && size(tspl.y, 2) >= 5 && size(tspl.z) == size(tspl.y)) || return nothing
+    n_cells = n_pts - 1
+    x = cx.inner
+    h = cx.h
+    inv_h = cx.inv_h
+    (length(x) == n_pts && length(h) == n_cells && length(inv_h) == n_cells) || return nothing
+    (@inbounds(x[1]) == 0.0 && @inbounds(x[n_pts]) == 1.0) || return nothing
+    h_nom = 1.0 / n_cells
+    tol_u = 0.25 * h_nom
+    @inbounds for k in 1:n_pts
+        abs(x[k] - (k - 1) * h_nom) <= tol_u || return nothing
+    end
+    @inbounds for k in 1:n_cells
+        (h[k] > 0.0 && isfinite(inv_h[k])) || return nothing
+    end
+    y4, z4 = _pack_tspl_4ch!(scr, tspl.y, tspl.z, n_pts)
+    Threads.atomic_add!(_TSPL_4CH_HITS, 1)
+    return _Tspl4ChFastVec(y4, z4, x, h, inv_h, n_cells)
+end
+
+function _prepare_tspl_4ch_axis!(
+    scr::BounceScratch,
+    tspl::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
+    cx::FastInterpolations._CachedRange{Float64,Float64}
+)::Union{Nothing,_Tspl4ChFastRange}
+    tspl.bc_for_solve isa FastInterpolations.PeriodicBC || return nothing
+    n_pts = size(tspl.y, 1)
+    (n_pts >= 2 && size(tspl.y, 2) >= 5 && size(tspl.z) == size(tspl.y)) || return nothing
+    (cx.len == n_pts && cx.lo == 0.0 && cx.hi == 1.0 && cx.h > 0.0 && isfinite(cx.inv_h)) || return nothing
+    y4, z4 = _pack_tspl_4ch!(scr, tspl.y, tspl.z, n_pts)
+    Threads.atomic_add!(_TSPL_4CH_HITS, 1)
+    return _Tspl4ChFastRange(y4, z4, cx.h, cx.inv_h, n_pts - 1)
+end
+
+# FastInterpolations 0.4.20 uses muladd for the cubic weights and the three
+# accumulations. Its short Float64 series loop contracts different products
+# when Julia retains array bounds checks. Keep the same rounding in the packed
+# field and selected-harmonic paths without expanding either to a full series.
+@inline function _series_weights(h::Float64, inv_h::Float64, dL::Float64)
+    t = dL * inv_h
+    scale = h * h * (1.0 / 6.0)
+    @static if VERSION < v"1.12" && Base.JLOptions().check_bounds == 1
+        c = scale * fma(-t, t, t)
+        return 1.0 - t, t, fma(c, t, -2.0 * c), fma(-c, t, -c)
+    else
+        c = scale * ((-t) * t + t)
+        return 1.0 - t, t, fma(c, t, -2.0 * c), (-c) * t + (-c)
+    end
+end
+
+@inline function _series_value(weights, yL, yR, zL, zR)
+    wyL, wyR, wzL, wzR = weights
+    @static if Base.JLOptions().check_bounds == 1
+        return fma(wyR, yR, fma(wyL, yL, fma(wzR, zR, wzL * zL)))
+    elseif VERSION < v"1.12"
+        return fma(wyR, yR, wyL * yL + fma(wzL, zL, wzR * zR))
+    else
+        return fma(wyR, yR, wyL * yL + (wzR * zR + wzL * zL))
+    end
+end
+
+@inline function _eval_cubic_4ch(
+    y4::Matrix{Float64}, z4::Matrix{Float64},
+    idxL::Int, h::Float64, inv_h::Float64, dL::Float64
+)
+    idxR = idxL + 1
+    weights = _series_weights(h, inv_h, dL)
+    @inbounds begin
+        b_val = _series_value(weights, y4[1, idxL], y4[1, idxR], z4[1, idxL], z4[1, idxR])
+        db_dp = _series_value(weights, y4[2, idxL], y4[2, idxR], z4[2, idxL], z4[2, idxR])
+        jac = _series_value(weights, y4[3, idxL], y4[3, idxR], z4[3, idxL], z4[3, idxR])
+        dj_dp = _series_value(weights, y4[4, idxL], y4[4, idxR], z4[4, idxL], z4[4, idxR])
+    end
+    return b_val, db_dp, jac, dj_dp
+end
+
+@inline function _locate_tspl_cell(tf::_Tspl4ChFastVec, θmod::Float64)
+    n_cells = tf.n_cells
+    idx = clamp(unsafe_trunc(Int, θmod * n_cells) + 1, 1, n_cells)
+    x = tf.x
+    @inbounds begin
+        xL = x[idx]
+        if θmod < xL && idx > 1
+            idx -= 1
+            xL = x[idx]
+        elseif idx < n_cells
+            xR = x[idx+1]
+            if θmod >= xR
+                idx += 1
+                xL = xR
+            end
+        end
+        h = tf.h[idx]
+        inv_h = tf.inv_h[idx]
+    end
+    return idx, h, inv_h, θmod - xL
+end
+
+@inline function _locate_tspl_cell(tf::_Tspl4ChFastRange, θmod::Float64)
+    n_cells = tf.n_cells
+    h = tf.h
+    inv_h = tf.inv_h
+    idx = clamp(unsafe_trunc(Int, θmod * inv_h) + 1, 1, n_cells)
+    xL = idx == 1 ? 0.0 : muladd(Float64(idx - 1), h, 0.0)
+    if θmod < xL && idx > 1
+        idx -= 1
+        xL = idx == 1 ? 0.0 : muladd(Float64(idx - 1), h, 0.0)
+    elseif idx < n_cells
+        xR = muladd(Float64(idx), h, 0.0)
+        if θmod >= xR
+            idx += 1
+            xL = xR
+        end
+    end
+    return idx, h, inv_h, θmod - xL
+end
+
+@inline function _eval_tspl_4ch(tf::Union{_Tspl4ChFastVec,_Tspl4ChFastRange}, θmod::Float64)
+    isfinite(θmod) || return (NaN, NaN, NaN, NaN)
+    idx, h, inv_h, dL = _locate_tspl_cell(tf, θmod)
+    return _eval_cubic_4ch(tf.y4, tf.z4, idx, h, inv_h, dL)
+end
+
+@inline function _eval_cubic_2ch(
+    y4::Matrix{Float64}, z4::Matrix{Float64},
+    idxL::Int, h::Float64, inv_h::Float64, dL::Float64
+)
+    idxR = idxL + 1
+    weights = _series_weights(h, inv_h, dL)
+    @inbounds begin
+        b_val = _series_value(weights, y4[1, idxL], y4[1, idxR], z4[1, idxL], z4[1, idxR])
+        jac = _series_value(weights, y4[3, idxL], y4[3, idxR], z4[3, idxL], z4[3, idxR])
+    end
+    return b_val, jac
+end
+
+@inline function _eval_tspl_2ch(tf::Union{_Tspl4ChFastVec,_Tspl4ChFastRange}, θmod::Float64)
+    isfinite(θmod) || return (NaN, NaN)
+    idx, h, inv_h, dL = _locate_tspl_cell(tf, θmod)
+    return _eval_cubic_2ch(tf.y4, tf.z4, idx, h, inv_h, dL)
+end
+
+@inline _eval_tspl_2ch_or_fallback(tf::Union{_Tspl4ChFastVec,_Tspl4ChFastRange}, tspl, tspl_f::Vector{Float64}, θmod::Float64, ::Ref{Int}) =
+    _eval_tspl_2ch(tf, θmod)
+@inline function _eval_tspl_2ch_or_fallback(::Nothing, tspl, tspl_f::Vector{Float64}, θmod::Float64, hint::Ref{Int})
+    _eval_tspl!(tspl_f, tspl, θmod, hint)
+    @inbounds return tspl_f[1], tspl_f[4]
+end
+
+@inline _eval_tspl_4ch_or_fallback(tf::Union{_Tspl4ChFastVec,_Tspl4ChFastRange}, tspl, tspl_f::Vector{Float64}, θmod::Float64, ::Ref{Int}) =
+    _eval_tspl_4ch(tf, θmod)
+@inline function _eval_tspl_4ch_or_fallback(::Nothing, tspl, tspl_f::Vector{Float64}, θmod::Float64, hint::Ref{Int})
+    _eval_tspl!(tspl_f, tspl, θmod, hint)
+    @inbounds return tspl_f[1], tspl_f[2], tspl_f[4], tspl_f[5]
+end
+
+"""
     _bounce_samples!(fsi_wb, jvtheta, wmu_mt, wen_mt, tdt_pts, tdt_wts, lmda, n, q, bo, tspl, B_vpar,
                      chi1, mfac, dbob_m_f, divx_m_f, divxfac, do_matrices, mpert, scr) → (total_wb, total_wd)
 
@@ -973,7 +1292,8 @@ function _bounce_samples!(
     lmda::Float64, n::Int, q::Float64, bo::Float64,
     tspl, B_vpar, chi1::Float64,
     mfac::Vector{Int}, dbob_m_f::Vector{ComplexF64}, divx_m_f::Vector{ComplexF64},
-    divxfac::Float64, do_matrices::Bool, mpert::Int, scr::BounceScratch
+    divxfac::Float64, do_matrices::Bool, mpert::Int, scr::BounceScratch,
+    tspl_fast=_prepare_tspl_4ch!(scr, tspl)
 )
     ntheta = length(tdt_pts)
     theta0 = tdt_pts[1]
@@ -996,18 +1316,15 @@ function _bounce_samples!(
 
     # Scratch for hot-loop tspl evaluation + Fourier-basis buffer (fully written per use).
     tspl_f = scr.tspl_f
+    tspl_hint = Ref(1)
     expm = scr.expm
 
     for i in 2:ntheta-1  # Edge weights are 0 from powspace
         θ = tdt_pts[i]
         dt = tdt_wts[i]
-        θmod = mod(θ, 1.0)
+        θmod = θ - floor(θ)
 
-        tspl(tspl_f, θmod)
-        B_val = tspl_f[1]
-        dBdpsi = tspl_f[2]
-        jac = tspl_f[4]
-        djdpsi = tspl_f[5]
+        B_val, dBdpsi, jac, djdpsi = _eval_tspl_4ch_or_fallback(tspl_fast, tspl, tspl_f, θmod, tspl_hint)
 
         # v_par from the periodic cubic (consistent with the bounce points);
         # the periodic tspl B_val remains the numerator field in the integrands.
