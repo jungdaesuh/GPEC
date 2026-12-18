@@ -172,18 +172,6 @@ function compute_sing_asymptotics(
     return SingAsymptotics(sing_order, alpha, r1, r2, power, vmat)
 end
 
-function _asymp_solve_cholesky_lower!(L::AbstractMatrix, B::AbstractMatrix)
-    size(B, 2) == 0 && return B
-    if L isa StridedMatrix{ComplexF64} && B isa StridedMatrix{ComplexF64} &&
-       stride(L, 1) == 1 && stride(B, 1) == 1
-        LAPACK.potrs!('L', L, B)
-    else
-        ldiv!(LowerTriangular(L), B)
-        ldiv!(UpperTriangular(L'), B)
-    end
-    return B
-end
-
 """
     compute_sing_mmat!(mmat, singp, ctrl, profiles, mats, intr; sig=1.0, sing_order=ctrl.frobenius_order)
 
@@ -404,7 +392,7 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
             x1_0[idx, Npert+idx] = one(ComplexF64)
         end
     end
-    _asymp_solve_cholesky_lower!(f0_lower, x1_0)
+    _solve_cholesky_lower!(f0_lower, x1_0)
 
     # Higher-order: ∑Fⱼx¹ₙ₋ⱼ = -Kₙv¹ → x¹ₙ = F₀⁻¹(-∑Fⱼx¹ₙ₋ⱼ - Kₙv¹)
     # Pad each block slice to 4-element alignment (0–3 zero entries in x) so zhemv stays bit-exact.
@@ -432,7 +420,7 @@ Hermitian matrices store only their lower triangle (suffix `_lower`) and are use
             end
             @views x1_i[r, r] .-= k[r, r, i+1]
         end
-        _asymp_solve_cholesky_lower!(f0_lower, x1_i)
+        _solve_cholesky_lower!(f0_lower, x1_i)
     end
 
     # Solve x²ₙ = Gₙv¹ + ∑Kⱼ^† x¹ₙ₋ⱼ at each order (g_lower is nonzero only for i <= 3).

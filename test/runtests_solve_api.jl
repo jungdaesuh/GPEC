@@ -814,5 +814,28 @@ include("display_check.jl")
                 @test minimum(raised.kinetic.total.method_results["fgar"].psi_grid) >= raised.pe.psi_grid[1]
             end
         end
+
+        @testset "opt-in Forward numerical keywords" begin
+            # [Forward] decouple_toroidal_modes & ode_solver deck vs API parity.
+            mktempdir() do dir
+                deck_dir = _stage_deck(dir;
+                    ffs_overrides=Dict{String,Any}("nn" => [1, 2], "vac_flag" => false),
+                    extra_sections=Dict{String,Any}(
+                        "Forward" => merge(deck["Forward"], Dict{String,Any}(
+                            "decouple_toroidal_modes" => true, "ode_solver" => "vern8"))
+                    ))
+                deck_in = TOML.parsefile(joinpath(deck_dir, "gpec.toml"))
+                alg_deck = GPEC.force_balance_algorithm(deck_in)
+                @test alg_deck isa Forward
+                @test alg_deck.decouple_toroidal_modes == true
+                @test alg_deck.ode_solver === :vern8
+
+                reference = GPEC.main([deck_dir])
+                api_ffs = solve(equil, Forward(; ode_kwargs..., decouple_toroidal_modes=true, ode_solver=:vern8);
+                    nn=1:2, wall=wall, merge(ffs_kwargs, Dict{Symbol,Any}(:vac_flag => false))...)
+                @test api_ffs.wp ≈ reference.ffs.wp rtol = 1e-12
+                @test api_ffs.diagnostics.nzero == reference.ffs.diagnostics.nzero
+            end
+        end
     end
 end
