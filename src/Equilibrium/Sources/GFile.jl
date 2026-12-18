@@ -4,29 +4,58 @@
 Parse `num_values` reals from Fortran fixed-width (16-character) fields in `lines_block`, warning on
 unparsable fields or a short read.
 """
-function _read_1d_gfile_format(lines_block::Vector{String}, num_values::Int)
-    data_str = join(lines_block)
+function _read_1d_gfile_format(lines_block::AbstractVector{<:AbstractString}, num_values::Int)
     field_width = 16
-    parsed_values = Float64[]
+    num_values <= 0 && return Float64[]
+    parsed_values = Vector{Float64}(undef, num_values)
     num_read = 0
 
-    # Only whole fields
-    safe_len = (length(data_str) ÷ field_width) * field_width
-    for i in 1:field_width:safe_len
+    for line in lines_block
         num_read >= num_values && break
-        val_str = strip(@view(data_str[i:(i+field_width-1)]))
-        if !isempty(val_str)
-            try
-                push!(parsed_values, parse(Float64, val_str))
-                num_read += 1
-            catch e
-                @warn "Parsing error for substring: '$val_str'. Error: $e. Skipping."
+        if isascii(line)
+            # Only whole fixed-width fields; ASCII byte offsets equal character offsets.
+            safe_len = (ncodeunits(line) ÷ field_width) * field_width
+            i = 1
+            while i <= safe_len && num_read < num_values
+                field = SubString(line, i, i + field_width - 1)
+                val = tryparse(Float64, field)
+                if val !== nothing
+                    num_read += 1
+                    @inbounds parsed_values[num_read] = val
+                else
+                    val_str = strip(field)
+                    if !isempty(val_str)
+                        @warn "Parsing error for substring: '$val_str'. Skipping."
+                    end
+                end
+                i += field_width
+            end
+        else
+            safe_chars = (length(line) ÷ field_width) * field_width
+            idx = firstindex(line)
+            consumed = 0
+            while consumed < safe_chars && num_read < num_values
+                end_idx = nextind(line, idx, field_width - 1)
+                field = SubString(line, idx, end_idx)
+                val = tryparse(Float64, field)
+                if val !== nothing
+                    num_read += 1
+                    @inbounds parsed_values[num_read] = val
+                else
+                    val_str = strip(field)
+                    if !isempty(val_str)
+                        @warn "Parsing error for substring: '$val_str'. Skipping."
+                    end
+                end
+                consumed += field_width
+                consumed < safe_chars && (idx = nextind(line, end_idx))
             end
         end
     end
 
     if num_read < num_values
         @warn "Expected $num_values values, but only read $num_read."
+        resize!(parsed_values, num_read)
     end
     return parsed_values
 end
@@ -41,7 +70,7 @@ sit about 1.5e-8 from it on average, so a whole column below 1e-8 is single prec
 function gfile_fpol_single_precision(filename::AbstractString)
     lines = readlines(filename)
     nw = parse(Int, split(lines[1])[end-1])
-    fpol = _read_1d_gfile_format(lines[6:(5+cld(nw, 5))], nw)
+    fpol = _read_1d_gfile_format(@view(lines[6:(5+cld(nw, 5))]), nw)
     return all(f -> abs(Float64(Float32(f)) - f) <= 1e-8 * abs(f), fpol)
 end
 
@@ -61,7 +90,7 @@ function read_efit(config::EquilibriumConfig)
     nh = parse(Int, header1_parts[end])
     @info "Parsed from header: nw=$nw, nh=$nh"
 
-    header_vals = _read_1d_gfile_format(lines[2:5], 20)
+    header_vals = _read_1d_gfile_format(@view(lines[2:5]), 20)
     rdim, zdim, rcentr, rleft, zmid = header_vals[1:5]
     rmaxis, zmaxis, simag, sibry = header_vals[6:9]
     ip_sign = Int(sign(header_vals[11]))  # the g-file's plasma current; its sign sets the helicity
@@ -71,7 +100,7 @@ function read_efit(config::EquilibriumConfig)
     current_line_idx = 6
     function parse_block(num_pts)
         num_lines = ceil(Int, num_pts / 5)
-        block = lines[current_line_idx:(current_line_idx+num_lines-1)]
+        block = @view lines[current_line_idx:(current_line_idx+num_lines-1)]
         data = _read_1d_gfile_format(block, num_pts)
         current_line_idx += num_lines
         return data
