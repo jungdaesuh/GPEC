@@ -246,4 +246,39 @@ using HDF5
         end
     end
 
+    @testset "scan spline caching and bit-exact reuse" begin
+        # rotation_shift builds the scan spline once rather than on every Brent evaluation.
+        EF._reset_ntv_scan_spline_builds!()
+        Δ_cached = EF.rotation_shift(scanned, 3.0; torque_budget=T0)
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 1
+
+        # efc_current_curve builds at most two splines (one :residual, one :full) across all points and limits.
+        EF._reset_ntv_scan_spline_builds!()
+        curve_cached = EF.efc_current_curve(scanned; delta_threshold=δt, torque_budget=T0, delta_max=10, npoints=50)
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 2
+        @test curve_cached.with_ntv > 0 && curve_cached.torque_only > 0
+        @test all(isfinite, curve_cached.current_ntv)
+
+        # Cached spline evaluation matches direct uncached torque_at bit-for-bit, including short 3-point linear fallback.
+        spl_res = EF._scan_spline(scanned, :residual)
+        EF._reset_ntv_scan_spline_builds!()
+        for d in (-5.5e4, -2.0e4, 0.0, 1.23e4, 5.9e4, 7.0e4)
+            EF.torque_at(scanned, d; _spl=spl_res)
+        end
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 0
+        for d in (-5.5e4, -2.0e4, 0.0, 1.23e4, 5.9e4, 7.0e4)
+            @test isequal(EF.torque_at(scanned, d; _spl=spl_res), EF.torque_at(scanned, d))
+        end
+        Δ3 = [-4.0e4, 0.0, 4.0e4]
+        short_scan = EF.EFCCoupling("short", 2.0e-5, 40.0, 0.05, 0.02, Δ3, 2.5 .* Tlin.(Δ3), Tlin.(Δ3), ω_ref, ω_off, Float64[], zeros(0, 1), zeros(0, 1))
+        EF._reset_ntv_scan_spline_builds!()
+        Δ3_shift = EF.rotation_shift(short_scan, 3.0; torque_budget=T0)
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 1
+        @test isfinite(Δ3_shift) && Δ3_shift < 0
+
+        # Explicit :torque_balance on a scanless coupling still throws ArgumentError (not spline construction error).
+        @test_throws ArgumentError EF.correction_current(2δt, c; delta_threshold=δt, torque_budget=T0, model=:torque_balance)
+        @test_throws ArgumentError EF.max_correctable_overlap(c; delta_threshold=δt, torque_budget=T0, model=:torque_balance)
+    end
+
 end
