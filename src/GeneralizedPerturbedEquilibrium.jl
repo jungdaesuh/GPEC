@@ -67,6 +67,11 @@ include("Analysis/Analysis.jl")
 import .Analysis as Analysis
 export Analysis
 
+include("BatchRunner.jl")
+import .BatchRunner as BatchRunner
+export BatchRunner
+using .BatchRunner: BatchTask, BatchTaskResult, run_batch
+
 include("Rerun.jl")
 
 # Scripting-API surface: the integrator selectors, the published result, the equilibrium
@@ -455,6 +460,7 @@ export MatchProblem, TearingProblem, TearingConfig, TearingResult, GGJModel, CCC
 export LocalStabilityProblem, Ballooning, LocalStabilityResult
 export KineticForcesControl, KineticForcesResult, ErrorFieldsResult
 export available_plots
+export BatchTask, BatchTaskResult, run_batch
 
 include("Precompile.jl")
 
