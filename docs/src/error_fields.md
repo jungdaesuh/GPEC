@@ -15,6 +15,8 @@ For every named coil set of a coil-forced run the stage evaluates the root-area-
 The stored primitive is the linearization of the spectrum, not a scalar, so the resonant surfaces retained, the singular mode and the normalization are post-hoc choices, and every later step can be re-evaluated from `gpec.h5` without a new plasma solve.
 In the snippets below `EF` is `GeneralizedPerturbedEquilibrium.ErrorFields` and `AEF` is `GeneralizedPerturbedEquilibrium.Analysis.ErrorFields`.
 
+If both in-plane differences are near roundoff relative to the coil's nominal spectrum, GPEC warns about the affected shift or tilt. The saved cancelling offset is still the least-squares estimate. Check that the derivatives and offset converge as you vary the finite-difference step and angular sampling before using that estimate. A derivative that grows inversely with the step size can indicate subtraction noise.
+
 ## Governing equations
 
 The overlap of a coil set with singular mode ``k`` of the coupling matrix, normalized by the axis toroidal field, is the dimensionless

@@ -210,6 +210,107 @@ end
     B_R_single = Bx_s[1] * cos(obs_phi[1]) + By_s[1] * sin(obs_phi[1])
     @test B_R[1] ≈ B_R_single rtol = 1e-10
     @test B_Z[1] ≈ Bz_s[1] rtol = 1e-10
+
+    # Serial (`threaded=false`) and `B_phi=nothing` fast path match threaded output bit-for-bit.
+    B_R_ser = zeros(3)
+    B_phi_ser = zeros(3)
+    B_Z_ser = zeros(3)
+    ForcingTerms.compute_biot_savart_boundary!(B_R_ser, B_phi_ser, B_Z_ser, obs_R, obs_phi, obs_Z, [cs]; threaded=false)
+    @test B_R_ser == B_R && B_phi_ser == B_phi && B_Z_ser == B_Z
+
+    B_R_nophi = zeros(3)
+    B_Z_nophi = zeros(3)
+    ForcingTerms.compute_biot_savart_boundary!(B_R_nophi, nothing, B_Z_nophi, obs_R, obs_phi, obs_Z, [cs]; threaded=false)
+    @test B_R_nophi == B_R && B_Z_nophi == B_Z
+end
+
+@testset "CoilForcingGrid constructors and separable fourier_decompose_bn parity" begin
+    # 4-arg positional constructor preserves compatibility and precomputes Cartesian/trig arrays.
+    mtheta, nzeta = 32, 16
+    theta_g = range(0; length=mtheta, step=2π / mtheta)
+    zeta_g = collect(range(0; length=nzeta, step=2π / nzeta))
+    R_arr = 1.7 .+ 0.4 .* cos.(theta_g)
+    Z_arr = 0.5 .* sin.(theta_g)
+    bgrid = ForcingTerms.BoundaryGrid(mtheta, nzeta, collect(R_arr), collect(Z_arr), zeta_g,
+        0.05 .* sin.(theta_g), -0.4 * 2π .* sin.(theta_g), 0.5 * 2π .* cos.(theta_g))
+    obs_R = [bgrid.R[i] for j in 1:nzeta for i in 1:mtheta]
+    obs_phi = [bgrid.phi_grid[j] + bgrid.phi_offset[i] for j in 1:nzeta for i in 1:mtheta]
+    obs_Z = [bgrid.Z[i] for j in 1:nzeta for i in 1:mtheta]
+    fg_pos = ForcingTerms.CoilForcingGrid(bgrid, obs_R, obs_phi, obs_Z)
+    @test fg_pos.grid === bgrid
+    @test fg_pos.obs_R === obs_R && fg_pos.obs_phi === obs_phi && fg_pos.obs_Z === obs_Z
+    @test fg_pos.cos_phi == cos.(obs_phi) && fg_pos.sin_phi == sin.(obs_phi)
+    @test fg_pos.obs_x == obs_R .* cos.(obs_phi) && fg_pos.obs_y == obs_R .* sin.(obs_phi)
+    # Converting non-Vector AbstractVector inputs and guarding length mismatch.
+    fg_view = ForcingTerms.CoilForcingGrid(bgrid, @view(obs_R[:]), @view(obs_phi[:]), @view(obs_Z[:]))
+    @test fg_view.obs_x == fg_pos.obs_x && fg_view.obs_y == fg_pos.obs_y
+    @test_throws DimensionMismatch ForcingTerms.CoilForcingGrid(bgrid, obs_R[1:end-1], obs_phi, obs_Z)
+
+    fg_full = ForcingTerms.CoilForcingGrid(bgrid, @view(obs_R[:]), obs_phi, obs_Z, fg_pos.obs_x, fg_pos.obs_y, fg_pos.cos_phi, fg_pos.sin_phi)
+    @test fg_full.obs_R == obs_R && fg_full.obs_phi === obs_phi
+    @test ForcingTerms._refreshed_coil_forcing_grid(fg_full) === fg_full
+
+    cs = ForcingTerms.read_coil_dat(joinpath(COIL_DIR, "d3d_c.dat"))
+    cs.currents .= [1000.0, 500.0, -500.0, -1000.0, -500.0, 500.0]
+    amps(fg, thr) = [m.amplitude for m in ForcingTerms.coil_forcing_modes(cs, fg, 1, -4, 4; threaded=thr)]
+    @test ForcingTerms._refreshed_coil_forcing_grid(fg_pos) === fg_pos
+    baseline = amps(fg_pos, false)
+    @test maximum(abs, baseline) > 0
+
+    # Boundary and observation coordinates can change independently. Heights bypass the cache.
+    changes = ((bgrid.phi_offset, 0.2, obs_phi, 0.2), (bgrid.R, 0.05, obs_R, 0.05),
+        (bgrid.R, 0.05, obs_R, -0.03), (bgrid.Z, 0.0, obs_Z, 0.03))
+    for thr in (false, true), (boundary, db, obs, delta) in changes
+        saved_boundary, saved_obs = copy(boundary), copy(obs)
+        boundary .+= db
+        obs .+= delta
+        @test (ForcingTerms._refreshed_coil_forcing_grid(fg_pos) === fg_pos) == (obs === obs_Z)
+        fresh = ForcingTerms.CoilForcingGrid(bgrid, obs_R, obs_phi, obs_Z)
+        ref = amps(fresh, thr)
+        @test maximum(abs, ref) > 0
+        @test maximum(abs, ref .- baseline) > 1e-12 * maximum(abs, baseline)
+        @test maximum(abs, amps(fg_pos, thr) .- ref) <= 1e-12 * maximum(abs, ref)
+        boundary .= saved_boundary
+        obs .= saved_obs
+        @test ForcingTerms._refreshed_coil_forcing_grid(fg_pos) === fg_pos
+        @test amps(fg_pos, thr) == baseline
+    end
+    for obs in (obs_R, obs_phi, obs_Z)
+        last_value = pop!(obs)
+        @test_throws DimensionMismatch amps(fg_pos, false)
+        push!(obs, last_value)
+    end
+
+    # Keyword equilibrium constructor matches 4-arg positional constructor on the same grid.
+    equil_dir = joinpath(@__DIR__, "..", "examples", "Solovev_ideal_example")
+    inputs = TOML.parsefile(joinpath(equil_dir, "gpec.toml"))
+    equil = Equilibrium.PlasmaEquilibrium(
+        GeneralizedPerturbedEquilibrium.equilibrium_config(inputs, equil_dir),
+        GeneralizedPerturbedEquilibrium.analytic_config(inputs)
+    )
+    cfg = ForcingTerms.CoilConfig(; mtheta_coil=32, nzeta_coil=16)
+    fg_kw = ForcingTerms.CoilForcingGrid(equil, cfg, 1; psi=equil.rzphi_xs[end-1])
+    fg_rebuilt = ForcingTerms.CoilForcingGrid(fg_kw.grid, fg_kw.obs_R, fg_kw.obs_phi, fg_kw.obs_Z)
+    @test fg_kw.obs_x == fg_rebuilt.obs_x && fg_kw.obs_y == fg_rebuilt.obs_y
+    @test fg_kw.cos_phi == fg_rebuilt.cos_phi && fg_kw.sin_phi == fg_rebuilt.sin_phi
+
+    # Separable fourier_decompose_bn matches dense compute_fourier_coefficients across negative/positive/large |m|.
+    bn = [0.7 * cos(3 * θ - 2 * ζ + 0.4) - 0.3 * sin(-40 * θ - 2 * ζ) + 0.1 * cos(θ + ζ) for θ in theta_g, ζ in zeta_g]
+    for (n0, m_lo, m_hi) in ((2, -45, 45), (-1, -10, 10), (0, -5, 5))
+        modes = ForcingTerms.fourier_decompose_bn(bn, bgrid, n0, m_lo, m_hi)
+        basis = GeneralizedPerturbedEquilibrium.Utilities.FourierTransforms.compute_fourier_coefficients(mtheta, m_lo:m_hi, nzeta, [n0])
+        ref_amp = (2.0 / (mtheta * nzeta)) .* (basis * vec(bn))
+        @test maximum(abs, [m.amplitude for m in modes] .- ref_amp) < 1e-13 * max(1.0, maximum(abs, ref_amp))
+    end
+    @test isempty(ForcingTerms.fourier_decompose_bn(bn, bgrid, 1, 5, 2))
+    @test_throws DimensionMismatch ForcingTerms.fourier_decompose_bn(zeros(mtheta + 1, nzeta), bgrid, 1, -2, 2)
+
+    # coil_forcing_modes threaded=true and threaded=false match bit-for-bit.
+    hoop = ForcingTerms.make_pf_hoop(; radius=1.8, height=0.3, name="h")
+    hoop = ForcingTerms.CoilSet(hoop.name, hoop.ncoil, hoop.s, hoop.nw, hoop.nsec, hoop.x, hoop.y, hoop.z, [1.0e3])
+    m_thr = ForcingTerms.coil_forcing_modes(hoop, fg_kw, 1, -4, 4; threaded=true)
+    m_ser = ForcingTerms.coil_forcing_modes(hoop, fg_kw, 1, -4, 4; threaded=false)
+    @test [m.amplitude for m in m_thr] == [m.amplitude for m in m_ser]
 end
 
 # ---------------------------------------------------------------------------

@@ -84,6 +84,17 @@ using HDF5
     @test !GPEC.Ballooning().fast_eval
     @test GPEC.Forward().ode_solver == :vern9
     @test !GPEC.Forward().decouple_toroidal_modes
+    @test ("KineticForces", "fuse_passing_energy", false) in GPEC.Utilities._OPT_IN_INPUT_OPTIONS
+    @test !GPEC.KineticForces.KineticForcesControl().fuse_passing_energy
+    mktempdir() do dir
+        written = Dict{String,Any}("KineticForces" => Dict{String,Any}("fuse_passing_energy" => false, "unrelated" => 0.125))
+        h5open(joinpath(dir, "kf_optin.h5"), "w") do file
+            file["Input/gpec_toml_raw"] = sprint(TOML.print, written)
+            GPEC.Utilities.preserve_input_option_presence!(file, Dict{String,Any}("KineticForces" => Dict{String,Any}()))
+            actual = TOML.parse(read(file["Input/gpec_toml_raw"]))
+            @test !haskey(actual["KineticForces"], "fuse_passing_energy")
+        end
+    end
 end
 
 # Structural equality, NaN-aware, through dictionaries, arrays and the fields of structs.
