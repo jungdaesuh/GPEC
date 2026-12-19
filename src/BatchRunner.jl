@@ -10,9 +10,11 @@ It therefore works identically when `include`d as a submodule of
 
 Each worker is one Julia process with a dedicated stdin pipe, a boot-duplicated protocol pipe
 (`_PROTO`) with `FD_CLOEXEC`, and fd 1/2 permanently redirected to its per-worker log file at
-boot so GPEC `println`, `@info`, and C-library output can never corrupt the protocol. Task
-payloads and responses travel through atomic TOML files, while coordinator/worker control
-frames use JSONL carrying the worker token and task identity.
+boot. GPEC `println`, `@info`, and C-library output can never corrupt the protocol even when
+multiple concurrent task slots (`slots_per_worker > 1`) run inside one worker. Task payloads
+and responses travel through per-attempt atomic TOML files, while coordinator/worker control
+frames use JSONL carrying `(worker_id, task_id, attempt, run_id)` tokens so stale replies are
+rejected and innocent siblings killed by a slot timeout are cleanly re-queued.
 """
 module BatchRunner
 
@@ -124,8 +126,83 @@ mutable struct _Worker
     log_io::IO
 end
 
+struct _InFlightEntry
+    run_id::String
+    task_idx::Int
+    attempt::Int
+    req_path::String
+    resp_path::String
+    start_time::Float64
+    deadline::Float64
+end
+
+const _DEFAULT_HEAP_SIZE_HINT_GB_PER_SLOT = 1.5
 const _DEFAULT_HEAP_SIZE_HINT = "1.5G"
 const _FULL_GC_RSS_THRESHOLD_MIB = 1536.0
+
+# Track active worker process groups and IPC temp dirs so an abnormal coordinator exit
+# (e.g. SIGTERM firing `atexit` without unwinding `finally`) still reaps every worker group.
+const _LIVE_STATE_LOCK = ReentrantLock()
+const _LIVE_PGIDS = Set{Int}()
+const _LIVE_IPC_DIRS = Set{String}()
+const _ATEXIT_REGISTERED = Threads.Atomic{Bool}(false)
+const _EXITING = Threads.Atomic{Bool}(false)
+
+function _reap_live_workers_atexit()
+    _EXITING[] = true
+    pgids = Int[]
+    dirs = String[]
+    if trylock(_LIVE_STATE_LOCK)
+        try
+            append!(pgids, _LIVE_PGIDS)
+            empty!(_LIVE_PGIDS)
+            append!(dirs, _LIVE_IPC_DIRS)
+            empty!(_LIVE_IPC_DIRS)
+        finally
+            unlock(_LIVE_STATE_LOCK)
+        end
+    else
+        # Best-effort snapshot without deadlocking if SIGTERM interrupted a holder of _LIVE_STATE_LOCK.
+        try
+            append!(pgids, collect(_LIVE_PGIDS))
+        catch
+        end
+        try
+            append!(dirs, collect(_LIVE_IPC_DIRS))
+        catch
+        end
+    end
+    if Sys.isunix()
+        for pgid in pgids
+            pgid > 0 || continue
+            try
+                ccall(:kill, Cint, (Cint, Cint), Cint(-pgid), Cint(Base.SIGKILL))
+            catch
+            end
+        end
+    end
+    for dir in dirs
+        try
+            rm(dir; recursive=true, force=true)
+        catch
+        end
+    end
+    return nothing
+end
+
+function _ensure_atexit_reaper!()
+    if Threads.atomic_cas!(_ATEXIT_REGISTERED, false, true) == false
+        atexit(_reap_live_workers_atexit)
+    end
+    return nothing
+end
+
+function __init__()
+    _ATEXIT_REGISTERED[] = false
+    _EXITING[] = false
+    _ensure_atexit_reaper!()
+    return nothing
+end
 
 function _probe_c_symbol(sym::Symbol)::Ptr{Cvoid}
     try
@@ -390,7 +467,7 @@ function _task_cost(task::BatchTask)::Float64
     return Float64(n_count) * Float64(max_n)^2 * eq_weight * grid_weight
 end
 
-# Order task indices by descending estimated cost when multiple workers run; keep FIFO for one worker.
+# Order task indices by descending estimated cost when multiple workers/slots run; keep FIFO for one slot.
 function _schedule_order(tasks::AbstractVector{BatchTask}, n_active::Int)::Vector{Int}
     n = length(tasks)
     order = collect(1:n)
@@ -400,9 +477,18 @@ function _schedule_order(tasks::AbstractVector{BatchTask}, n_active::Int)::Vecto
     return order
 end
 
-# Resolve heap_size_hint: nothing -> default ("1.5G"), "" / "none" / :none -> no flag.
-function _resolve_heap_size_hint(heap_size_hint::Union{Nothing,Symbol,AbstractString})::Union{Nothing,String}
-    heap_size_hint === nothing && return _DEFAULT_HEAP_SIZE_HINT
+function _default_heap_size_hint(slots_per_worker::Int=1)::String
+    slots_per_worker >= 1 || throw(ArgumentError("slots_per_worker must be >= 1, got $slots_per_worker"))
+    gb = _DEFAULT_HEAP_SIZE_HINT_GB_PER_SLOT * slots_per_worker
+    return isinteger(gb) ? "$(Int(gb))G" : "$(gb)G"
+end
+
+# Resolve heap_size_hint: nothing -> scaled default ("1.5G" * slots_per_worker), "" / "none" / :none -> no flag.
+function _resolve_heap_size_hint(
+    heap_size_hint::Union{Nothing,Symbol,AbstractString},
+    slots_per_worker::Int=1
+)::Union{Nothing,String}
+    heap_size_hint === nothing && return _default_heap_size_hint(slots_per_worker)
     if heap_size_hint isa Symbol
         heap_size_hint === :none && return nothing
         throw(ArgumentError("heap_size_hint symbol must be :none, got $(repr(heap_size_hint))"))
@@ -412,10 +498,43 @@ function _resolve_heap_size_hint(heap_size_hint::Union{Nothing,Symbol,AbstractSt
     return s
 end
 
+# Resolve --gcthreads: nothing -> auto ("2,1" when slots_per_worker > 1, omitted for 1 slot),
+# "" / "none" / :none -> omitted, otherwise "N" or "N,M" with positive N.
+function _resolve_gcthreads(
+    gcthreads::Union{Nothing,Symbol,AbstractString},
+    slots_per_worker::Int=1
+)::Union{Nothing,String}
+    slots_per_worker >= 1 || throw(ArgumentError("slots_per_worker must be >= 1, got $slots_per_worker"))
+    if gcthreads === nothing
+        return slots_per_worker > 1 ? "$(min(2, slots_per_worker)),1" : nothing
+    end
+    if gcthreads isa Symbol
+        gcthreads === :none && return nothing
+        throw(ArgumentError("gcthreads symbol must be :none, got $(repr(gcthreads))"))
+    end
+    s = strip(String(gcthreads))
+    (isempty(s) || lowercase(s) == "none") && return nothing
+    occursin(r"^[1-9]\d*(,\d+)?$", s) ||
+        throw(ArgumentError("gcthreads must be \"N\" or \"N,M\" with N >= 1, got $(repr(s))"))
+    return s
+end
+
+# Resolve optional custom sysimage path: nothing -> omitted; otherwise must name an existing file.
+function _resolve_sysimage(sysimage::Union{Nothing,AbstractString})::Union{Nothing,String}
+    sysimage === nothing && return nothing
+    s = strip(String(sysimage))
+    isempty(s) && throw(ArgumentError("sysimage must not be empty"))
+    path = _canonical_path(s)
+    isdir(path) && throw(ArgumentError("sysimage must be a file, not a directory: $(repr(s))"))
+    isfile(path) || throw(ArgumentError("sysimage file not found: $(repr(s))"))
+    return path
+end
+
 # The worker driver is generated once per run. Keeping it in a file avoids all shell quoting
 # and lets the worker read task payloads from per-request TOML files.
 const _WORKER_SCRIPT = raw"""
 # Duplicate the coordinator protocol pipe once at boot and permanently redirect fd 1 to stderr (log file).
+# Never mutate process-global stdio descriptors again, so concurrent task slots cannot race on fd 1.
 const _PROTO = let
     if Sys.isunix()
         proto_fd = ccall(:dup, Cint, (Cint,), Cint(1))
@@ -440,6 +559,29 @@ const _BLAS_PKG = ARGS[2]
 const _BLAS_LIB = ARGS[3]
 const _BLAS_THREADS = parse(Int, ARGS[4])
 const _EXTRA_PKGS = (length(ARGS) >= 6 && !isempty(ARGS[6])) ? String.(split(ARGS[6], ',')) : String[]
+const _SLOTS_PER_WORKER = length(ARGS) >= 7 ? parse(Int, ARGS[7]) : 1
+const _PARENT_PID = length(ARGS) >= 8 ? parse(Int, ARGS[8]) : 0
+
+function _parent_alive()::Bool
+    (_PARENT_PID > 0 && Sys.isunix()) || return true
+    return Int(ccall(:getppid, Cint, ())) == _PARENT_PID
+end
+
+# On Unix, bind worker lifetime on Linux via PR_SET_PDEATHSIG(SIGKILL) and verify getppid()
+# at boot to close the startup race and fail fast if a wrapper julia_exe forked instead of exec'ing.
+if Sys.isunix() && _PARENT_PID > 0
+    if Sys.islinux()
+        rc = ccall(:prctl, Cint, (Cint, Culong...),
+            Cint(1), Culong(9), Culong(0), Culong(0), Culong(0))
+        rc == 0 || println(stderr, "BatchRunner worker $(_WID): prctl(PR_SET_PDEATHSIG) failed (rc=$rc)")
+    end
+    if !_parent_alive()
+        actual_ppid = Int(ccall(:getppid, Cint, ()))
+        println(stderr, "BatchRunner worker $(_WID): parent PID mismatch (expected $(_PARENT_PID), got $(actual_ppid)); ensure julia_exe execs the Julia binary directly")
+        flush(stderr)
+        ccall(:_exit, Cvoid, (Cint,), Cint(1))
+    end
+end
 
 using TOML, Printf, Dates, LinearAlgebra, Logging
 
@@ -639,9 +781,10 @@ catch err
 end
 const GPEC = Main.GeneralizedPerturbedEquilibrium
 const _MALLOC_TRIM_PTR = GPEC.BatchRunner._probe_c_symbol(:malloc_trim)
-const _FULL_GC_THRESHOLD_MIB = GPEC.BatchRunner._FULL_GC_RSS_THRESHOLD_MIB
+const _GC_IN_PROGRESS = Threads.Atomic{Bool}(false)
+const _FULL_GC_THRESHOLD_MIB = GPEC.BatchRunner._FULL_GC_RSS_THRESHOLD_MIB * _SLOTS_PER_WORKER
 
-function _reclaim_between_tasks!()::Float64
+function _do_reclaim!()::Float64
     GC.gc(false)
     GPEC.BatchRunner._malloc_trim(_MALLOC_TRIM_PTR)
     rss = _rss_mib()
@@ -651,6 +794,19 @@ function _reclaim_between_tasks!()::Float64
         rss = _rss_mib()
     end
     return rss
+end
+
+function _reclaim_between_tasks!()::Float64
+    _SLOTS_PER_WORKER <= 1 && return _do_reclaim!()
+    # Non-blocking atomic gate: never hold a mutex across GC pauses or pile up redundant collections.
+    if Threads.atomic_cas!(_GC_IN_PROGRESS, false, true) == false
+        try
+            return _do_reclaim!()
+        finally
+            _GC_IN_PROGRESS[] = false
+        end
+    end
+    return _rss_mib()
 end
 
 try
@@ -666,7 +822,8 @@ catch err
     exit(1)
 end
 
-function _execute_request(run_id::String, task_id::Int, req_path::String, resp_path::String; emit_done::Bool=true)
+function _execute_request(run_id::String, task_id::Int, attempt::Int, req_path::String, resp_path::String; emit_done::Bool=true)
+    _parent_alive() || ccall(:_exit, Cvoid, (Cint,), Cint(1))
     t0 = time()
     ok = true
     errmsg = ""
@@ -675,12 +832,19 @@ function _execute_request(run_id::String, task_id::Int, req_path::String, resp_p
     try
         req = TOML.parsefile(req_path)
         metrics = Logging.with_logger(Logging.ConsoleLogger(stderr)) do
-            _run_task(req)
+            if _SLOTS_PER_WORKER > 1
+                GPEC.Utilities._with_inner_threads(false) do
+                    _run_task(req)
+                end
+            else
+                _run_task(req)
+            end
         end
     catch err
         ok = false
         errmsg = string(typeof(err), ": ", sprint(showerror, err))
     end
+    _parent_alive() || ccall(:_exit, Cvoid, (Cint,), Cint(1))
     wall = time() - t0
     rss = _reclaim_between_tasks!()
     out = Dict{String,Any}(
@@ -691,6 +855,7 @@ function _execute_request(run_id::String, task_id::Int, req_path::String, resp_p
         "worker_id" => _WID,
         "worker_pid" => Int(getpid()),
         "task_id" => task_id,
+        "attempt" => attempt,
         "run_id" => run_id,
         "rss_mib" => rss,
         "metrics" => metrics,
@@ -708,6 +873,7 @@ function _execute_request(run_id::String, task_id::Int, req_path::String, resp_p
                 "worker_id" => _WID,
                 "worker_pid" => Int(getpid()),
                 "task_id" => task_id,
+                "attempt" => attempt,
                 "run_id" => run_id,
                 "rss_mib" => NaN,
                 "metrics" => Dict{String,Any}(),
@@ -721,6 +887,7 @@ function _execute_request(run_id::String, task_id::Int, req_path::String, resp_p
         "type" => "done",
         "worker_id" => _WID,
         "task_id" => task_id,
+        "attempt" => attempt,
         "run_id" => run_id,
     )
     emit_done && _emit_proto(frame)
@@ -735,10 +902,10 @@ function _warmup_worker!()
         resp_p = joinpath(dir, "w_resp.toml")
         open(io -> TOML.print(io, Dict{String,Any}("id" => "w", "deck_dir" => joinpath(dir, "missing"),
             "nn_modes" => Int[], "write_output" => false, "output_dir" => "", "shared_auto_grid" => true)), req_p, "w")
-        _execute_request("warmup", 0, req_p, resp_p; emit_done=false)
+        _execute_request("warmup", 0, 0, req_p, resp_p; emit_done=false)
         TOML.parsefile(resp_p)
         frame = GPEC.BatchRunner._json_encode_obj("token" => _TOKEN, "type" => "done",
-            "worker_id" => _WID, "task_id" => 0, "run_id" => "w")
+            "worker_id" => _WID, "task_id" => 0, "attempt" => 0, "run_id" => "w")
         GPEC.BatchRunner._json_parse_flat_obj(frame)
     end
     return nothing
@@ -751,19 +918,56 @@ _emit_proto(GPEC.BatchRunner._json_encode_obj(
     "type" => "ready",
     "worker_id" => _WID,
     "pid" => Int(getpid()),
+    "slots" => _SLOTS_PER_WORKER,
 ))
 
-while !eof(stdin)
-    line = readline(stdin)
-    isempty(strip(line)) && continue
-    msg = GPEC.BatchRunner._json_parse_flat_obj(line)
-    msg === nothing && continue
-    run_id = string(get(msg, "run_id", ""))
-    task_id = Int(get(msg, "task_id", 0))
-    req_path = string(get(msg, "req_path", ""))
-    resp_path = string(get(msg, "resp_path", ""))
-    (isempty(run_id) || task_id <= 0 || isempty(req_path) || isempty(resp_path)) && continue
-    _execute_request(run_id, task_id, req_path, resp_path)
+if _SLOTS_PER_WORKER <= 1
+    while !eof(stdin)
+        line = readline(stdin)
+        isempty(strip(line)) && continue
+        msg = GPEC.BatchRunner._json_parse_flat_obj(line)
+        msg === nothing && continue
+        run_id = string(get(msg, "run_id", ""))
+        task_id = Int(get(msg, "task_id", 0))
+        attempt = Int(get(msg, "attempt", 0))
+        req_path = string(get(msg, "req_path", ""))
+        resp_path = string(get(msg, "resp_path", ""))
+        (isempty(run_id) || task_id <= 0 || attempt <= 0 || isempty(req_path) || isempty(resp_path)) && continue
+        _execute_request(run_id, task_id, attempt, req_path, resp_path)
+    end
+else
+    slot_tokens = Channel{Int}(_SLOTS_PER_WORKER)
+    for s in 1:_SLOTS_PER_WORKER
+        put!(slot_tokens, s)
+    end
+    active_tasks = Task[]
+    while !eof(stdin)
+        line = readline(stdin)
+        isempty(strip(line)) && continue
+        msg = GPEC.BatchRunner._json_parse_flat_obj(line)
+        msg === nothing && continue
+        run_id = string(get(msg, "run_id", ""))
+        task_id = Int(get(msg, "task_id", 0))
+        attempt = Int(get(msg, "attempt", 0))
+        req_path = string(get(msg, "req_path", ""))
+        resp_path = string(get(msg, "resp_path", ""))
+        (isempty(run_id) || task_id <= 0 || attempt <= 0 || isempty(req_path) || isempty(resp_path)) && continue
+        slot_tok = take!(slot_tokens)
+        filter!(!istaskdone, active_tasks)
+        push!(active_tasks, Threads.@spawn begin
+            try
+                _execute_request(run_id, task_id, attempt, req_path, resp_path)
+            finally
+                put!(slot_tokens, slot_tok)
+            end
+        end)
+    end
+    for t in active_tasks
+        try
+            wait(t)
+        catch
+        end
+    end
 end
 """
 
@@ -860,6 +1064,11 @@ function _stop_worker!(worker::Union{Nothing,_Worker})
         catch
         end
         worker.reaped = true
+        if worker.pgid > 0
+            lock(_LIVE_STATE_LOCK) do
+                delete!(_LIVE_PGIDS, worker.pgid)
+            end
+        end
         try
             close(worker.proc)
         catch
@@ -945,20 +1154,28 @@ function _worker_cmd(
     extra_pkgs::AbstractVector{<:AbstractString},
     heap_size_hint::Union{Nothing,AbstractString},
     script_path::AbstractString,
-    token::String;
+    token::String,
+    slots_per_worker::Int=1,
+    gcthreads::Union{Nothing,AbstractString}=nothing,
+    sysimage::Union{Nothing,AbstractString}=nothing,
+    parent_pid::Int=0;
     julia_flags::AbstractVector{<:AbstractString}=_inherited_julia_flags()
 )::Vector{String}
     cmd = String[julia_exe, "--startup-file=no"]
+    sysimage === nothing || push!(cmd, "--sysimage=$(sysimage)")
     append!(cmd, String.(julia_flags))
     append!(cmd, String["--project=$(project)", "-t", string(threads_per_worker)])
     heap_size_hint === nothing || push!(cmd, "--heap-size-hint=$(heap_size_hint)")
+    gcthreads === nothing || push!(cmd, "--gcthreads=$(gcthreads)")
     append!(
         cmd,
         String[script_path, string(wid),
             blas_pkg === nothing ? "" : String(blas_pkg),
             blas_lib === nothing ? "" : String(blas_lib),
-            string(blas_threads), token, join(String.(extra_pkgs), ",")]
+            string(blas_threads), token, join(String.(extra_pkgs), ","),
+            string(slots_per_worker)]
     )
+    parent_pid > 0 && push!(cmd, string(parent_pid))
     return cmd
 end
 
@@ -994,6 +1211,9 @@ function _start_worker(
     blas_lib::Union{Nothing,AbstractString},
     extra_pkgs::AbstractVector{<:AbstractString},
     heap_size_hint::Union{Nothing,AbstractString},
+    slots_per_worker::Int,
+    gcthreads::Union{Nothing,AbstractString},
+    sysimage::Union{Nothing,AbstractString},
     load_paths::AbstractVector{<:AbstractString},
     script_path::AbstractString,
     ipc_dir::AbstractString,
@@ -1012,7 +1232,8 @@ function _start_worker(
     log_io = open(log_path, "w")
 
     cmd = _worker_cmd(wid, julia_exe, project, threads_per_worker, blas_threads,
-        blas_pkg, blas_lib, extra_pkgs, heap_size_hint, script_path, token)
+        blas_pkg, blas_lib, extra_pkgs, heap_size_hint, script_path, token,
+        slots_per_worker, gcthreads, sysimage, Int(getpid()))
     env = _worker_env(ENV, threads_per_worker, blas_threads, load_paths)
 
     local proc
@@ -1030,7 +1251,12 @@ function _start_worker(
         0
     end
     pgid = Sys.isunix() ? pid : 0
-    channel = Channel{Dict{String,Any}}(256)
+    if pgid > 0
+        lock(_LIVE_STATE_LOCK) do
+            push!(_LIVE_PGIDS, pgid)
+        end
+    end
+    channel = Channel{Dict{String,Any}}(max(256, 8 * slots_per_worker))
     reader = @async _read_worker_lines(proc, token, channel)
     worker = _Worker(wid, gen, pid, pgid, false, ReentrantLock(), proc, channel, reader, String(log_path), log_io)
     if !register_worker!(worker)
@@ -1071,27 +1297,37 @@ function _failure(task::BatchTask, worker_id::Int, elapsed::Float64, message::Ab
         Dict{String,Any}(), String(message))
 end
 
+# Match a JSONL reply strictly by (worker_id, task_id, attempt, run_id) to reject stale ABA frames.
+function _match_reply(msg::Dict{String,Any}, wid::Int, in_flight::Dict{String,_InFlightEntry})::Union{Nothing,_InFlightEntry}
+    get(msg, "type", "") == "done" || return nothing
+    get(msg, "worker_id", -1) == wid || return nothing
+    run_id = string(get(msg, "run_id", ""))
+    entry = get(in_flight, run_id, nothing)
+    entry === nothing && return nothing
+    get(msg, "task_id", -1) == entry.task_idx || return nothing
+    get(msg, "attempt", -1) == entry.attempt || return nothing
+    return entry
+end
+
 function _parse_task_response(
-    resp_path::AbstractString,
-    run_id::String,
-    task_idx::Int,
+    entry::_InFlightEntry,
     task::BatchTask,
     wid::Int,
     wpid::Int,
-    wlog::String,
-    start_time::Float64
+    wlog::String
 )::BatchTaskResult
-    elapsed = time() - start_time
-    if !isfile(resp_path)
+    elapsed = time() - entry.start_time
+    if !isfile(entry.resp_path)
         return _failure(task, wid, elapsed,
             _format_worker_error("worker returned no response file for task '$(task.id)'", wlog);
             worker_pid=wpid)
     end
     try
-        response = TOML.parsefile(resp_path)
+        response = TOML.parsefile(entry.resp_path)
         if Int(get(response, "worker_id", -1)) != wid ||
-           Int(get(response, "task_id", -1)) != task_idx ||
-           String(get(response, "run_id", "")) != run_id
+           Int(get(response, "task_id", -1)) != entry.task_idx ||
+           Int(get(response, "attempt", -1)) != entry.attempt ||
+           String(get(response, "run_id", "")) != entry.run_id
             return _failure(task, wid, elapsed,
                 _format_worker_error("worker response identity mismatch for task '$(task.id)'", wlog);
                 worker_pid=wpid)
@@ -1119,44 +1355,60 @@ function _parse_task_response(
 end
 
 """
-    run_batch(tasks; nworkers=..., threads_per_worker=1, ...) -> Vector{BatchTaskResult}
+    run_batch(tasks; nworkers=..., threads_per_worker=1, slots_per_worker=1, ...) -> Vector{BatchTaskResult}
 
 Run `tasks` through a pool of persistent worker processes and return the results in the same
 order as `tasks`.
 
 Each worker is launched with `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`,
-`MKL_NUM_THREADS` and `BLIS_NUM_THREADS` set to `blas_threads`, with `-t threads_per_worker`,
-and with default glibc allocator bounds (`MALLOC_MMAP_THRESHOLD_=131072` and
-`MALLOC_ARENA_MAX=2`, preserving any caller environment overrides). `heap_size_hint` sets
-Julia's `--heap-size-hint` flag on each worker: `nothing` (the default) passes `"1.5G"`, a
-non-empty size string overrides it, and `""`, `"none"`, or `:none` omits the flag. When more
-than one worker is active, tasks are dispatched in static longest-processing-time (LPT) order
-with deterministic index tie-breaking while results are always returned in the original input
-order; a single active worker runs strictly FIFO.
+`MKL_NUM_THREADS` and `BLIS_NUM_THREADS` set to `blas_threads`, with `-t max(threads_per_worker, slots_per_worker)` when `slots_per_worker > 1` (otherwise `-t threads_per_worker`), and with default glibc allocator bounds (`MALLOC_MMAP_THRESHOLD_=131072`
+and `MALLOC_ARENA_MAX=2`, preserving any caller environment overrides). When `slots_per_worker
 
-`task_timeout_s` bounds one task and `worker_startup_timeout_s` bounds loading GPEC. When a
-task times out or its worker crashes, the coordinator marks only that task failed and replaces
-the worker for remaining tasks. All children are killed and reaped before the function returns.
+> 1`, each worker runs up to `slots_per_worker`tasks concurrently on separate Julia threads with intra-solve`@threads` loops disabled (`Utilities._with_inner_threads(false)`) to prevent
+> nested oversubscription.
+
+`heap_size_hint` sets Julia's `--heap-size-hint` flag on each worker: `nothing` (the default)
+scales linearly as `1.5G * slots_per_worker`, a non-empty size string overrides it, and `""`,
+`"none"`, or `:none` omits the flag. `gcthreads` sets `--gcthreads`: `nothing` defaults to
+`"\$(min(2, slots_per_worker)),1"` when `slots_per_worker > 1` and omits the flag for a single
+slot; `""`, `"none"`, or `:none` omits the flag. When more than one concurrent slot is active,
+tasks are dispatched in static longest-processing-time (LPT) order with deterministic index
+tie-breaking while results are always returned in the original input order; a single active
+worker with one slot runs strictly FIFO. `task_timeout_s` bounds one task,
+`worker_startup_timeout_s` bounds loading GPEC. When a slot times out, the coordinator
+SIGKILLs its worker, marks only the timed-out task failed, and re-queues innocent in-flight
+sibling tasks onto a fresh or idle worker (bounded retries). All children (including any still
+starting up) are killed and reaped before the function returns.
 
 `blas_pkg` (for example `"AOCL"` or `"MKL"`) is loaded before GPEC in each worker and
 verified with `Utilities.verify_blas_abi`; `blas_lib` is forwarded via
 `Utilities.configure_blas!`. Pass at most one of the two. On Zen 5, `blas_pkg="AOCL"` speeds
 up ideal/Riccati/Vacuum sweeps, whereas `AOCL` `libFLAME` regresses Galerkin banded Cholesky
 (`zpbtrf`) by ~29%; keep OpenBLAS or use `Utilities.configure_hybrid_blas!` for Galerkin
-workloads. `extra_pkgs` names optional packages (for example `["IMASdd"]`) to load inside
-each worker after GPEC. `load_paths` are inserted into `JULIA_LOAD_PATH` before `@stdlib`,
-preserving `@`, `@v#.#` and any inherited entries, so optional packages can live in an
-external environment.
+workloads. `sysimage` forwards `--sysimage=<path>` to each worker process (validated up front
+as an existing file and canonicalized), cutting worker startup time and per-worker private
+dirty memory when using a custom sysimage built with `PackageCompiler`. `extra_pkgs`
+names optional packages (for example `["IMASdd"]`) to load inside each worker after GPEC.
+`load_paths` are inserted into `JULIA_LOAD_PATH` before `@stdlib`, preserving `@`, `@v#.#`
+and any inherited entries, so optional packages can live in an external environment.
+`julia_exe` selects the Julia executable spawned for each worker; on Unix it must `exec` the
+Julia binary directly (rather than forking a child) because workers verify their parent PID
+against the coordinator to avoid orphans. On Linux, workers also arm
+`PR_SET_PDEATHSIG(SIGKILL)` and the coordinator registers an `atexit` process-group reaper so
+`SIGKILL` or `SIGTERM` of the coordinator does not leave orphaned worker processes behind.
 """
 function run_batch(
     tasks::AbstractVector{BatchTask};
     nworkers::Union{Nothing,Int}=nothing,
     threads_per_worker::Int=1,
+    slots_per_worker::Int=1,
     blas_threads::Int=1,
     blas_pkg::Union{Nothing,AbstractString}=nothing,
     blas_lib::Union{Nothing,AbstractString}=nothing,
     extra_pkgs::AbstractVector{<:AbstractString}=String[],
     heap_size_hint::Union{Nothing,Symbol,AbstractString}=nothing,
+    gcthreads::Union{Nothing,Symbol,AbstractString}=nothing,
+    sysimage::Union{Nothing,AbstractString}=nothing,
     project::AbstractString=Base.active_project(),
     load_paths::AbstractVector{<:AbstractString}=String[],
     task_timeout_s::Real=600.0,
@@ -1165,8 +1417,13 @@ function run_batch(
     julia_exe::AbstractString=joinpath(Sys.BINDIR, "julia")
 )::Vector{BatchTaskResult}
     isempty(tasks) && return BatchTaskResult[]
+    _ensure_atexit_reaper!()
 
-    nworkers_eff = nworkers === nothing ? max(1, min(length(tasks), Sys.CPU_THREADS ÷ 2)) : nworkers
+    slots_per_worker >= 1 ||
+        throw(ArgumentError("slots_per_worker must be >= 1, got $slots_per_worker"))
+    nworkers_eff = nworkers === nothing ?
+                   max(1, min(length(tasks), max(1, (Sys.CPU_THREADS ÷ 2) ÷ slots_per_worker))) :
+                   nworkers
     nworkers_eff >= 1 || throw(ArgumentError("nworkers must be >= 1, got $nworkers_eff"))
     threads_per_worker >= 1 ||
         throw(ArgumentError("threads_per_worker must be >= 1, got $threads_per_worker"))
@@ -1184,7 +1441,10 @@ function run_batch(
         occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", pkg) ||
             throw(ArgumentError("extra_pkgs entries must be Julia identifiers, got $(repr(pkg))"))
     end
-    resolved_heap_hint = _resolve_heap_size_hint(heap_size_hint)
+    effective_threads = slots_per_worker > 1 ? max(threads_per_worker, slots_per_worker) : threads_per_worker
+    resolved_heap_hint = _resolve_heap_size_hint(heap_size_hint, slots_per_worker)
+    resolved_gcthreads = _resolve_gcthreads(gcthreads, slots_per_worker)
+    resolved_sysimage = _resolve_sysimage(sysimage)
 
     seen_ids = Set{String}()
     seen_outputs = Set{String}()
@@ -1212,8 +1472,12 @@ function run_batch(
     end
 
     n_active = min(nworkers_eff, length(tasks))
-    task_order = _schedule_order(tasks, n_active)
+    total_slots = min(n_active * slots_per_worker, length(tasks))
+    task_order = _schedule_order(tasks, total_slots)
     ipc_dir = mktempdir(; cleanup=false)
+    lock(_LIVE_STATE_LOCK) do
+        push!(_LIVE_IPC_DIRS, ipc_dir)
+    end
     script_path = joinpath(ipc_dir, "worker.jl")
     open(script_path, "w") do io
         write(io, _WORKER_SCRIPT)
@@ -1221,7 +1485,14 @@ function run_batch(
 
     results = Vector{Union{Nothing,BatchTaskResult}}(nothing, length(tasks))
     state_lock = ReentrantLock()
+    work_cond = Threads.Condition(state_lock)
     pending = copy(task_order)
+    attempts = zeros(Int, length(tasks))
+    sibling_retries = zeros(Int, length(tasks))
+    solo_retry = fill(false, length(tasks))
+    max_sibling_retries = max(3, slots_per_worker)
+    remaining_unfinished = Ref(length(tasks))
+    active_loops = Ref(n_active)
     next_seq = Ref(0)
     worker_gens = zeros(Int, n_active)
     workers = _Worker[]
@@ -1234,17 +1505,45 @@ function run_batch(
         end
     end
 
-    function take_next_task!()
+    function try_take_task!(worker_empty::Bool, worker_has_solo::Bool)
         return lock(state_lock) do
-            shutdown[] && return nothing
+            (shutdown[] || _EXITING[]) && return nothing
+            worker_has_solo && return nothing
             isempty(pending) && return nothing
-            return popfirst!(pending)
+            for k in eachindex(pending)
+                idx = pending[k]
+                if !solo_retry[idx] || worker_empty
+                    deleteat!(pending, k)
+                    attempts[idx] += 1
+                    return (idx, attempts[idx], solo_retry[idx])
+                end
+            end
+            return nothing
         end
+    end
+
+    function record_terminal!(idx::Int, res::BatchTaskResult)
+        lock(state_lock) do
+            if results[idx] === nothing
+                results[idx] = res
+                solo_retry[idx] = false
+                remaining_unfinished[] -= 1
+                notify(work_cond; all=true)
+            end
+        end
+        return nothing
+    end
+
+    function requeue_task_unlocked!(idx::Int)
+        if results[idx] === nothing && !(idx in pending)
+            pushfirst!(pending, idx)
+        end
+        return nothing
     end
 
     function register_worker!(w::_Worker)
         return lock(state_lock) do
-            shutdown[] && return false
+            (shutdown[] || _EXITING[]) && return false
             push!(workers, w)
             return true
         end
@@ -1259,16 +1558,17 @@ function run_batch(
 
     function spawn_worker(wid::Int)
         gen = lock(state_lock) do
-            shutdown[] && return 0
+            (shutdown[] || _EXITING[]) && return 0
             worker_gens[wid] += 1
             return worker_gens[wid]
         end
         gen == 0 && return nothing
         token = "__GPEC_BATCH_MSG_$(getpid())_$(wid)_$(gen)_$(time_ns())__"
         return try
-            _start_worker(wid, gen, julia_exe, project, threads_per_worker, blas_threads,
-                blas_pkg, blas_lib, extra_pkgs, resolved_heap_hint, load_paths, script_path,
-                ipc_dir, log_dir, token, worker_startup_timeout_s, register_worker!,
+            _start_worker(wid, gen, julia_exe, project, effective_threads, blas_threads,
+                blas_pkg, blas_lib, extra_pkgs, resolved_heap_hint, slots_per_worker,
+                resolved_gcthreads, resolved_sysimage, load_paths, script_path, ipc_dir,
+                log_dir, token, worker_startup_timeout_s, register_worker!,
                 unregister_worker!)
         catch err
             err isa InterruptException && rethrow()
@@ -1285,142 +1585,283 @@ function run_batch(
 
     function worker_loop(wid::Int)
         worker = nothing
+        in_flight = Dict{String,_InFlightEntry}()
+        has_solo = false
+        # A claim stays owned until dispatch registration, requeue, or terminal failure.
         claimed_idx = nothing
+
+        function consume_message!(msg::Dict{String,Any}, w::_Worker)
+            entry = _match_reply(msg, wid, in_flight)
+            entry === nothing && return false
+            res = _parse_task_response(entry, tasks[entry.task_idx], wid, w.pid, w.log_path)
+            record_terminal!(entry.task_idx, res)
+            delete!(in_flight, entry.run_id)
+            isempty(in_flight) && (has_solo = false)
+            return true
+        end
+
+        function drain_ready!(w::_Worker)
+            drained = false
+            while isready(w.channel)
+                msg = take!(w.channel)
+                drained |= consume_message!(msg, w)
+            end
+            return drained
+        end
+
+        function handle_worker_crash!(w::_Worker)
+            drain_ready!(w)
+            if isopen(w.channel)
+                # When stdin write failed before the reader saw EOF, close stdin and briefly
+                # await reader EOF so already-buffered frames from finished siblings are drained.
+                try
+                    close(w.proc.in)
+                catch
+                end
+                Base.timedwait(() -> isready(w.channel) || !isopen(w.channel), 0.25; pollint=0.005)
+                drain_ready!(w)
+            end
+            wpid = w.pid
+            wlog = w.log_path
+            drop_worker(w)
+            worker = nothing
+            drain_ready!(w)
+            if !isempty(in_flight)
+                ambiguous = length(in_flight) > 1
+                now_t = time()
+                lock(state_lock) do
+                    for entry in values(in_flight)
+                        results[entry.task_idx] === nothing || continue
+                        if ambiguous && !solo_retry[entry.task_idx]
+                            solo_retry[entry.task_idx] = true
+                            requeue_task_unlocked!(entry.task_idx)
+                        else
+                            msg = _format_worker_error(
+                                "worker exited before completing task '$(tasks[entry.task_idx].id)'", wlog)
+                            results[entry.task_idx] = _failure(tasks[entry.task_idx], wid,
+                                now_t - entry.start_time, msg; worker_pid=wpid)
+                            solo_retry[entry.task_idx] = false
+                            remaining_unfinished[] -= 1
+                        end
+                    end
+                    notify(work_cond; all=true)
+                end
+                empty!(in_flight)
+                has_solo = false
+            end
+            return nothing
+        end
+
         try
             while true
-                idx = take_next_task!()
-                idx === nothing && break
-                claimed_idx = idx
+                lock(state_lock) do
+                    shutdown[] || _EXITING[]
+                end && break
+                # Fill free slots on this worker up to slots_per_worker (or 1 for a solo_retry task).
+                while length(in_flight) < slots_per_worker && !has_solo
+                    claimed = try_take_task!(isempty(in_flight), has_solo)
+                    claimed === nothing && break
+                    idx, att, is_solo = claimed
+                    claimed_idx = idx
 
-                if worker !== nothing && !isopen(worker.channel)
-                    drop_worker(worker)
-                    worker = nothing
-                end
+                    if worker !== nothing && !isopen(worker.channel) && isempty(in_flight)
+                        drop_worker(worker)
+                        worker = nothing
+                    end
 
-                if worker === nothing
-                    started = spawn_worker(wid)
-                    if started === nothing
+                    if worker === nothing
+                        started = spawn_worker(wid)
+                        if started === nothing
+                            lock(state_lock) do
+                                requeue_task_unlocked!(idx)
+                                notify(work_cond; all=true)
+                            end
+                            claimed_idx = nothing
+                            return nothing
+                        end
+                        if started isa Exception
+                            record_terminal!(idx, _failure(tasks[idx], wid, 0.0,
+                                "worker startup failed: " * sprint(showerror, started)))
+                            claimed_idx = nothing
+                            # Other workers may still finish the remaining tasks; give up this loop.
+                            return nothing
+                        end
+                        worker = started
+                    end
+
+                    seq = take_seq()
+                    run_id = "w$(wid)_g$(worker.gen)_t$(idx)_a$(att)_s$(seq)"
+                    req_path = joinpath(ipc_dir, "req_$(run_id).toml")
+                    resp_path = joinpath(ipc_dir, "resp_$(run_id).toml")
+                    start_t = time()
+                    req_line = try
+                        _write_request(req_path, tasks[idx], resolved_output_dirs[idx])
+                        _json_encode_obj(
+                            "run_id" => run_id,
+                            "worker_id" => wid,
+                            "task_id" => idx,
+                            "attempt" => att,
+                            "req_path" => req_path,
+                            "resp_path" => resp_path
+                        )
+                    catch err
+                        err isa InterruptException && rethrow()
+                        record_terminal!(
+                            idx,
+                            _failure(tasks[idx], wid, time() - start_t,
+                                "failed to prepare worker request for task '$(tasks[idx].id)': " * sprint(showerror, err);
+                                worker_pid=worker.pid)
+                        )
+                        claimed_idx = nothing
+                        continue
+                    end
+                    write_ok = true
+                    try
+                        write(worker.proc, req_line, '\n')
+                        flush(worker.proc)
+                    catch err
+                        err isa InterruptException && rethrow()
+                        write_ok = false
+                    end
+                    if write_ok
+                        in_flight[run_id] = _InFlightEntry(
+                            run_id, idx, att, req_path, resp_path, start_t, start_t + Float64(task_timeout_s)
+                        )
+                        claimed_idx = nothing
+                        is_solo && (has_solo = true)
+                    else
+                        # Dispatch never reached the worker: re-queue idx (bounded) and resolve prior in-flight tasks.
+                        w_dead = worker::_Worker
+                        wpid = w_dead.pid
+                        wlog = w_dead.log_path
+                        handle_worker_crash!(w_dead)
                         lock(state_lock) do
-                            results[idx] === nothing && pushfirst!(pending, idx)
+                            if results[idx] === nothing
+                                if sibling_retries[idx] < max_sibling_retries
+                                    sibling_retries[idx] += 1
+                                    requeue_task_unlocked!(idx)
+                                else
+                                    msg = _format_worker_error(
+                                        "worker stdin closed before dispatching task '$(tasks[idx].id)'", wlog)
+                                    results[idx] = _failure(tasks[idx], wid, 0.0, msg; worker_pid=wpid)
+                                    solo_retry[idx] = false
+                                    remaining_unfinished[] -= 1
+                                end
+                            end
+                            notify(work_cond; all=true)
                         end
                         claimed_idx = nothing
-                        return nothing
+                        break
                     end
-                    if started isa Exception
-                        results[idx] = _failure(tasks[idx], wid, 0.0,
-                            "worker startup failed: " * sprint(showerror, started))
-                        claimed_idx = nothing
-                        return nothing
-                    end
-                    worker = started
                 end
 
+                # No active tasks on this worker: wait for re-queued work or pool completion.
+                if isempty(in_flight)
+                    should_exit = lock(state_lock) do
+                        while true
+                            (shutdown[] || _EXITING[] || remaining_unfinished[] <= 0) && return true
+                            !isempty(pending) && return false
+                            wait(work_cond)
+                        end
+                    end
+                    should_exit && break
+                    continue
+                end
+
+                # Wait for either a reply, the earliest in-flight deadline, or worker channel closure.
                 w = worker::_Worker
-                seq = take_seq()
-                run_id = "w$(wid)_g$(w.gen)_t$(idx)_s$(seq)"
-                req_path = joinpath(ipc_dir, "req_$(run_id).toml")
-                resp_path = joinpath(ipc_dir, "resp_$(run_id).toml")
-                start_t = time()
+                drain_ready!(w)
+                isempty(in_flight) && continue
 
-                req_line = try
-                    _write_request(req_path, tasks[idx], resolved_output_dirs[idx])
-                    _json_encode_obj(
-                        "run_id" => run_id,
-                        "worker_id" => wid,
-                        "task_id" => idx,
-                        "req_path" => req_path,
-                        "resp_path" => resp_path
-                    )
-                catch err
-                    err isa InterruptException && rethrow()
-                    results[idx] = _failure(tasks[idx], wid, time() - start_t,
-                        "failed to prepare worker request for task '$(tasks[idx].id)': " * sprint(showerror, err);
-                        worker_pid=w.pid)
-                    claimed_idx = nothing
-                    continue
+                min_deadline = minimum(e.deadline for e in values(in_flight))
+                wait_s = max(0.0, min_deadline - time())
+                if wait_s > 0.0 && !isready(w.channel) && isopen(w.channel)
+                    Base.timedwait(() -> isready(w.channel) || !isopen(w.channel) || lock(() -> shutdown[], state_lock), wait_s; pollint=0.01)
                 end
 
-                write_ok = true
-                try
-                    write(w.proc, req_line, '\n')
-                    flush(w.proc)
-                catch err
-                    err isa InterruptException && rethrow()
-                    write_ok = false
-                end
-                if !write_ok
+                lock(() -> shutdown[], state_lock) && break
+
+                # Always drain buffered replies before evaluating timeouts or worker exit.
+                drain_ready!(w)
+                isempty(in_flight) && continue
+
+                now_t = time()
+                expired = _InFlightEntry[e for e in values(in_flight) if now_t >= e.deadline]
+                if !isempty(expired)
                     wpid = w.pid
                     wlog = w.log_path
                     drop_worker(w)
                     worker = nothing
-                    results[idx] = _failure(tasks[idx], wid, time() - start_t,
-                        _format_worker_error("worker stdin closed before dispatching task '$(tasks[idx].id)'", wlog);
-                        worker_pid=wpid)
-                    claimed_idx = nothing
-                    continue
-                end
-
-                deadline = start_t + Float64(task_timeout_s)
-                matched = false
-                while true
-                    while isready(w.channel)
-                        msg = take!(w.channel)
-                        if get(msg, "type", "") == "done" &&
-                           get(msg, "worker_id", -1) == wid &&
-                           get(msg, "task_id", -1) == idx &&
-                           string(get(msg, "run_id", "")) == run_id
-                            matched = true
-                            break
+                    expired_ids = Set{String}(e.run_id for e in expired)
+                    innocent = _InFlightEntry[e for e in values(in_flight) if !(e.run_id in expired_ids)]
+                    lock(state_lock) do
+                        for e in expired
+                            results[e.task_idx] === nothing || continue
+                            msg = _format_worker_error(
+                                "timed out after $(task_timeout_s) s waiting for '$(tasks[e.task_idx].id)'", wlog)
+                            results[e.task_idx] = _failure(tasks[e.task_idx], wid,
+                                now_t - e.start_time, msg; worker_pid=wpid)
+                            solo_retry[e.task_idx] = false
+                            remaining_unfinished[] -= 1
                         end
+                        for e in innocent
+                            results[e.task_idx] === nothing || continue
+                            if sibling_retries[e.task_idx] < max_sibling_retries
+                                sibling_retries[e.task_idx] += 1
+                                requeue_task_unlocked!(e.task_idx)
+                            else
+                                msg = _format_worker_error(
+                                    "task '$(tasks[e.task_idx].id)' exceeded sibling retry limit ($(max_sibling_retries)) after worker timeout reset",
+                                    wlog)
+                                results[e.task_idx] = _failure(tasks[e.task_idx], wid,
+                                    now_t - e.start_time, msg; worker_pid=wpid)
+                                solo_retry[e.task_idx] = false
+                                remaining_unfinished[] -= 1
+                            end
+                        end
+                        notify(work_cond; all=true)
                     end
-                    matched && break
-                    !isopen(w.channel) && break
-                    remaining = deadline - time()
-                    remaining <= 0 && break
-                    Base.timedwait(() -> isready(w.channel) || !isopen(w.channel) || lock(() -> shutdown[], state_lock), remaining; pollint=0.01)
-                    lock(() -> shutdown[], state_lock) && break
+                    empty!(in_flight)
+                    has_solo = false
+                    continue
                 end
 
-                if matched
-                    results[idx] = _parse_task_response(resp_path, run_id, idx, tasks[idx], wid, w.pid, w.log_path, start_t)
-                elseif time() >= deadline
-                    wpid = w.pid
-                    wlog = w.log_path
-                    drop_worker(w)
-                    worker = nothing
-                    results[idx] = _failure(tasks[idx], wid, time() - start_t,
-                        _format_worker_error("timed out after $(task_timeout_s) s waiting for '$(tasks[idx].id)'", wlog);
-                        worker_pid=wpid)
-                elseif !isopen(w.channel)
-                    wpid = w.pid
-                    wlog = w.log_path
-                    drop_worker(w)
-                    worker = nothing
-                    results[idx] = _failure(tasks[idx], wid, time() - start_t,
-                        _format_worker_error("worker exited before completing task '$(tasks[idx].id)'", wlog);
-                        worker_pid=wpid)
-                else
-                    results[idx] = _failure(tasks[idx], wid, time() - start_t,
-                        "worker loop $(wid) interrupted before completing task '$(tasks[idx].id)'";
-                        worker_pid=w.pid)
+                if !isopen(w.channel)
+                    handle_worker_crash!(w)
                 end
-                claimed_idx = nothing
             end
         catch
             lock(state_lock) do
                 shutdown[] = true
+                notify(work_cond; all=true)
             end
             rethrow()
         finally
             wpid = worker === nothing ? 0 : worker.pid
-            if claimed_idx !== nothing && results[claimed_idx] === nothing
+            wlog = worker === nothing ? "" : worker.log_path
+            if claimed_idx !== nothing
                 idx = claimed_idx::Int
-                results[idx] = _failure(tasks[idx], wid, 0.0,
-                    "worker loop $(wid) terminated unexpectedly while handling task '$(tasks[idx].id)'";
-                    worker_pid=wpid)
+                record_terminal!(idx, _failure(tasks[idx], wid, 0.0,
+                    "worker loop $(wid) terminated unexpectedly while dispatching task '$(tasks[idx].id)'";
+                    worker_pid=wpid))
             end
             drop_worker(worker)
             worker = nothing
+            if !isempty(in_flight)
+                now_t = time()
+                for entry in values(in_flight)
+                    msg = _format_worker_error(
+                        "worker loop $(wid) terminated unexpectedly while running task '$(tasks[entry.task_idx].id)'",
+                        wlog)
+                    record_terminal!(entry.task_idx, _failure(tasks[entry.task_idx], wid,
+                        now_t - entry.start_time, msg; worker_pid=wpid))
+                end
+                empty!(in_flight)
+            end
+            lock(state_lock) do
+                active_loops[] -= 1
+                notify(work_cond; all=true)
+            end
         end
         return nothing
     end
@@ -1444,6 +1885,7 @@ function run_batch(
     finally
         to_stop = lock(state_lock) do
             shutdown[] = true
+            notify(work_cond; all=true)
             w = copy(workers)
             empty!(workers)
             return w
@@ -1472,6 +1914,9 @@ function run_batch(
             end
         end
         rm(ipc_dir; recursive=true, force=true)
+        lock(_LIVE_STATE_LOCK) do
+            delete!(_LIVE_IPC_DIRS, ipc_dir)
+        end
     end
 end
 
