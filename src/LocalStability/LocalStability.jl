@@ -19,4 +19,6 @@ export compute_ballooning_stability!, ballooning_alpha_boundary, ballooning_alph
 
 include("Output.jl")
 
+__init__() = reset_caches!()
+
 end
