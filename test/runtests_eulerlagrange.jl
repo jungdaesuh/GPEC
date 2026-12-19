@@ -1,8 +1,8 @@
 using TOML
 using LinearAlgebra
+using Random
 
 # TODO: this helper may belong in a shared test-utilities file rather than here.
-# TODO: come up with a Gaussian reduction test that doesn't rely on external data.
 
 function load_u_matrix(filename)
     lines = readlines(filename)
@@ -200,6 +200,177 @@ end
         # Empty derivative stores must be skipped, not indexed into
         @test isempty(odet.du_store)
         @test isempty(odet.xi_s_store)
+    end
+
+    @testset "transform_u! follows the pivot order through cancellation" begin
+        F = GeneralizedPerturbedEquilibrium.ForceFreeStates
+        intr = F.ForceFreeStatesInternal(; mpert=3, numpert_total=3)
+        for (pivot, target) in ((3, 2), (2, 3))
+            odet = F.OdeState(3, 1, 1, 1)
+            odet.ifix = odet.step = odet.fixstep[1] = 1
+            odet.index[:, 1] .= (1, pivot, target)
+            odet.fixfac[1, target, 1] = -1 - im
+            odet.fixfac[1, pivot, 1] = (1 + eps()) * (1 + im)
+            odet.fixfac[pivot, target, 1] = 1 - eps()
+            odet.u_store[:, :, 1, 1] .= I(3)
+            F.transform_u!(odet, intr)
+            # A later pivot fuses the product with the existing entry. An earlier
+            # pivot rounds the product before adding the diagonal contribution.
+            residual = target < pivot ? -eps()^2 : 0.0
+            @test odet.u_store[1, target, 1, 1] == complex(residual, residual)
+        end
+    end
+
+    @testset "transform_u! matches the historical full-GEMM transform" begin
+        F = GeneralizedPerturbedEquilibrium.ForceFreeStates
+        rng_t = Random.MersenneTwister(20261213)
+        Nt = 22
+        intr_t = F.ForceFreeStatesInternal(; mpert=Nt, numpert_total=Nt)
+        odet = F.OdeState(Nt, 12, 6, 4)
+        odet.ifix = 3
+        odet.step = 9
+        odet.fixstep[1:3] = [2, 5, 9]
+        odet.sing_flag[1:3] = [false, true, false]
+        odet.zeroed_idx[1], odet.zeroed_idx[2], odet.zeroed_idx[3] = Int[], [7], Int[]
+        for ifix in 1:3
+            odet.index[:, ifix] = randperm(rng_t, Nt)
+            odet.fixfac[:, :, ifix] = randn(rng_t, ComplexF64, Nt, Nt)
+            for i in 1:Nt
+                odet.fixfac[i, i, ifix] = 1 + 0im
+            end
+        end
+        odet.u_store .= randn(rng_t, ComplexF64, size(odet.u_store))
+        odet.du_store = randn(rng_t, ComplexF64, Nt, Nt, odet.step)
+        odet.xi_s_store = randn(rng_t, ComplexF64, Nt, Nt, odet.step)
+
+        ref = deepcopy(odet)
+        function ref_transform!(odet)
+            gauss = Matrix{ComplexF64}(undef, Nt, Nt)
+            buf = Matrix{ComplexF64}(undef, Nt, Nt)
+            temp = Matrix{ComplexF64}(undef, Nt, Nt)
+            gauss_store = Array{ComplexF64,3}(undef, Nt, Nt, odet.ifix)
+            transforms = Array{ComplexF64,3}(undef, Nt, Nt, odet.ifix + 1)
+            mask = trues(Nt)
+            for ifix in 1:odet.ifix
+                gauss .= 0
+                for i in 1:Nt
+                    gauss[i, i] = 1
+                end
+                mask .= true
+                for isol in 1:Nt
+                    ksol = odet.index[isol, ifix]
+                    mask[ksol] = false
+                    temp .= 0
+                    for i in 1:Nt
+                        temp[i, i] = 1
+                    end
+                    for jsol in 1:Nt
+                        mask[jsol] && (temp[ksol, jsol] = odet.fixfac[ksol, jsol, ifix])
+                    end
+                    mul!(buf, gauss, temp)
+                    copyto!(gauss, buf)
+                end
+                if odet.sing_flag[ifix]
+                    for zeroed_idx in odet.zeroed_idx[ifix]
+                        @views gauss[:, odet.index[zeroed_idx, ifix]] .= 0
+                    end
+                end
+                gauss_store[:, :, ifix] .= gauss
+            end
+            transforms[:, :, end] .= 0
+            for i in 1:Nt
+                transforms[i, i, end] = 1
+            end
+            for ifix in odet.ifix:-1:1
+                mul!(view(transforms, :, :, ifix), view(gauss_store, :, :, ifix),
+                    view(transforms, :, :, ifix + 1))
+            end
+            for ifix in 1:odet.ifix
+                jfix = ifix == 1 ? 1 : odet.fixstep[ifix-1] + 1
+                kfix = odet.fixstep[ifix]
+                for istep in jfix:kfix
+                    T = view(transforms, :, :, ifix)
+                    mul!(buf, @view(odet.u_store[:, :, 1, istep]), T)
+                    @views odet.u_store[:, :, 1, istep] .= buf
+                    mul!(buf, @view(odet.u_store[:, :, 2, istep]), T)
+                    @views odet.u_store[:, :, 2, istep] .= buf
+                    mul!(buf, @view(odet.du_store[:, :, istep]), T)
+                    @views odet.du_store[:, :, istep] .= buf
+                    mul!(buf, @view(odet.xi_s_store[:, :, istep]), T)
+                    @views odet.xi_s_store[:, :, istep] .= buf
+                end
+            end
+            return nothing
+        end
+        ref_transform!(ref)
+        F.transform_u!(odet, intr_t)
+        @test odet.u_store == ref.u_store
+        @test odet.du_store == ref.du_store
+        @test odet.xi_s_store == ref.xi_s_store
+
+        # Also check larger N (Nt = 64) to verify agreement beyond typical single-n mode counts.
+        let Nt64 = 64, rng64 = Random.MersenneTwister(20261214)
+            intr64 = F.ForceFreeStatesInternal(; mpert=Nt64, numpert_total=Nt64)
+            od64 = F.OdeState(Nt64, 4, 2, 2)
+            od64.ifix = 2
+            od64.step = 4
+            od64.fixstep[1:2] = [2, 4]
+            od64.sing_flag[1:2] = [false, false]
+            od64.zeroed_idx[1], od64.zeroed_idx[2] = Int[], Int[]
+            for ifix in 1:2
+                od64.index[:, ifix] = randperm(rng64, Nt64)
+                od64.fixfac[:, :, ifix] = 0.05 .* randn(rng64, ComplexF64, Nt64, Nt64)
+                for i in 1:Nt64
+                    od64.fixfac[i, i, ifix] = 1 + 0im
+                end
+            end
+            od64.u_store .= randn(rng64, ComplexF64, size(od64.u_store))
+            ref64 = deepcopy(od64)
+            # Full-GEMM reference on Nt64
+            gauss = Matrix{ComplexF64}(undef, Nt64, Nt64)
+            buf = Matrix{ComplexF64}(undef, Nt64, Nt64)
+            temp = Matrix{ComplexF64}(undef, Nt64, Nt64)
+            gstore = Array{ComplexF64,3}(undef, Nt64, Nt64, 2)
+            tstore = Array{ComplexF64,3}(undef, Nt64, Nt64, 3)
+            mask = trues(Nt64)
+            for ifix in 1:2
+                gauss .= 0
+                for i in 1:Nt64
+                    gauss[i, i] = 1
+                end
+                mask .= true
+                for isol in 1:Nt64
+                    ksol = ref64.index[isol, ifix]
+                    mask[ksol] = false
+                    temp .= 0
+                    for i in 1:Nt64
+                        temp[i, i] = 1
+                    end
+                    for jsol in 1:Nt64
+                        mask[jsol] && (temp[ksol, jsol] = ref64.fixfac[ksol, jsol, ifix])
+                    end
+                    mul!(buf, gauss, temp)
+                    copyto!(gauss, buf)
+                end
+                gstore[:, :, ifix] .= gauss
+            end
+            tstore[:, :, 3] .= 0
+            for i in 1:Nt64
+                tstore[i, i, 3] = 1
+            end
+            for ifix in 2:-1:1
+                mul!(view(tstore, :, :, ifix), view(gstore, :, :, ifix), view(tstore, :, :, ifix + 1))
+            end
+            for ifix in 1:2
+                jfix = ifix == 1 ? 1 : ref64.fixstep[ifix-1] + 1
+                for istep in jfix:ref64.fixstep[ifix], ic in 1:2
+                    mul!(buf, @view(ref64.u_store[:, :, ic, istep]), view(tstore, :, :, ifix))
+                    @views ref64.u_store[:, :, ic, istep] .= buf
+                end
+            end
+            F.transform_u!(od64, intr64)
+            @test isapprox(od64.u_store, ref64.u_store; rtol=1e-13, atol=1e-13)
+        end
     end
 
     @testset "transform_u! with pre-filled derivative stores" begin
@@ -831,4 +1002,530 @@ end
     @test_throws "Euler-Lagrange integration aborted" FFS.solve_el(blowup, 1e-8)
     calm = FFS.ODEProblem((du, u, p, t) -> (du .= -u), ones(ComplexF64, 1, 1, 2), (0.0, 1.0))
     @test FFS.solve_el(calm, 1e-8).u[end] ≈ fill(exp(-1), 1, 1, 2) rtol = 1e-6
+end
+
+@testset "Fourfit matrix splines and multi-n Euler-Lagrange reference parity" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    ex = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example")
+    inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+    equil = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+        GeneralizedPerturbedEquilibrium.equilibrium_config(inputs, ex),
+        GeneralizedPerturbedEquilibrium.analytic_config(inputs))
+    intr = FFS.ForceFreeStatesInternal(; mlow=-6, mhigh=12, mpert=19, nlow=1, nhigh=1, npert=1, numpert_total=19)
+    metric = FFS.make_metric(equil, intr.mpert)
+    m_false = FFS.build_matrix_splines(equil, intr, metric; need_primitives=false, need_abc=true, need_f_gal=false)
+    m_true = FFS.build_matrix_splines(equil, intr, metric; need_primitives=true, need_abc=true, need_f_gal=true)
+    @test m_false.ideal.F_spline_lower.y == m_true.ideal.F_spline_lower.y
+    @test m_false.ideal.G_spline.y == m_true.ideal.G_spline.y
+    @test m_false.ideal.K_spline.y == m_true.ideal.K_spline.y
+    @test m_false.ideal.A_spline.y == m_true.ideal.A_spline.y
+    @test m_false.ideal.C_spline.y == m_true.ideal.C_spline.y
+
+    # Verify stored lower factor matches `cholesky(Hermitian(F_gal)).L` bit-for-bit on every surface.
+    F_gal = m_true.ideal.F_spline_gal.y
+    F_low = m_false.ideal.F_spline_lower.y
+    N = intr.numpert_total
+    for ipsi in axes(F_gal, 1)
+        Fmat = reshape(copy(@view(F_gal[ipsi, :])), N, N)
+        ref_L = Matrix(cholesky(Hermitian(Fmat)).L)
+        got_L = reshape(@view(F_low[ipsi, :]), N, N)
+        @test got_L == ref_L
+    end
+
+    # Multi-n full-matrix path: need_primitives=false/true bit-exact, full Cholesky bit-exact, and off-blocks zero.
+    intr2 = FFS.ForceFreeStatesInternal(; mlow=-6, mhigh=12, mpert=19, nlow=1, nhigh=2, npert=2, numpert_total=38)
+    m2_false = FFS.build_matrix_splines(equil, intr2, metric; need_primitives=false, need_abc=true, need_f_gal=false)
+    m2_true = FFS.build_matrix_splines(equil, intr2, metric; need_primitives=true, need_abc=true, need_f_gal=true)
+    @test m2_false.ideal.F_spline_lower.y == m2_true.ideal.F_spline_lower.y
+    @test m2_false.ideal.G_spline.y == m2_true.ideal.G_spline.y
+    @test m2_false.ideal.K_spline.y == m2_true.ideal.K_spline.y
+    F2_gal = m2_true.ideal.F_spline_gal.y
+    F2_low = m2_false.ideal.F_spline_lower.y
+    blk = intr2.mpert
+    for ipsi in axes(F2_gal, 1)
+        Fmat = reshape(copy(@view(F2_gal[ipsi, :])), 2 * blk, 2 * blk)
+        got_L = reshape(@view(F2_low[ipsi, :]), 2 * blk, 2 * blk)
+        @test got_L == Matrix(cholesky(Hermitian(Fmat)).L)
+        @test iszero(got_L[1:blk, (blk+1):(2*blk)]) && iszero(got_L[(blk+1):(2*blk), 1:blk])
+    end
+
+    @testset "multi-n el_derivatives! matches the full-matrix reference" begin
+        N = intr2.numpert_total
+        # Pick a flux surface away from every m - n*q resonance so singfac stays finite.
+        psi = 0.0
+        for cand in range(0.2, 0.9; length=141)
+            qc = equil.profiles.q_spline(cand)
+            if all(abs(m - n * qc) > 1e-3 for n in intr2.nlow:intr2.nhigh, m in intr2.mlow:intr2.mhigh)
+                psi = cand
+                break
+            end
+        end
+        @test psi > 0
+
+        # Block-diagonal state: the exact axisymmetric start. The derivative must stay block diagonal
+        # and must equal the dense full-matrix solve, with no block shortcut changing the arithmetic.
+        u_block = zeros(ComplexF64, N, N, 2)
+        for ib in 1:intr2.npert
+            r = ((ib-1)*blk+1):(ib*blk)
+            for j in r, i in r
+                u_block[i, j, 1] = complex(sin(0.13 * (i + 2j)), cos(0.17 * (i - j)))
+                u_block[i, j, 2] = complex(cos(0.07 * (i * j)), sin(0.11 * (i + 3j)))
+            end
+        end
+        @test all(iszero, u_block[1:blk, (blk+1):(2blk), :]) &&
+              all(iszero, u_block[(blk+1):(2blk), 1:blk, :])
+
+        du_block = zeros(ComplexF64, N, N, 2)
+        q = FFS.el_derivatives!(du_block, u_block, false, equil, m2_false, intr2, psi, Ref(1), Ref(1))
+        qref = equil.profiles.q_spline(psi)
+        # Under `--check-bounds=yes -O1` (CI), `el_derivatives!` runs from the `-O2` pkgimage while the
+        # test script runs at `-O1`, which can shift `q_spline(psi)` by 1 ULP via FMA contraction.
+        @test isapprox(q, qref; rtol=0, atol=eps(qref))
+
+        singfac = zeros(Float64, N)
+        idx = 1
+        for n in intr2.nlow:intr2.nhigh, m in intr2.mlow:intr2.mhigh
+            singfac[idx] = inv(m - n * q)
+            idx += 1
+        end
+        fmat = zeros(ComplexF64, N, N)
+        kmat = similar(fmat)
+        gmat = similar(fmat)
+        m2_false.ideal.F_spline_lower(vec(fmat), psi; hint=Ref(1))
+        m2_false.ideal.K_spline(vec(kmat), psi; hint=Ref(1))
+        m2_false.ideal.G_spline(vec(gmat), psi; hint=Ref(1))
+        function full_reference(u1, u2)
+            du1 = u2 .* singfac
+            mul!(du1, kmat, u1, -1.0, 1.0)
+            LAPACK.potrs!('L', fmat, du1)
+            du2 = similar(u2)
+            mul!(du2, gmat, u1)
+            mul!(du2, adjoint(kmat), du1, 1.0, 1.0)
+            du1 .*= singfac
+            return du1, du2
+        end
+        # Exact full-matrix N×N BLAS/LAPACK identity on a block-diagonal state: guards both
+        # removal of any per-n block shortcut (different M×M blocking) and activation of LAPACK.potrs!.
+        ref1, ref2 = full_reference(u_block[:, :, 1], u_block[:, :, 2])
+        @test du_block[:, :, 1] == ref1
+        @test du_block[:, :, 2] == ref2
+        @test all(iszero, du_block[1:blk, (blk+1):(2blk), :]) &&
+              all(iszero, du_block[(blk+1):(2blk), 1:blk, :])
+
+        # Dense state produced by the Gaussian fixups: every column must participate, so a
+        # block-diagonal-only shortcut is not allowed to discard the off-block contributions.
+        u_dense = copy(u_block)
+        for jb in 1:intr2.npert, ib in 1:intr2.npert
+            ib == jb && continue
+            ri = ((ib-1)*blk+1):(ib*blk)
+            rj = ((jb-1)*blk+1):(jb*blk)
+            for j in rj, i in ri
+                u_dense[i, j, 1] += complex(1e-3 * sin(0.31 * (i + 4j)), 1e-3 * cos(0.23 * (i - j)))
+                u_dense[i, j, 2] += complex(1e-3 * cos(0.19 * (2i + j)), 1e-3 * sin(0.29 * (i + j)))
+            end
+        end
+        du_dense = zeros(ComplexF64, N, N, 2)
+        FFS.el_derivatives!(du_dense, u_dense, false, equil, m2_false, intr2, psi, Ref(1), Ref(1))
+        ref1, ref2 = full_reference(u_dense[:, :, 1], u_dense[:, :, 2])
+        @test du_dense[:, :, 1] == ref1
+        @test du_dense[:, :, 2] == ref2
+        @test any(!iszero, du_dense[1:blk, (blk+1):(2blk), :])
+
+        # Riccati-shaped state (2N right-hand sides) uses the same full-matrix solve.
+        u_riccati = zeros(ComplexF64, N, 2N, 2)
+        for j in 1:(2N), i in 1:N
+            u_riccati[i, j, 1] = complex(sin(0.05 * (i + 3j)), cos(0.09 * (i - j)))
+            u_riccati[i, j, 2] = complex(cos(0.03 * (2i + j)), sin(0.07 * (i + 2j)))
+        end
+        du_riccati = zeros(ComplexF64, N, 2N, 2)
+        FFS.el_derivatives!(du_riccati, u_riccati, false, equil, m2_false, intr2, psi, Ref(1), Ref(1))
+        ref1, ref2 = full_reference(u_riccati[:, :, 1], u_riccati[:, :, 2])
+        @test du_riccati[:, :, 1] == ref1
+        @test du_riccati[:, :, 2] == ref2
+    end
+end
+
+@testset "Asymptotics sing_matmul!, shared surface derivatives, and _matched_profiles" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    rng = Random.MersenneTwister(20261207)
+
+    # sing_matmul! BLAS-3 vs direct scalar reference, zero allocations, empty/error boundaries.
+    let m = 17, n = 34, nrow = 17
+        a = randn(rng, ComplexF64, nrow, 2m, 2)
+        b = randn(rng, ComplexF64, m, n, 2)
+        out_fast = zeros(ComplexF64, nrow, n, 2)
+        out_ref = zeros(ComplexF64, nrow, n, 2)
+        for j in 1:2, col in 1:n
+            out_ref[:, col, j] .= a[:, 1:m, j] * b[:, col, 1] .+ a[:, (m+1):(2m), j] * b[:, col, 2]
+        end
+        FFS.sing_matmul!(out_fast, a, b)
+        @test norm(out_fast - out_ref) / norm(out_ref) < 1e-15
+        @test (@allocated FFS.sing_matmul!(out_fast, a, b)) == 0
+        @test_throws ErrorException FFS.sing_matmul!(out_fast, zeros(ComplexF64, nrow, 2m + 1, 2), b)
+    end
+
+    # Shared surface spline derivatives match unshared evaluation bit-for-bit on both sig = ±1
+    # without mutating the cached derivative arrays.
+    ex = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example")
+    inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+    equil = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+        GeneralizedPerturbedEquilibrium.equilibrium_config(inputs, ex),
+        GeneralizedPerturbedEquilibrium.analytic_config(inputs))
+    prob = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(equil; GeneralizedPerturbedEquilibrium.force_balance_keywords(inputs, ex)...)
+    ctrl, intr, equil, _, mats = GeneralizedPerturbedEquilibrium._prepare_solve(prob, GeneralizedPerturbedEquilibrium.force_balance_algorithm(inputs))
+    @test intr.msing >= 1
+    s = intr.sing[1]
+    derivs = FFS._eval_surface_matrix_derivs(mats, s.psifac, intr.numpert_total)
+    f_snap = copy(derivs.f_lower)
+    g_snap = copy(derivs.g)
+    k_snap = copy(derivs.k)
+    for sig in (-1.0, 1.0)
+        a_shared = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=sig, surface_derivs=derivs)
+        a_direct = FFS.compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=sig)
+        @test a_shared.alpha == a_direct.alpha
+        @test a_shared.power == a_direct.power
+        @test a_shared.vmat == a_direct.vmat
+    end
+    @test derivs.f_lower == f_snap && derivs.g == g_snap && derivs.k == k_snap
+
+    # _compute_node_xi_s_singlethread! and _matched_profiles shape/zeroing/parity (including ngrid_f=0, 1, multi).
+    N = intr.numpert_total
+    psi_grid = collect(range(0.15, 0.85; length=12))
+    q_grid = equil.profiles.q_spline.(psi_grid)
+    issing = falses(length(psi_grid))
+    issing[4] = true
+    issing[9] = true
+    xi_m = randn(rng, ComplexF64, N, length(psi_grid), N)
+    dxi_m = randn(rng, ComplexF64, N, length(psi_grid), N)
+    basis = FFS.OuterSolutionBasis(psi_grid, q_grid, issing, xi_m, dxi_m, Array{ComplexF64,3}(undef, 0, 0, 0), zeros(Float64, 0, 2))
+    dummy_model = GeneralizedPerturbedEquilibrium.GGJModel()
+    dummy_match = FFS.MatchResult(zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 2),
+        ComplexF64[], 0.0, zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), xi_m, dxi_m,
+        Vector{Float64}[], Matrix{ComplexF64}[], Matrix{ComplexF64}[],
+        GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayerParameters[], dummy_model, nothing)
+    prof = FFS._matched_profiles(basis, dummy_match, mats)
+    keep_idx = findall(!, issing)
+    @test prof.step == length(keep_idx)
+    @test size(prof.u_store) == (N, N, 2, length(keep_idx))
+    @test all(iszero, prof.u_store[:, :, 2, :])
+    ref_xis = Matrix{ComplexF64}(undef, N, N)
+    for (ip, k) in enumerate(keep_idx)
+        @test prof.u_store[:, :, 1, ip] == xi_m[:, k, :]
+        @test prof.du_store[:, :, ip] == dxi_m[:, k, :]
+        FFS.compute_node_xi_s!(ref_xis, @view(dxi_m[:, k, :]), @view(xi_m[:, k, :]), mats, psi_grid[k])
+        @test prof.xi_s_store[:, :, ip] == ref_xis
+    end
+
+    # Edge cases: all points singular (ngrid_f == 0) and single kept node (ngrid_f == 1).
+    basis_empty = FFS.OuterSolutionBasis(psi_grid[1:2], q_grid[1:2], trues(2), xi_m[:, 1:2, :], dxi_m[:, 1:2, :],
+        Array{ComplexF64,3}(undef, 0, 0, 0), zeros(Float64, 0, 2))
+    match_empty = FFS.MatchResult(zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 2),
+        ComplexF64[], 0.0, zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), xi_m[:, 1:2, :], dxi_m[:, 1:2, :],
+        Vector{Float64}[], Matrix{ComplexF64}[], Matrix{ComplexF64}[],
+        GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayerParameters[], dummy_model, nothing)
+    prof_empty = FFS._matched_profiles(basis_empty, match_empty, mats)
+    @test prof_empty.step == 0 && size(prof_empty.u_store) == (N, N, 2, 0)
+
+    basis_one = FFS.OuterSolutionBasis(psi_grid[1:1], q_grid[1:1], falses(1), xi_m[:, 1:1, :], dxi_m[:, 1:1, :],
+        Array{ComplexF64,3}(undef, 0, 0, 0), zeros(Float64, 0, 2))
+    match_one = FFS.MatchResult(zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 2),
+        ComplexF64[], 0.0, zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), xi_m[:, 1:1, :], dxi_m[:, 1:1, :],
+        Vector{Float64}[], Matrix{ComplexF64}[], Matrix{ComplexF64}[],
+        GeneralizedPerturbedEquilibrium.InnerLayer.ToroidalLayerParameters[], dummy_model, nothing)
+    prof_one = FFS._matched_profiles(basis_one, match_one, mats)
+    @test prof_one.step == 1 && size(prof_one.u_store) == (N, N, 2, 1) && all(iszero, prof_one.u_store[:, :, 2, :])
+    FFS.compute_node_xi_s!(ref_xis, @view(dxi_m[:, 1, :]), @view(xi_m[:, 1, :]), mats, psi_grid[1])
+    @test prof_one.xi_s_store[:, :, 1] == ref_xis
+end
+
+@testset "Multi-n block-diagonal kernels and Forward Vern9 pooling" begin
+    FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+    rng = Random.MersenneTwister(20261209)
+
+    ex = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example")
+    inputs = TOML.parsefile(joinpath(ex, "gpec.toml"))
+    equil = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+        GeneralizedPerturbedEquilibrium.equilibrium_config(inputs, ex),
+        GeneralizedPerturbedEquilibrium.analytic_config(inputs))
+    intr2 = FFS.ForceFreeStatesInternal(; mlow=-6, mhigh=12, mpert=19, nlow=1, nhigh=2, npert=2, numpert_total=38)
+    metric2 = FFS.make_metric(equil, intr2.mpert)
+    mats2 = FFS.build_matrix_splines(equil, intr2, metric2; need_primitives=false, need_abc=true, need_f_gal=false)
+    N = intr2.numpert_total
+    M = intr2.mpert
+
+    # Pick a nonresonant flux surface.
+    psi = 0.0
+    for cand in range(0.2, 0.9; length=141)
+        qc = equil.profiles.q_spline(cand)
+        if all(abs(m - n * qc) > 1e-3 for n in intr2.nlow:intr2.nhigh, m in intr2.mlow:intr2.mhigh)
+            psi = cand
+            break
+        end
+    end
+    @test psi > 0
+
+    @testset "compute_node_xi_s! multi-n block-diagonal and dense RHS parity" begin
+        u1_blk = zeros(ComplexF64, N, N)
+        du1_blk = zeros(ComplexF64, N, N)
+        for ib in 1:2
+            r = ((ib-1)*M+1):(ib*M)
+            u1_blk[r, r] .= randn(rng, ComplexF64, M, M)
+            du1_blk[r, r] .= randn(rng, ComplexF64, M, M)
+        end
+        xi_ref = zeros(ComplexF64, N, N)
+        xi_blk = zeros(ComplexF64, N, N)
+        FFS.compute_node_xi_s!(xi_ref, du1_blk, u1_blk, mats2, psi; npert=1)
+        FFS.compute_node_xi_s!(xi_blk, du1_blk, u1_blk, mats2, psi; npert=2)
+        @test norm(xi_blk - xi_ref) / norm(xi_ref) < 1e-14
+        @test iszero(xi_blk[1:M, (M+1):N]) && iszero(xi_blk[(M+1):N, 1:M])
+
+        # Dense RHS (off-block nonzeros): must match full dense reference without dropping off-blocks.
+        u1_dense = randn(rng, ComplexF64, N, N)
+        du1_dense = randn(rng, ComplexF64, N, N)
+        FFS.compute_node_xi_s!(xi_ref, du1_dense, u1_dense, mats2, psi; npert=1)
+        FFS.compute_node_xi_s!(xi_blk, du1_dense, u1_dense, mats2, psi; npert=2)
+        @test norm(xi_blk - xi_ref) / norm(xi_ref) < 1e-14
+    end
+
+    @testset "_el_du1! bit-exact parity with el_derivatives! first half" begin
+        u = randn(rng, ComplexF64, N, N, 2)
+        du_full = zeros(ComplexF64, N, N, 2)
+        du1_only = zeros(ComplexF64, N, N)
+        q_full = FFS.el_derivatives!(du_full, u, false, equil, mats2, intr2, psi, Ref(1), Ref(1))
+        q_only = FFS._el_du1!(du1_only, @view(u[:, :, 1]), @view(u[:, :, 2]), false,
+            equil, mats2, intr2, psi, Ref(1), Ref(1))
+        @test q_only == q_full
+        @test du1_only == du_full[:, :, 1]
+    end
+
+    @testset "_eval_blockdiag_mats! matches FastInterpolations cubic evaluation" begin
+        bm = FFS._try_build_blockdiag_ideal_mats(mats2, intr2)
+        @test bm !== nothing
+        fref = zeros(ComplexF64, N * N)
+        kref = zeros(ComplexF64, N * N)
+        gref = zeros(ComplexF64, N * N)
+        for psi_test in (0.19, 0.47, 0.83)
+            FFS._eval_blockdiag_mats!(bm, psi_test, Ref(1))
+            mats2.ideal.F_spline_lower(fref, psi_test; hint=Ref(1))
+            mats2.ideal.K_spline(kref, psi_test; hint=Ref(1))
+            mats2.ideal.G_spline(gref, psi_test; hint=Ref(1))
+            for ib in 1:2, j in 1:M, i in 1:M
+                r0 = (ib - 1) * M
+                col = (r0 + j - 1) * N + r0 + i
+                @test bm.f_blks[i, j, ib] == fref[col]
+                @test bm.k_blks[i, j, ib] == kref[col]
+                @test bm.g_blks[i, j, ib] == gref[col]
+            end
+        end
+    end
+
+    @testset "Asymptotics _sing_matmul_blockdiag! and multi-n block-diagonal parity" begin
+        a = zeros(ComplexF64, N, 2N, 2)
+        b = zeros(ComplexF64, N, N, 2)
+        for ib in 1:2
+            r = ((ib-1)*M+1):(ib*M)
+            a[r, r, 1] .= randn(rng, ComplexF64, M, M)
+            a[r, r.+N, 1] .= randn(rng, ComplexF64, M, M)
+            a[r, r, 2] .= randn(rng, ComplexF64, M, M)
+            a[r, r.+N, 2] .= randn(rng, ComplexF64, M, M)
+            b[r, r, 1] .= randn(rng, ComplexF64, M, M)
+            b[r, r, 2] .= randn(rng, ComplexF64, M, M)
+        end
+        out_ref = zeros(ComplexF64, N, N, 2)
+        out_blk = zeros(ComplexF64, N, N, 2)
+        FFS.sing_matmul!(out_ref, a, b)
+        FFS._sing_matmul_blockdiag!(out_blk, a, b, M, 2)
+        @test norm(out_blk - out_ref) / norm(out_ref) < 1e-14
+        @test iszero(out_blk[1:M, (M+1):N, :]) && iszero(out_blk[(M+1):N, 1:M, :])
+    end
+
+    @testset "Forward Vern9 integrator pooling activates reinit! across segments" begin
+        prob = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            equil; GeneralizedPerturbedEquilibrium.force_balance_keywords(inputs, ex)...)
+        ctrl, intr, eq_p, _, mats = GeneralizedPerturbedEquilibrium._prepare_solve(
+            prob, GeneralizedPerturbedEquilibrium.force_balance_algorithm(inputs))
+        @test intr.msing >= 1
+        FFS._reset_forward_reinit_hits!()
+        odet, _ = FFS.forward_eulerlagrange_integration(ctrl, eq_p, mats, intr)
+        @test FFS._FORWARD_REINIT_HITS[] >= intr.msing
+        @test odet.step > 0 && isfinite(odet.crit_store[end])
+    end
+
+    @testset "Forward opt-in ode_solver (:vern9/:vern8/:vern7) and decouple_toroidal_modes" begin
+        # Defaults and 5-arg positional constructor compatibility.
+        f_def = Forward()
+        @test f_def.decouple_toroidal_modes == false
+        @test f_def.ode_solver == :vern9
+        f_pos = Forward(1e-9, 5e2, 2000, 50, 2)
+        @test f_pos.eulerlagrange_tolerance == 1e-9 && f_pos.renorm_threshold == 5e2
+        @test f_pos.numsteps_init == 2000 && f_pos.numunorms_init == 50 && f_pos.save_interval == 2
+        @test f_pos.decouple_toroidal_modes == false && f_pos.ode_solver == :vern9
+
+        # Validation rejects unknown ode_solver symbols with ArgumentError.
+        @test_throws ArgumentError Forward(; ode_solver=:invalid)
+        @test_throws ArgumentError FFS._validate_forward_ode_solver(:rk4)
+        @test_throws ArgumentError FFS._forward_ode_solver(:rk4)
+        @test FFS._forward_ode_solver(:vern9) isa FFS.Vern9
+        @test FFS._forward_ode_solver(:vern8) isa FFS.Vern8
+        @test FFS._forward_ode_solver(:vern7) isa FFS.Vern7
+
+        # Single-n Verner solver parity (:vern8 and :vern7 vs :vern9) with reinit! pooling active.
+        prob_s = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            equil; GeneralizedPerturbedEquilibrium.force_balance_keywords(inputs, ex)...)
+        alg_v9 = Forward(; eulerlagrange_tolerance=1e-9, ode_solver=:vern9)
+        res_v9 = solve(prob_s, alg_v9; verbose=false)
+        for sym in (:vern8, :vern7)
+            FFS._reset_forward_reinit_hits!()
+            res_s = solve(prob_s, Forward(; eulerlagrange_tolerance=1e-9, ode_solver=sym); verbose=false)
+            @test FFS._FORWARD_REINIT_HITS[] >= length(res_s.surfaces)
+            @test abs(res_s.free_boundary.et[1] - res_v9.free_boundary.et[1]) /
+                  abs(res_v9.free_boundary.et[1]) < 1e-6
+            @test norm(res_s.wp - res_v9.wp) / norm(res_v9.wp) < 1e-6
+            @test (res_s.diagnostics.nzero > 0) == (res_v9.diagnostics.nzero > 0)
+        end
+
+        # Direct solve_el supports :vern8/:vern7 and rejects invalid symbols.
+        let prob_dummy = FFS.ODEProblem((du, u, p, t) -> (du .= -u), ones(ComplexF64, 1, 1, 2), (0.0, 0.2))
+            s9 = FFS.solve_el(prob_dummy, 1e-9; ode_solver=:vern9)
+            s8 = FFS.solve_el(prob_dummy, 1e-9; ode_solver=:vern8)
+            s7 = FFS.solve_el(prob_dummy, 1e-9; ode_solver=:vern7)
+            @test abs(s8.u[end][1] - s9.u[end][1]) < 1e-8
+            @test abs(s7.u[end][1] - s9.u[end][1]) < 1e-8
+            @test_throws ArgumentError FFS.solve_el(prob_dummy, 1e-9; ode_solver=:invalid)
+        end
+
+        # Direct el_derivatives! opt-in decouple_toroidal_modes=true parity (block-diagonal & dense u)
+        # and off-block coupling fallback guard.
+        u_blk = zeros(ComplexF64, N, N, 2)
+        for ib in 1:2
+            r = ((ib-1)*M+1):(ib*M)
+            u_blk[r, r, 1] .= randn(rng, ComplexF64, M, M)
+            u_blk[r, r, 2] .= randn(rng, ComplexF64, M, M)
+        end
+        du_ref = zeros(ComplexF64, N, N, 2)
+        du_dec = zeros(ComplexF64, N, N, 2)
+        q_ref = FFS.el_derivatives!(du_ref, u_blk, false, equil, mats2, intr2, psi, Ref(1), Ref(1))
+        FFS._reset_forward_decoupled_hits!()
+        q_dec = FFS.el_derivatives!(du_dec, u_blk, false, equil, mats2, intr2, psi, Ref(1), Ref(1);
+            decouple_toroidal_modes=true)
+        @test FFS._FORWARD_DECOUPLED_HITS[] == 1
+        @test q_dec == q_ref
+        @test norm(du_dec - du_ref) / norm(du_ref) < 1e-13
+        @test iszero(du_dec[1:M, (M+1):N, :]) && iszero(du_dec[(M+1):N, 1:M, :])
+
+        # Dense u (nonzero off-blocks) with block-diagonal mats still matches full solve to < 1e-13.
+        u_dense = randn(rng, ComplexF64, N, N, 2)
+        FFS.el_derivatives!(du_ref, u_dense, false, equil, mats2, intr2, psi, Ref(1), Ref(1))
+        FFS._reset_forward_decoupled_hits!()
+        FFS.el_derivatives!(du_dec, u_dense, false, equil, mats2, intr2, psi, Ref(1), Ref(1);
+            decouple_toroidal_modes=true)
+        @test FFS._FORWARD_DECOUPLED_HITS[] == 1
+        @test norm(du_dec - du_ref) / norm(du_ref) < 1e-13
+
+        # Multi-n end-to-end Forward(; decouple_toroidal_modes=true) parity (< 1e-9) & positive activation.
+        ex_mn = joinpath(@__DIR__, "test_data", "regression_solovev_ideal_example_multi_n")
+        in_mn = TOML.parsefile(joinpath(ex_mn, "gpec.toml"))
+        in_mn64 = deepcopy(in_mn)
+        in_mn64["Equilibrium"]["mpsi"] = 64
+        eq_mn64 = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+            GeneralizedPerturbedEquilibrium.equilibrium_config(in_mn64, ex_mn),
+            GeneralizedPerturbedEquilibrium.analytic_config(in_mn64))
+        prob_mn64 = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            eq_mn64; GeneralizedPerturbedEquilibrium.force_balance_keywords(in_mn64, ex_mn)...)
+        res_mn_def = solve(prob_mn64, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=false); verbose=false)
+        FFS._reset_forward_decoupled_hits!()
+        res_mn_dec = solve(prob_mn64, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=true); verbose=false)
+        @test FFS._FORWARD_DECOUPLED_HITS[] == 2
+        @test norm(res_mn_dec.free_boundary.et - res_mn_def.free_boundary.et) /
+              norm(res_mn_def.free_boundary.et) < 1e-9
+        @test norm(res_mn_dec.wp - res_mn_def.wp) / norm(res_mn_def.wp) < 1e-8
+        @test res_mn_dec.diagnostics.nzero == res_mn_def.diagnostics.nzero
+        @test isfinite(res_mn_dec.diagnostics.crit_store[end])
+
+        # Downstream interior-solution parity: materialized derivatives (du_store, xi_s_store),
+        # singular-surface coupling (C_delta_prime, C_resonant_current, C_island_width_sq), and
+        # perturbed_equilibrium must have zero crossing-gap spikes and match coupled Forward.
+        let PE = GeneralizedPerturbedEquilibrium.PerturbedEquilibrium,
+            FT = GeneralizedPerturbedEquilibrium.ForcingTerms
+
+            kw_nw = merge(Dict(GeneralizedPerturbedEquilibrium.force_balance_keywords(in_mn64, ex_mn)),
+                Dict{Symbol,Any}(:wall => nothing))
+            prob_nw = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(eq_mn64; kw_nw...)
+            res_nw_def = solve(prob_nw, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=false); verbose=false)
+            res_nw_dec = solve(prob_nw, Forward(; eulerlagrange_tolerance=1e-10, decouple_toroidal_modes=true); verbose=false)
+            @test all(isfinite, abs.(res_nw_dec.solution.du_store))
+            @test all(isfinite, abs.(res_nw_dec.solution.xi_s_store))
+            @test isapprox(maximum(abs, res_nw_dec.solution.du_store), maximum(abs, res_nw_def.solution.du_store); rtol=1e-6)
+            @test isapprox(maximum(abs, res_nw_dec.solution.xi_s_store), maximum(abs, res_nw_def.solution.xi_s_store); rtol=1e-6)
+
+            # Singular-surface coupling and perturbed_equilibrium under unit RMP forcing (matching
+            # both default singfac_min=5e-4 and deck singfac_min=1e-4).
+            resp_def = PE.plasma_response(res_nw_def; compute_singular_coupling=true, verbose=false)
+            resp_dec = PE.plasma_response(res_nw_dec; compute_singular_coupling=true, verbose=false)
+            for row in 1:size(resp_def.C_delta_prime, 1)
+                @test norm(resp_dec.C_delta_prime[row, :] - resp_def.C_delta_prime[row, :]) /
+                      max(norm(resp_def.C_delta_prime[row, :]), 1e-30) < 5e-3
+                @test norm(resp_dec.C_resonant_current[row, :] - resp_def.C_resonant_current[row, :]) /
+                      max(norm(resp_def.C_resonant_current[row, :]), 1e-30) < 5e-3
+                @test norm(resp_dec.C_resonant_area_weighted_field[row, :] - resp_def.C_resonant_area_weighted_field[row, :]) /
+                      max(norm(resp_def.C_resonant_area_weighted_field[row, :]), 1e-30) < 5e-3
+                @test norm(resp_dec.C_island_width_sq[row, :] - resp_def.C_island_width_sq[row, :]) /
+                      max(norm(resp_def.C_island_width_sq[row, :]), 1e-30) < 5e-3
+            end
+            modes_u = [FT.ForcingMode(m, n, 1.0 + 0.0im) for (m, n) in zip(resp_def.m_modes, resp_def.n_modes)]
+            rmp = FT.RMPField(modes_u)
+            pe_def = PE.perturbed_equilibrium(resp_def, rmp; verbose=false)
+            pe_dec = PE.perturbed_equilibrium(resp_dec, rmp; verbose=false)
+            @test norm(abs.(pe_dec.dominant_forcing_overlap) .- abs.(pe_def.dominant_forcing_overlap)) /
+                  max(norm(abs.(pe_def.dominant_forcing_overlap)), 1e-30) < 5e-3
+            @test isapprox(maximum(abs, pe_dec.xi_modes.clebsch_psi1), maximum(abs, pe_def.xi_modes.clebsch_psi1); rtol=1e-4)
+            @test isapprox(maximum(abs, pe_dec.xi_modes.zeta), maximum(abs, pe_def.xi_modes.zeta); rtol=1e-4)
+            @test isapprox(maximum(abs, pe_dec.xi_modes.R), maximum(abs, pe_def.xi_modes.R); rtol=1e-4)
+            @test isapprox(maximum(abs, pe_dec.b_modes.Z), maximum(abs, pe_def.b_modes.Z); rtol=1e-4)
+        end
+
+        # Non-block-diagonal synthetic fallback guard: mutating an off-block entry of K_spline
+        # must reject decoupling and fall back cleanly to the full Npert×Npert solve.
+        eq_mn = GeneralizedPerturbedEquilibrium.Equilibrium.PlasmaEquilibrium(
+            GeneralizedPerturbedEquilibrium.equilibrium_config(in_mn, ex_mn),
+            GeneralizedPerturbedEquilibrium.analytic_config(in_mn))
+        prob_mn = GeneralizedPerturbedEquilibrium.ForceBalanceProblem(
+            eq_mn; GeneralizedPerturbedEquilibrium.force_balance_keywords(in_mn, ex_mn)...)
+        ctrl_m, intr_m, eq_m, _, mats_m = GeneralizedPerturbedEquilibrium._prepare_solve(
+            prob_mn, Forward(; eulerlagrange_tolerance=1e-8, decouple_toroidal_modes=true))
+        Nm = intr_m.numpert_total
+        Mm = intr_m.mpert
+        @test FFS._ideal_mats_block_diagonal(mats_m, Mm, 2)
+        off_col = 1 + Mm * Nm  # matrix entry (1, Mm + 1): strictly off-block
+        k_saved = copy(mats_m.ideal.K_spline.y[:, off_col])
+        kz_saved = copy(mats_m.ideal.K_spline.z[:, off_col])
+        try
+            mats_m.ideal.K_spline.y[:, off_col] .= 1e-3 + 2e-3im
+            @test !FFS._ideal_mats_block_diagonal(mats_m, Mm, 2)
+            # Direct el_derivatives! fallback must match full solve bit-for-bit with 0 decoupled hits.
+            u_t = randn(rng, ComplexF64, Nm, Nm, 2)
+            d_full = zeros(ComplexF64, Nm, Nm, 2)
+            d_guard = zeros(ComplexF64, Nm, Nm, 2)
+            FFS.el_derivatives!(d_full, u_t, false, eq_m, mats_m, intr_m, 0.5, Ref(1), Ref(1);
+                decouple_toroidal_modes=false)
+            FFS._reset_forward_decoupled_hits!()
+            FFS.el_derivatives!(d_guard, u_t, false, eq_m, mats_m, intr_m, 0.5, Ref(1), Ref(1);
+                decouple_toroidal_modes=true)
+            @test FFS._FORWARD_DECOUPLED_HITS[] == 0
+            @test d_guard == d_full
+            # Full forward_eulerlagrange_integration also falls back cleanly (0 decoupled hits).
+            ctrl_f = FFS.ForceFreeStatesControl(;
+                algorithm=Forward(; eulerlagrange_tolerance=1e-8, decouple_toroidal_modes=false),
+                nn_low=1, nn_high=2, qlow=ctrl_m.qlow, qhigh=ctrl_m.qhigh,
+                singfac_min=ctrl_m.singfac_min, truncate_at_rational_offset=false)
+            odet_f, _ = FFS.forward_eulerlagrange_integration(ctrl_f, eq_m, mats_m, intr_m)
+            FFS._reset_forward_decoupled_hits!()
+            odet_g, _ = FFS.forward_eulerlagrange_integration(ctrl_m, eq_m, mats_m, intr_m)
+            @test FFS._FORWARD_DECOUPLED_HITS[] == 0
+            @test odet_g.u == odet_f.u
+        finally
+            mats_m.ideal.K_spline.y[:, off_col] .= k_saved
+            mats_m.ideal.K_spline.z[:, off_col] .= kz_saved
+        end
+    end
 end

@@ -99,13 +99,15 @@ point clouds the free-boundary result carries to HDF5. `wv` aliases `vac.wv`, wh
 scaled in place.
 """
 function compute_scaled_wv(ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal)
-    (; mlow, mhigh, nlow, nhigh, psilim, qlim, wall_settings) = intr
-    vac_inputs = Vacuum.VacuumInput(equil, psilim, ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, mlow:mhigh, nlow:nhigh)
-    vac = Vacuum.compute_vacuum_response(vac_inputs, wall_settings)
-    wv = vac.wv
-    singfac = vec((mlow:mhigh) .- qlim .* (nlow:nhigh)')
-    wv .*= singfac .* singfac'
-    return wv, vac
+    return Utilities.with_blas_threads(1) do
+        (; mlow, mhigh, nlow, nhigh, psilim, qlim, wall_settings) = intr
+        vac_inputs = Vacuum.VacuumInput(equil, psilim, ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, mlow:mhigh, nlow:nhigh)
+        vac = Vacuum.compute_vacuum_response(vac_inputs, wall_settings)
+        wv = vac.wv
+        singfac = vec((mlow:mhigh) .- qlim .* (nlow:nhigh)')
+        wv .*= singfac .* singfac'
+        return wv, vac
+    end
 end
 
 """
@@ -116,85 +118,101 @@ singfac-scaled vacuum matrix, diagonalized as the pencil (W, N). Returns the eig
 plasma/vacuum/total energies as a [`FreeBoundaryResult`](@ref).
 """
 @with_pool pool function free_run(odet::OdeState, ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, intr::ForceFreeStatesInternal)
+    return Utilities.with_blas_threads(1) do
+        # Initializations and allocations
+        (; mpert, numpert_total, psilim, npert) = intr
+        wpt = zeros!(pool, ComplexF64, numpert_total, numpert_total)
+        wvt = zeros!(pool, ComplexF64, numpert_total, numpert_total)
+        tmp_mat = zeros!(pool, ComplexF64, numpert_total, numpert_total)
 
-    # Initializations and allocations
-    (; mpert, numpert_total, psilim, npert) = intr
-    wpt = zeros!(pool, ComplexF64, numpert_total, numpert_total)
-    wvt = zeros!(pool, ComplexF64, numpert_total, numpert_total)
-    tmp_mat = zeros!(pool, ComplexF64, numpert_total, numpert_total)
+        # Evaluate dV/dpsi at the plasma edge
+        dV_dpsi = equil.profiles.dVdpsi_spline(psilim)
 
-    # Evaluate dV/dpsi at the plasma edge
-    dV_dpsi = equil.profiles.dVdpsi_spline(psilim)
+        # Compute plasma response matrix W = U₂ * U₁⁻¹
+        wp = zeros(ComplexF64, numpert_total, numpert_total)
+        @views wp .= (odet.u[:, :, 2] / odet.u[:, :, 1]) ./ equil.psio^2
 
-    # Compute plasma response matrix W = U₂ * U₁⁻¹
-    wp = zeros(ComplexF64, numpert_total, numpert_total)
-    @views wp .= (odet.u[:, :, 2] / odet.u[:, :, 1]) ./ equil.psio^2
+        # Reuse the edge scan's raw vacuum matrix when it was sampled at exactly this edge.
+        es = odet.edge_scan
+        wv, vac = if !isempty(es.psi) && es.numpert_total == intr.numpert_total &&
+           es.wvmat !== nothing && !isempty(es.wvmat.cache.x) && es.wvmat.cache.x[end] == psilim
+            wv_cached = Matrix{ComplexF64}(undef, numpert_total, numpert_total)
+            es.wvmat(vec(wv_cached), psilim)
+            singfac = vec((intr.mlow:intr.mhigh) .- intr.qlim .* (intr.nlow:intr.nhigh)')
+            wv_cached .*= singfac .* singfac'
+            plasma_pts, wall_pts = Vacuum.compute_surface_points(
+                Vacuum.VacuumInput(equil, psilim, ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, intr.mlow:intr.mhigh, intr.nlow:intr.nhigh),
+                intr.wall_settings
+            )
+            (wv_cached, (; plasma_pts, wall_pts))
+        else
+            compute_scaled_wv(ctrl, equil, intr)
+        end
 
-    wv, vac = compute_scaled_wv(ctrl, equil, intr)
+        # Power-normalization matrix N at the plasma edge: ξ†·N·ξ = ⟨|ξ|²⟩ (see power_norm_matrix!).
+        # The Jacobian band is evaluated at psilim (same surface as W), not at the last grid surface.
+        Nmat = zeros!(pool, ComplexF64, numpert_total, numpert_total)
+        jmat_edge = zeros!(pool, ComplexF64, 2 * mpert - 1)
+        mats.ideal.J_spline(jmat_edge, psilim; hint=mats._hint)
+        power_norm_matrix!(Nmat, jmat_edge, mpert, npert, dV_dpsi)
 
-    # Power-normalization matrix N at the plasma edge: ξ†·N·ξ = ⟨|ξ|²⟩ (see power_norm_matrix!).
-    # The Jacobian band is evaluated at psilim (same surface as W), not at the last grid surface.
-    Nmat = zeros!(pool, ComplexF64, numpert_total, numpert_total)
-    jmat_edge = zeros!(pool, ComplexF64, 2 * mpert - 1)
-    mats.ideal.J_spline(jmat_edge, psilim; hint=mats._hint)
-    power_norm_matrix!(Nmat, jmat_edge, mpert, npert, dV_dpsi)
+        # Least stable eigenvalue of the vacuum matrix alone, power-normalized via the pencil
+        # (wv, N) so it shares the units of the mode energies (should be PSD; clamp noise to zero)
+        vacuum_eigenvalue = max(0.0, minimum(real.(eigvals(Hermitian(wv), Hermitian(Nmat)))))
 
-    # Least stable eigenvalue of the vacuum matrix alone, power-normalized via the pencil
-    # (wv, N) so it shares the units of the mode energies (should be PSD; clamp noise to zero)
-    vacuum_eigenvalue = max(0.0, minimum(real.(eigvals(Hermitian(wv), Hermitian(Nmat)))))
+        # Generalized eigenproblem W·v = λ·N·v: eigenvalues are power-normalized, Jacobian-invariant mode energies
+        wt = wp .+ wv
+        wt0 = copy(wt)
+        Ev = eigen(wt, Nmat)
+        et = Ev.values
+        eindex = sortperm(real.(et); rev=true)
 
-    # Generalized eigenproblem W·v = λ·N·v: eigenvalues are power-normalized, Jacobian-invariant mode energies
-    wt = wp .+ wv
-    wt0 = copy(wt)
-    Ev = eigen(wt, Nmat)
-    et = Ev.values
-    eindex = sortperm(real.(et); rev=true)
+        # Rearrange wt columns for ascending real eigenvalues (most unstable first)
+        etemp = copy(et)
+        n_tor_idx = zeros(Int, numpert_total)
+        for ipert in 1:numpert_total
+            orig = eindex[numpert_total+1-ipert]
+            wt[:, ipert] .= Ev.vectors[:, orig]
+            et[ipert] = etemp[orig]
+            # n index of each eigenvector from its dominant entry (relies on n-block-diagonal W)
+            imax = argmax(abs.(Ev.vectors[:, orig]))
+            n_tor_idx[ipert] = (imax - 1) ÷ mpert
+        end
 
-    # Rearrange wt columns for ascending real eigenvalues (most unstable first)
-    etemp = copy(et)
-    n_tor_idx = zeros(Int, numpert_total)
-    for ipert in 1:numpert_total
-        orig = eindex[numpert_total+1-ipert]
-        wt[:, ipert] .= Ev.vectors[:, orig]
-        et[ipert] = etemp[orig]
-        # n index of each eigenvector from its dominant entry (relies on n-block-diagonal W)
-        imax = argmax(abs.(Ev.vectors[:, orig]))
-        n_tor_idx[ipert] = (imax - 1) ÷ mpert
+        # Normalize eigenvectors to unit power norm v†·N·v = 1. The generalized eigenvalues are
+        # already the power-normalized energies, so et is not rescaled here.
+        for isol in 1:numpert_total
+            v = @view wt[:, isol]
+            v ./= sqrt(real(dot(v, Nmat, v)))
+        end
+
+        # Normalize phase
+        imax = 0
+        for isol in 1:numpert_total
+            imax = argmax(abs.(wt[:, isol]))
+            phase = abs(wt[imax, isol]) / wt[imax, isol]
+            wt[:, isol] .*= phase
+        end
+
+        # Project W_p and W_v into the eigenmode basis. Diagonal entries give
+        # the plasma/vacuum energy split for each mode: et[i] = ep[i] + ev[i]
+        mul!(tmp_mat, wp, wt)
+        mul!(wpt, wt', tmp_mat)
+        mul!(tmp_mat, wv, wt)
+        mul!(wvt, wt', tmp_mat)
+        ep = diag(wpt)
+        ev = diag(wvt)
+
+        # Write energies to screen
+        if intr.verbose
+            @info "Least Stable Eigenmode Energies:\n" *
+                  "  Plasma = $((@sprintf "%+.3e %+.3ei" real(ep[1]) imag(ep[1])))\n" *
+                  "  Vacuum = $((@sprintf "%+.3e %+.3ei" real(ev[1]) imag(ev[1])))\n" *
+                  "  Total  = $((@sprintf "%+.3e %+.3ei" real(et[1]) imag(et[1])))"
+        end
+
+        return FreeBoundaryResult(wt, wt0, wp, wv, ep, ev, et, n_tor_idx, vacuum_eigenvalue, vac.plasma_pts, vac.wall_pts)
     end
-
-    # Normalize eigenvectors to unit power norm v†·N·v = 1. The generalized eigenvalues are
-    # already the power-normalized energies, so et is not rescaled here.
-    for isol in 1:numpert_total
-        v = @view wt[:, isol]
-        v ./= sqrt(real(dot(v, Nmat, v)))
-    end
-
-    # Normalize phase
-    imax = 0
-    for isol in 1:numpert_total
-        imax = argmax(abs.(wt[:, isol]))
-        phase = abs(wt[imax, isol]) / wt[imax, isol]
-        wt[:, isol] .*= phase
-    end
-
-    # Project W_p and W_v into the eigenmode basis. Diagonal entries give
-    # the plasma/vacuum energy split for each mode: et[i] = ep[i] + ev[i]
-    mul!(tmp_mat, wp, wt)
-    mul!(wpt, wt', tmp_mat)
-    mul!(tmp_mat, wv, wt)
-    mul!(wvt, wt', tmp_mat)
-    ep = diag(wpt)
-    ev = diag(wvt)
-
-    # Write energies to screen
-    if intr.verbose
-        @info "Least Stable Eigenmode Energies:\n" *
-              "  Plasma = $((@sprintf "%+.3e %+.3ei" real(ep[1]) imag(ep[1])))\n" *
-              "  Vacuum = $((@sprintf "%+.3e %+.3ei" real(ev[1]) imag(ev[1])))\n" *
-              "  Total  = $((@sprintf "%+.3e %+.3ei" real(et[1]) imag(et[1])))"
-    end
-
-    return FreeBoundaryResult(wt, wt0, wp, wv, ep, ev, et, n_tor_idx, vacuum_eigenvalue, vac.plasma_pts, vac.wall_pts)
 end
 
 """
@@ -205,49 +223,196 @@ Cubic ψ-spline of the raw (not singfac-scaled) vacuum response matrices from
 for fast evaluation in `free_compute_total` during the edge dW scan.
 """
 @with_pool pool function free_compute_wv_spline(ctrl::ForceFreeStatesControl, equil::Equilibrium.PlasmaEquilibrium, intr::ForceFreeStatesInternal)
+    return Utilities.with_blas_threads(1) do
+        profiles = equil.profiles
 
-    profiles = equil.profiles
+        # Number of psi grid points for the spline: 4 per q-window minimum
+        qedge = profiles.q_spline(ctrl.dW_edge_scan_start)
+        npsi = max(4, ceil(Int, (intr.qlim - qedge) * intr.nhigh * 4))
+        psi_array = zeros!(pool, Float64, npsi + 1)
+        wv_array = zeros!(pool, ComplexF64, npsi + 1, intr.numpert_total, intr.numpert_total)
 
-    # Number of psi grid points for the spline: 4 per q-window minimum
-    qedge = profiles.q_spline(ctrl.dW_edge_scan_start)
-    npsi = max(4, ceil(Int, (intr.qlim - qedge) * intr.nhigh * 4))
-    psi_array = zeros!(pool, Float64, npsi + 1)
-    wv_array = zeros!(pool, ComplexF64, npsi + 1, intr.numpert_total, intr.numpert_total)
+        # Points evenly spaced in q over [qedge, qlim]; q is monotonic over the scan band, which brackets each root
+        psi_array[1], psi_array[npsi+1] = ctrl.dW_edge_scan_start, intr.psilim
+        for i in 2:npsi
+            qi = qedge + (intr.qlim - qedge) * ((i - 1) / npsi)
+            psi_array[i] = find_zero(psi -> profiles.q_spline(psi) - qi, (ctrl.dW_edge_scan_start, intr.psilim), Roots.Brent())
+        end
 
-    # Points evenly spaced in q over [qedge, qlim]; q is monotonic over the scan band, which brackets each root
-    psi_array[1], psi_array[npsi+1] = ctrl.dW_edge_scan_start, intr.psilim
-    for i in 2:npsi
-        qi = qedge + (intr.qlim - qedge) * ((i - 1) / npsi)
-        psi_array[i] = find_zero(psi -> profiles.q_spline(psi) - qi, (ctrl.dW_edge_scan_start, intr.psilim), Roots.Brent())
-    end
+        # Conformal walls follow the plasma surface, so they must be rebuilt at every psi. Other wall
+        # shapes are only reused by the vacuum kernel when their coordinates exactly match.
+        wall_cache = intr.wall_settings isa Vacuum.ConformalWall ? nothing : Vacuum._WallMatrixCache()
 
-    # Raw vacuum matrix at each scan psi (singfac NOT applied; free_compute_total applies it analytically)
-    function vacuum_matrix!(i)
-        vac_inputs = Vacuum.VacuumInput(equil, psi_array[i], ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, intr.mlow:intr.mhigh, intr.nlow:intr.nhigh)
-        @views wv_array[i, :, :] .= Vacuum.compute_vacuum_response(vac_inputs, intr.wall_settings).wv
-    end
-    if ctrl.nzeta_vacuum == 1
-        # The matrices are independent, so each is its own task. The 3D kernel threads internally instead.
-        nblas = BLAS.get_num_threads()
-        BLAS.set_num_threads(1)
-        try
+        # Raw vacuum matrix at each scan psi (singfac NOT applied; free_compute_total applies it analytically)
+        function vacuum_matrix!(i)
+            vac_inputs = Vacuum.VacuumInput(equil, psi_array[i], ctrl.mtheta_vacuum, ctrl.nzeta_vacuum, intr.mlow:intr.mhigh, intr.nlow:intr.nhigh)
+            @views wv_array[i, :, :] .= Vacuum.compute_vacuum_response(vac_inputs, intr.wall_settings; threaded=false, wall_cache).wv
+        end
+        if ctrl.nzeta_vacuum == 1 && Utilities._use_threads()
+            # The matrices are independent, so each is its own task; inner kernels stay single-threaded here.
             Threads.@threads :greedy for i in 1:(npsi+1)
                 vacuum_matrix!(i)
             end
-        finally
-            BLAS.set_num_threads(nblas)
+        else
+            foreach(vacuum_matrix!, 1:(npsi+1))
         end
-    else
-        foreach(vacuum_matrix!, 1:(npsi+1))
+
+        # Flatten 3D array to (npsi+1 × numpert_total^2) for series interpolant
+        wv_flat = reshape(wv_array, npsi + 1, intr.numpert_total^2)
+
+        # Complex series interpolant; the default CubicFit handles the endpoints
+        wvmat = cubic_interp(psi_array, Series(wv_flat); extrap=ExtendExtrap())
+
+        return wvmat
+    end
+end
+
+# True iff `A` is finite, nonzero, and satisfies ||A - A'||_F / ||A||_F <= rtol (zero allocations,
+# rescaled by max|A_ij| to avoid overflow/underflow).
+function _is_nearly_hermitian(A::AbstractMatrix{ComplexF64}, rtol::Float64=1e-12)
+    n = size(A, 1)
+    size(A, 2) == n || return false
+    scale = 0.0
+    @inbounds for idx in eachindex(A)
+        x = A[idx]
+        isfinite(x) || return false
+        ax = abs(x)
+        ax > scale && (scale = ax)
+    end
+    scale == 0.0 && return false
+    inv_scale = inv(scale)
+    norm_sq = 0.0
+    skew_sq = 0.0
+    @inbounds for j in 1:n
+        d = A[j, j] * inv_scale
+        norm_sq += abs2(d)
+        im_d = imag(d)
+        skew_sq += 4.0 * im_d * im_d
+        for i in (j+1):n
+            a = A[i, j] * inv_scale
+            b = A[j, i] * inv_scale
+            norm_sq += abs2(a) + abs2(b)
+            skew_sq += 2.0 * abs2(a - conj(b))
+        end
+    end
+    return norm_sq > 0.0 && sqrt(skew_sq / norm_sq) <= rtol
+end
+
+# Minimum eigenvalue of the Hermitian vacuum pencil (Hermitian(wv), L*L'), clamped to >= 0,
+# overwriting `work` (N×N) in place. Mirrors the upper triangle of `wv` to match `Hermitian(wv)`.
+function _vacuum_min_eigenvalue!(work::Matrix{ComplexF64}, wv::AbstractMatrix{ComplexF64}, L)
+    n = size(work, 1)
+    @inbounds for j in 1:n
+        work[j, j] = ComplexF64(real(wv[j, j]), 0.0)
+        for i in 1:(j-1)
+            u = wv[i, j]
+            work[i, j] = u
+            work[j, i] = conj(u)
+        end
+    end
+    ldiv!(L, work)
+    rdiv!(work, L')
+    return max(0.0, minimum(eigvals!(Hermitian(work))))
+end
+
+# Solve the generalized total-energy pencil (wp + wv, Nmat) and vacuum pencil (wv, Nmat) for
+# the least-stable mode energies. Reuses one Cholesky factor of `Nmat` and Hermitian `eigen!`
+# when `wt = wp + wv` is Hermitian within 1e-12 relative Frobenius norm and `Nmat` is positive
+# definite; falls back cleanly to general `eigen(wt, Nmat)` otherwise.
+@with_pool pool function _solve_free_total_pencils(
+    wp::AbstractMatrix{ComplexF64},
+    wv::AbstractMatrix{ComplexF64},
+    Nmat::AbstractMatrix{ComplexF64}
+)
+    Npert = size(wp, 1)
+    wt = acquire!(pool, ComplexF64, Npert, Npert)
+    tmp_v = acquire!(pool, ComplexF64, Npert)
+    wt .= wp .+ wv
+
+    nmat_finite = true
+    @inbounds for idx in eachindex(Nmat)
+        if !isfinite(Nmat[idx])
+            nmat_finite = false
+            break
+        end
     end
 
-    # Flatten 3D array to (npsi+1 × numpert_total^2) for series interpolant
-    wv_flat = reshape(wv_array, npsi + 1, intr.numpert_total^2)
+    N_chol = acquire!(pool, ComplexF64, Npert, Npert)
+    F_N = if nmat_finite
+        copyto!(N_chol, Nmat)
+        cholesky!(Hermitian(N_chol); check=false)
+    else
+        nothing
+    end
+    nmat_pd = F_N !== nothing && issuccess(F_N)
 
-    # Complex series interpolant; the default CubicFit handles the endpoints
-    wvmat = cubic_interp(psi_array, Series(wv_flat); extrap=ExtendExtrap())
+    if nmat_pd && _is_nearly_hermitian(wt, 1e-12)
+        # Hermitian fast path: reuse L = F_N.L for both 0.5*(wt + wt') and wv.
+        @inbounds for j in 1:Npert
+            wt[j, j] = ComplexF64(real(wt[j, j]), 0.0)
+            for i in (j+1):Npert
+                h = 0.5 * (wt[i, j] + conj(wt[j, i]))
+                wt[i, j] = h
+                wt[j, i] = conj(h)
+            end
+        end
+        L = F_N.L
+        ldiv!(L, wt)
+        rdiv!(wt, L')
+        E1 = eigen!(Hermitian(wt))
+        total_eigenvalue = ComplexF64(E1.values[1])
 
-    return wvmat
+        v = acquire!(pool, ComplexF64, Npert)
+        copyto!(v, @view(E1.vectors[:, 1]))
+        ldiv!(L', v)
+        vnorm = real(dot(v, Nmat, v))
+        mul!(tmp_v, wp, v)
+        plasma_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+        mul!(tmp_v, wv, v)
+        vacuum_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+
+        vacuum_eigenvalue = _vacuum_min_eigenvalue!(wt, wv, L)
+        return (
+            total_eigenvalue=total_eigenvalue,
+            plasma_energy=plasma_energy,
+            vacuum_energy=vacuum_energy,
+            vacuum_eigenvalue=vacuum_eigenvalue
+        )
+    end
+
+    # Fallback: skewed (> 1e-12) or non-PD Nmat — general QZ eigensolve.
+    Ev = eigen(wt, Nmat)
+    evals_real = acquire!(pool, Float64, Npert)
+    eindex = acquire!(pool, Int, Npert)
+    @inbounds for i in 1:Npert
+        evals_real[i] = real(Ev.values[i])
+    end
+    sortperm!(eindex, evals_real; rev=true)
+    imin = eindex[Npert]
+    total_eigenvalue = ComplexF64(Ev.values[imin])
+
+    # Plasma and vacuum energy components for the leading eigenvector via power quotients:
+    # plasma_energy + vacuum_energy = total_eigenvalue (wt = wp + wv; λ = v'*wt*v / v'*N*v).
+    v = @view Ev.vectors[:, imin]
+    vnorm = real(dot(v, Nmat, v))
+    mul!(tmp_v, wp, v)
+    plasma_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+    mul!(tmp_v, wv, v)
+    vacuum_energy = ComplexF64(dot(v, tmp_v)) / vnorm
+
+    # Smallest eigenvalue of the vacuum matrix alone via the pencil (wv, N), clamped to zero.
+    vacuum_eigenvalue = if nmat_pd
+        _vacuum_min_eigenvalue!(wt, wv, F_N.L)
+    else
+        max(0.0, minimum(real.(eigvals(Matrix(Hermitian(wv)), Matrix(Hermitian(Nmat))))))
+    end
+
+    return (
+        total_eigenvalue=total_eigenvalue,
+        plasma_energy=plasma_energy,
+        vacuum_energy=vacuum_energy,
+        vacuum_eigenvalue=vacuum_eigenvalue
+    )
 end
 
 """
@@ -262,66 +427,33 @@ each step of the edge dW scan. The raw vacuum matrix comes from `odet.edge_scan.
 NamedTuple `(total_eigenvalue, plasma_energy, vacuum_energy, vacuum_eigenvalue)`.
 """
 @with_pool pool function free_compute_total(equil::Equilibrium.PlasmaEquilibrium, mats::MatrixSplines, intr::ForceFreeStatesInternal, odet::OdeState)
+    return Utilities.with_blas_threads(1) do
+        Npert = intr.numpert_total
+        wp = zeros!(pool, ComplexF64, Npert, Npert)
+        wv = zeros!(pool, ComplexF64, Npert, Npert)
+        Nmat = zeros!(pool, ComplexF64, Npert, Npert)
+        jmat_local = zeros!(pool, ComplexF64, 2 * intr.mpert - 1)
 
-    Npert = intr.numpert_total
-    wp = zeros!(pool, ComplexF64, Npert, Npert)
-    eigenvalues = zeros!(pool, ComplexF64, Npert)
-    wt = zeros!(pool, ComplexF64, Npert, Npert)
-    wv = zeros!(pool, ComplexF64, Npert, Npert)
-    Nmat = zeros!(pool, ComplexF64, Npert, Npert)
-    jmat_local = zeros!(pool, ComplexF64, 2 * intr.mpert - 1)
-    eindex = zeros!(pool, Int, Npert)
-    evals_real = zeros!(pool, Float64, Npert)
-    tmp_v = zeros!(pool, ComplexF64, Npert)
+        dV_dpsi = equil.profiles.dVdpsi_spline(odet.psifac)
 
-    dV_dpsi = equil.profiles.dVdpsi_spline(odet.psifac)
+        # Compute plasma response matrix
+        @views wp .= (odet.u[:, :, 2] / odet.u[:, :, 1]) ./ equil.psio^2
 
-    # Compute plasma response matrix
-    @views wp .= (odet.u[:, :, 2] / odet.u[:, :, 1]) ./ equil.psio^2
+        # Retrieve raw vacuum matrix from spline and apply singfac analytically at the local q.
+        # Singfac is not pre-applied in the spline (see free_compute_wv_spline) to avoid interpolating
+        # a zero-crossing function near rational surfaces, which would distort the peaks.
+        es = odet.edge_scan
+        es.wvmat(vec(wv), odet.psifac; hint=es.wv_hint)
+        q_at_psifac = equil.profiles.q_spline(odet.psifac)
+        # Scale by (m - n*q)(m' - n'*q) [Chance Phys. Plasmas 1997 2161 eq. 126]
+        singfac = vec((intr.mlow:intr.mhigh) .- q_at_psifac .* (intr.nlow:intr.nhigh)')
+        wv .*= singfac .* singfac'
 
-    # Retrieve raw vacuum matrix from spline and apply singfac analytically at the local q.
-    # Singfac is not pre-applied in the spline (see free_compute_wv_spline) to avoid interpolating
-    # a zero-crossing function near rational surfaces, which would distort the peaks.
-    es = odet.edge_scan
-    es.wvmat(vec(wv), odet.psifac; hint=es.wv_hint)
-    q_at_psifac = equil.profiles.q_spline(odet.psifac)
-    # Scale by (m - n*q)(m' - n'*q) [Chance Phys. Plasmas 1997 2161 eq. 126]
-    singfac = vec((intr.mlow:intr.mhigh) .- q_at_psifac .* (intr.nlow:intr.nhigh)')
-    wv .*= singfac .* singfac'
+        # Local power-normalization matrix N(ψ) from the Jacobian Fourier band spline, so the
+        # power quotient uses the same surface as W (see power_norm_matrix!)
+        mats.ideal.J_spline(jmat_local, odet.psifac; hint=mats._hint)
+        power_norm_matrix!(Nmat, jmat_local, intr.mpert, intr.npert, dV_dpsi)
 
-    # Local power-normalization matrix N(ψ) from the Jacobian Fourier band spline, so the
-    # power quotient uses the same surface as W (see power_norm_matrix!)
-    mats.ideal.J_spline(jmat_local, odet.psifac; hint=mats._hint)
-    power_norm_matrix!(Nmat, jmat_local, intr.mpert, intr.npert, dV_dpsi)
-
-    # Total energy matrix and generalized eigen-decomposition of the pencil (W, N) — the
-    # eigenvalues are power-normalized, Jacobian-invariant mode energies
-    wt .= wp .+ wv
-    Ev = eigen(wt, Nmat)
-
-    # Sort eigenvalues by descending real part
-    @inbounds for i in 1:Npert
-        evals_real[i] = real(Ev.values[i])
+        return _solve_free_total_pencils(wp, wv, Nmat)
     end
-    sortperm!(eindex, evals_real; rev=true)
-    for ipert in 1:Npert
-        wt[:, ipert] .= Ev.vectors[:, eindex[Npert+1-ipert]]
-        eigenvalues[ipert] = Ev.values[eindex[Npert+1-ipert]]
-    end
-
-    # Plasma and vacuum energy components for the leading eigenvector via power quotients:
-    # plasma_energy + vacuum_energy = total_eigenvalue (wt = wp + wv; λ = v'*wt*v / v'*N*v).
-    v = @view wt[:, 1]
-    vnorm = real(dot(v, Nmat, v))
-    mul!(tmp_v, wp, v)
-    plasma_energy = ComplexF64(dot(v, tmp_v)) / vnorm
-    mul!(tmp_v, wv, v)
-    vacuum_energy = ComplexF64(dot(v, tmp_v)) / vnorm
-
-    # Smallest eigenvalue of the vacuum matrix alone via the pencil (wv, N), so all four outputs
-    # share the power-normalized units. The singfac-scaled wv should be PSD by construction
-    # (congruence of PSD wv_raw); clamp numerical noise to zero.
-    vacuum_eigenvalue = max(0.0, minimum(real.(eigvals(Hermitian(wv), Hermitian(Nmat)))))
-
-    return (total_eigenvalue=eigenvalues[1], plasma_energy=plasma_energy, vacuum_energy=vacuum_energy, vacuum_eigenvalue=vacuum_eigenvalue)
 end

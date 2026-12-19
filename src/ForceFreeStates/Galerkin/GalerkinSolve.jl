@@ -8,9 +8,14 @@
 """
     gal_make_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge)
 
-Assemble the global banded matrix and RHS. For each cell: Gauss-Lobatto Hermite stiffness
-(`gal_gauss_quad!`), then the resonant (`gal_resonant!`) or extension (`gal_extension!`) contributions;
-then the boundary conditions and the scatter into `ws.mat`/`ws.rhs`. Port of `gal_make_arrays`.
+Assemble the global banded matrix and RHS through the streamed cell-by-cell assembly
+(`gal_stream_arrays!`), into `ws.mat`/`ws.rhs`. Kept as the public entry point; `galerkin_solve` uses
+the compact lower-band path directly. Port of `gal_make_arrays`.
+
+Throws `ArgumentError` when `ws.mat` is the compact lower band (`kl+1` rows) but the system cannot
+be represented there: a non-Hermitian off-diagonal block or a nonzero RHS on a fixed (Dirichlet)
+row. Pass full-band storage (`3*kl+1` rows) to use `gal_scaled_lu_solve!`, or call
+`gal_stream_arrays!` directly and handle its `ok` return value.
 """
 function gal_make_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
     intr::ForceFreeStatesInternal, asymps::Vector{GalSingAsymp}, sings::Vector{SingType},
@@ -18,24 +23,30 @@ function gal_make_arrays!(ws::GalWorkspace, ctrl::ForceFreeStatesControl, equil,
 
     mpert = intr.numpert_total
     msing = length(ws.intvl) - 1
-    profiles = equil.profiles
-    nodes, weights = gausslobatto(ws.nq + 1)
-
-    for ising in 0:msing
-        for (ix, cell) in enumerate(ws.intvl[ising+1].cells)
-            swap_edge = (ising == msing && ix == ws.nx)
-            gal_gauss_quad!(cell, mats, profiles, intr, nodes, weights, swap_edge)
-            if cell.etype == GCT_RES
-                gal_resonant!(cell, ising, mats, profiles, intr, asymps, sings, nn, ctrl.algorithm.tol, ctrl.algorithm.gnstep, intr.verbose)
-            elseif cell.etype == GCT_EXT || cell.etype == GCT_EXT1 || cell.etype == GCT_EXT2
-                gal_extension!(cell, ising, mats, profiles, intr, asymps, sings, nn, nodes, weights)
-            end
+    ncoil = ws.nsol - 2 * msing
+    full = size(ws.mat, 1) != ws.kl + 1
+    fixed = falses(ws.ndim)
+    axis_map = ws.intvl[1].cells[1].map
+    for ipert in 1:mpert
+        fixed[axis_map[ipert, 1]] = true
+    end
+    if ncoil > 0 || wv_edge === nothing
+        edge_map = ws.intvl[msing+1].cells[ws.nx].map
+        for ipert in 1:mpert
+            fixed[edge_map[ipert, 4]] = true
         end
     end
-
-    gal_set_boundary!(ws, mpert, wv_edge)
-    gal_assemble_mat!(ws, mpert)
-    gal_assemble_rhs!(ws, mpert)
+    cell_mat = Array{ComplexF64}(undef, mpert, mpert, ws.np + 1, ws.np + 1)
+    ok = gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+        ws.mat, ws.rhs, fixed, cell_mat, full)
+    if !full && !ok
+        throw(
+            ArgumentError(
+                "gal_make_arrays!: compact lower-band ws.mat cannot represent this system " *
+                "(non-Hermitian or nonzero fixed-row RHS); pass full-band ws.mat (3*kl+1 rows) " *
+                "or call gal_stream_arrays! directly")
+        )
+    end
     return ws
 end
 
@@ -63,6 +74,15 @@ cut solution, for a later `MatchProblem`'s composite inner profiles.
 """
 function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
     intr::ForceFreeStatesInternal; wv=nothing, cut_solution::Bool=false)
+    # BLAS is only used in the final banded factorization/solve; run it with one thread and restore
+    # the caller's setting even if the solve throws.
+    return Utilities.with_blas_threads(1) do
+        _galerkin_solve(ctrl, equil, mats, intr; wv, cut_solution)
+    end
+end
+
+function _galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines,
+    intr::ForceFreeStatesInternal; wv=nothing, cut_solution::Bool=false)
 
     intr.npert == 1 || error("galerkin_solve: only single-n (npert == 1) is supported")
     validate_algorithm(ctrl)
@@ -79,20 +99,22 @@ function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines
 
     intr.verbose && @info "Starting outer-region Galerkin Δ′ solve (msing=$msing, automatic factorization)"
 
-    # Per-surface two-sided asymptotic series (sig = ±1). Each side uses its own resonant block.
+    # Per-surface two-sided asymptotic series (sig = ±1). Each side uses its own resonant block,
+    # sharing one set of F, G, K spline derivatives 0..3 per surface.
     asymps = GalSingAsymp[]
     for s in sings
         sing_order = ctrl.frobenius_order
-        ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order)
+        derivs = _eval_surface_matrix_derivs(mats, s.psifac, mpert)
+        ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order, surface_derivs=derivs)
         if ctrl.algorithm.frobenius_order_ceiling
             # The order is raised for high-Mercier-index surfaces
             order = ctrl.frobenius_order + ceil(Int, 2 * real(ar.alpha[1]))
             if order > ctrl.frobenius_order
                 sing_order = order
-                ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order)
+                ar = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=1.0, sing_order=sing_order, surface_derivs=derivs)
             end
         end
-        al = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=-1.0, sing_order=sing_order)
+        al = compute_sing_asymptotics(s, ctrl, equil, mats, intr; sig=-1.0, sing_order=sing_order, surface_derivs=derivs)
         push!(asymps, GalSingAsymp(ar, al))
     end
 
@@ -105,19 +127,15 @@ function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines
     # the edge value DOF in one poloidal mode; the recorded plasma response is the coil block of Δ_gw.
     ncoil = ctrl.algorithm.rpec_flag ? mpert : 0
     nsol = 2 * msing + ncoil
-    intvl = [GalInterval(zeros(Float64, nx + 1), zeros(Float64, nx + 1), [GalCell(mpert) for _ in 1:nx])
-             for _ in 0:msing]
-    ws = GalWorkspace("auto", nx, ctrl.algorithm.nq, np, 0, kl, ku, ldab, nsol,
+    intvl = [GalInterval(zeros(Float64, nx + 1), zeros(Float64, nx + 1),
+        [GalCell(mpert; alloc_mat=false) for _ in 1:nx]) for _ in 0:msing]
+    ws = GalWorkspace("auto", nx, ctrl.algorithm.nq, np, 0, kl, ku, kl + 1, nsol,
         intvl, Matrix{ComplexF64}(undef, 0, 0), Matrix{ComplexF64}(undef, 0, 0), Matrix{ComplexF64}(undef, 0, 0))
 
     for ising in 0:msing
         gal_make_grid!(ws.intvl[ising+1], ising, msing, sings, nn, psilow, psihigh, ctrl)
     end
     gal_make_map!(ws, mpert)
-
-    ws.mat = zeros(ComplexF64, ldab, ws.ndim)
-    ws.rhs = zeros(ComplexF64, ws.ndim, nsol)
-    ws.sol = zeros(ComplexF64, ws.ndim, nsol)
 
     # Free-boundary edge term wvac·psio² (wv is already singfac-scaled at qlim in free_run).
     # rpec passes wv_edge=nothing; gal_set_boundary! then applies the identity edge AND injects the coil
@@ -127,11 +145,47 @@ function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines
         wv_edge = Matrix{ComplexF64}(wv .* equil.psio^2)
     end
 
-    gal_make_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge)
+    # Dirichlet DOFs (identity rows): axis, plus the edge when rpec or fixed-boundary. Free-boundary
+    # edge DOFs remain unknowns (the vacuum block is added to their diagonal).
+    fixed = falses(ws.ndim)
+    axis_map = ws.intvl[1].cells[1].map
+    for ipert in 1:mpert
+        fixed[axis_map[ipert, 1]] = true
+    end
+    if ncoil > 0 || wv_edge === nothing
+        edge_map = ws.intvl[msing+1].cells[ws.nx].map
+        for ipert in 1:mpert
+            fixed[edge_map[ipert, 4]] = true
+        end
+    end
+
+    # Single RHS/solution buffer and the compact lower Hermitian band (ldab = kl + 1).
+    ws.sol = zeros(ComplexF64, ws.ndim, nsol)
+    ws.rhs = ws.sol
+    ws.mat = zeros(ComplexF64, kl + 1, ws.ndim)
+    cell_mat = Array{ComplexF64}(undef, mpert, mpert, np + 1, np + 1)
+
+    ok = gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+        ws.mat, ws.sol, fixed, cell_mat, false)
+    if ok && gal_zpbtrf!(ws.mat, ws.kl)
+        gal_zpbtrs!(ws.mat, ws.kl, ws.sol)
+        ws.solver = "cholesky"
+    else
+        @info "Galerkin off-diagonal entries are not Hermitian or the real-diagonal system is not positive definite; solving by LU"
+        # Rare pathological fallback: reassemble the full band and solve exactly as gal_banded_solve! would.
+        ws.ldab = ldab
+        ws.mat = zeros(ComplexF64, ldab, ws.ndim)
+        fill!(ws.sol, 0)
+        gal_stream_arrays!(ws, ctrl, equil, mats, intr, asymps, sings, nn, wv_edge,
+            ws.mat, ws.sol, fixed, cell_mat, true)
+        gal_scaled_lu_solve!(ws.mat, ws.sol, ws.kl, ws.ku)
+        ws.solver = "LU"
+    end
+    ws.rhs = ws.sol
 
     if intr.verbose
-        offdbg = ws.kl + ws.ku + 1
-        @info "Galerkin assembly: ndim=$(ws.ndim) nsol=$nsol kl=$(ws.kl) ldab=$(ws.ldab) |rhs|=$(norm(ws.rhs))"
+        offdbg = ws.solver == "cholesky" ? 1 : ws.kl + ws.ku + 1
+        @info "Galerkin assembly: ndim=$(ws.ndim) nsol=$nsol kl=$(ws.kl) ldab=$(ws.ldab) |rhs|=$(norm(ws.sol))"
         for ising in 0:msing
             for cell in ws.intvl[ising+1].cells
                 if cell.etype == GCT_RES || cell.etype == GCT_EXT
@@ -140,10 +194,6 @@ function galerkin_solve(ctrl::ForceFreeStatesControl, equil, mats::MatrixSplines
             end
         end
     end
-
-    # --- banded solve (gal.f) ---
-    ws.sol .= ws.rhs
-    ws.solver = gal_banded_solve!(ws.mat, ws.sol, ws.kl, ws.ku, "auto")
     intr.verbose && @info "Galerkin banded solve: $(ws.solver)"
 
     # --- extract Δ′ from the small resonant coefficients (gal.f) ---
@@ -354,7 +404,7 @@ function gal_cholesky_solve!(mat::Matrix{ComplexF64}, sol::AbstractVecOrMat{Comp
         for i in (j+1):min(n, j + kl)
             isfinite(a(i, j)) && isfinite(a(j, i)) || return false
             fixed[i] || fixed[j] ||
-                abs(a(i, j) - conj(a(j, i))) <= 1e-10 * sqrt(abs(a(i, i))) * sqrt(abs(a(j, j))) || return false
+                _hermitian_pair_ok(a(i, j), a(j, i), a(i, i), a(j, j)) || return false
         end
     end
     ab = zeros(ComplexF64, kl + 1, n)
@@ -384,12 +434,151 @@ function gal_zpbtrf!(AB::Matrix{ComplexF64}, kd::Int)
     return info[] == 0
 end
 
-function gal_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
+# Direct LAPACK zpbtrs call on one contiguous block of RHS columns (retained as reference for tests).
+function _gal_zpbtrs_lapack!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
     info = Ref{LinearAlgebra.BlasInt}()
     ccall((LinearAlgebra.BLAS.@blasfunc(zpbtrs_), LinearAlgebra.libblastrampoline), Cvoid,
         (Ref{UInt8}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Ptr{ComplexF64},
             Ref{LinearAlgebra.BlasInt}, Ptr{ComplexF64}, Ref{LinearAlgebra.BlasInt}, Ref{LinearAlgebra.BlasInt}, Clong),
-        'L', size(AB, 2), kd, size(B, 2), AB, max(1, stride(AB, 2)), B, max(1, stride(B, 2)), info, 1)
+        'L', size(AB, 2), kd, size(B, 2), AB, max(1, stride(AB, 2)), pointer(B), max(1, stride(B, 2)), info, 1)
     LAPACK.chklapackerror(info[])
     return B
+end
+
+# Blocked BLAS-3 kernel for `gal_zpbtrs_blocked!` on a unit-stride matrix `B` (`kl >= 1`, `n >= 1`).
+# Partitions the lower-band Cholesky factor `L` into `kl × kl` diagonal (`L_kk`, lower triangular) and
+# subdiagonal (`E_k`, upper triangular) tiles using one reusable `min(kl, n) × min(kl, n)` scratch tile,
+# streaming `AB` only twice via `BLAS.trsm!` + `BLAS.gemm!` instead of `2 * nrhs` BLAS-2 `ztbsv` passes.
+@with_pool pool function _gal_zpbtrs_blocked_mat!(AB::Matrix{ComplexF64}, kl::Int, B::StridedMatrix{ComplexF64})
+    n = size(AB, 2)
+    bsize = min(kl, n)
+    T = acquire!(pool, ComplexF64, bsize, bsize)
+
+    # Forward solve: L * Y = B
+    i0 = 1
+    while i0 <= n
+        i1 = min(i0 + kl - 1, n)
+        m = i1 - i0 + 1
+        @inbounds for j_loc in 1:m
+            j = i0 + j_loc - 1
+            for i_loc in j_loc:m
+                T[i_loc, j_loc] = AB[1+i_loc-j_loc, j]
+            end
+        end
+        Bk = @view B[i0:i1, :]
+        BLAS.trsm!('L', 'L', 'N', 'N', one(ComplexF64), @view(T[1:m, 1:m]), Bk)
+        if i1 < n
+            j0 = i1 + 1
+            j1 = min(j0 + kl - 1, n)
+            m2 = j1 - j0 + 1
+            # Subdiagonal block E_k[r, c] = L[j0+r-1, i0+c-1] is nonzero only for r <= c (upper triangular).
+            @inbounds for c_loc in 1:m
+                j = i0 + c_loc - 1
+                rmax = min(m2, c_loc)
+                for r_loc in 1:rmax
+                    T[r_loc, c_loc] = AB[1+(j0+r_loc-1)-j, j]
+                end
+                for r_loc in (rmax+1):m2
+                    T[r_loc, c_loc] = zero(ComplexF64)
+                end
+            end
+            BLAS.gemm!('N', 'N', -one(ComplexF64), @view(T[1:m2, 1:m]), Bk, one(ComplexF64), @view(B[j0:j1, :]))
+        end
+        i0 += kl
+    end
+
+    # Backward solve: L^H * X = Y
+    nblk = cld(n, kl)
+    for blk in nblk:-1:1
+        i0 = (blk - 1) * kl + 1
+        i1 = min(i0 + kl - 1, n)
+        m = i1 - i0 + 1
+        Bk = @view B[i0:i1, :]
+        if i1 < n
+            j0 = i1 + 1
+            j1 = min(j0 + kl - 1, n)
+            m2 = j1 - j0 + 1
+            @inbounds for c_loc in 1:m
+                j = i0 + c_loc - 1
+                rmax = min(m2, c_loc)
+                for r_loc in 1:rmax
+                    T[r_loc, c_loc] = AB[1+(j0+r_loc-1)-j, j]
+                end
+                for r_loc in (rmax+1):m2
+                    T[r_loc, c_loc] = zero(ComplexF64)
+                end
+            end
+            BLAS.gemm!('C', 'N', -one(ComplexF64), @view(T[1:m2, 1:m]), @view(B[j0:j1, :]), one(ComplexF64), Bk)
+        end
+        @inbounds for j_loc in 1:m
+            j = i0 + j_loc - 1
+            for i_loc in j_loc:m
+                T[i_loc, j_loc] = AB[1+i_loc-j_loc, j]
+            end
+        end
+        BLAS.trsm!('L', 'L', 'C', 'N', one(ComplexF64), @view(T[1:m, 1:m]), Bk)
+    end
+    return B
+end
+
+"""
+    gal_zpbtrs_blocked!(AB, kl, B) -> B
+
+Solve `L * Lᴴ * X = B` in place for a lower-band Cholesky factor `AB` (`(ldab, n)` with `ldab >= kl + 1`,
+`L[j + d, j] = AB[1 + d, j]`) using blocked `kl × kl` BLAS-3 `trsm!` + `gemm!` forward/back substitution
+with a single reusable `min(kl, n) × min(kl, n)` scratch tile. Handles `kl == 0`, `n < kl`, `nrhs == 1`,
+and partial last blocks. Caller owns BLAS thread count (`Utilities.with_blas_threads(1)`).
+"""
+function gal_zpbtrs_blocked!(AB::Matrix{ComplexF64}, kl::Int, B::AbstractVecOrMat{ComplexF64})
+    n = size(AB, 2)
+    kl >= 0 || throw(ArgumentError("gal_zpbtrs_blocked!: kl must be non-negative (got $kl)"))
+    size(AB, 1) >= kl + 1 ||
+        throw(DimensionMismatch("gal_zpbtrs_blocked!: AB requires at least $(kl + 1) rows, got $(size(AB, 1))"))
+    size(B, 1) == n ||
+        throw(DimensionMismatch("gal_zpbtrs_blocked!: AB has $n columns, B has $(size(B, 1)) rows"))
+    (n == 0 || size(B, 2) == 0) && return B
+
+    if kl == 0
+        @inbounds for c in axes(B, 2), j in 1:n
+            d = AB[1, j]
+            B[j, c] = (B[j, c] / d) / conj(d)
+        end
+        return B
+    end
+
+    if B isa StridedVector{ComplexF64} && stride(B, 1) == 1
+        _gal_zpbtrs_blocked_mat!(AB, kl, reshape(B, n, 1))
+    elseif B isa StridedMatrix{ComplexF64} && stride(B, 1) == 1
+        _gal_zpbtrs_blocked_mat!(AB, kl, B)
+    else
+        Btmp = B isa AbstractVector ? reshape(collect(ComplexF64, B), n, 1) : Matrix{ComplexF64}(B)
+        _gal_zpbtrs_blocked_mat!(AB, kl, Btmp)
+        copyto!(B, Btmp)
+    end
+    return B
+end
+
+"""
+    gal_zpbtrs!(AB, kd, B) -> B
+
+Solve the factored compact lower-band Hermitian system in place using blocked BLAS-3 substitution
+(`gal_zpbtrs_blocked!`). Multiple RHS columns are independent: with more than one Julia thread they
+are split into contiguous column chunks and solved in parallel via `:greedy` scheduling, while BLAS
+itself stays single-threaded so the two levels cannot oversubscribe.
+"""
+function gal_zpbtrs!(AB::Matrix{ComplexF64}, kd::Int, B::AbstractVecOrMat{ComplexF64})
+    return Utilities.with_blas_threads(1) do
+        ncol = size(B, 2)
+        if B isa StridedMatrix{ComplexF64} && stride(B, 1) == 1 && ncol > 1 && Utilities._use_threads()
+            nchunk = min(Threads.nthreads(), ncol)
+            Threads.@threads :greedy for t in 1:nchunk
+                c1 = div((t - 1) * ncol, nchunk) + 1
+                c2 = div(t * ncol, nchunk)
+                gal_zpbtrs_blocked!(AB, kd, @view B[:, c1:c2])
+            end
+        else
+            gal_zpbtrs_blocked!(AB, kd, B)
+        end
+        B
+    end
 end

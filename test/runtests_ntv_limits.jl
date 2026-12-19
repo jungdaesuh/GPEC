@@ -246,4 +246,147 @@ using HDF5
         end
     end
 
+    @testset "scan spline caching and bit-exact reuse" begin
+        # rotation_shift builds the scan spline once rather than on every Brent evaluation.
+        EF._reset_ntv_scan_spline_builds!()
+        Δ_cached = EF.rotation_shift(scanned, 3.0; torque_budget=T0)
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 1
+
+        # efc_current_curve builds at most two splines (one :residual, one :full) across all points and limits.
+        EF._reset_ntv_scan_spline_builds!()
+        curve_cached = EF.efc_current_curve(scanned; delta_threshold=δt, torque_budget=T0, delta_max=10, npoints=50)
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 2
+        @test curve_cached.with_ntv > 0 && curve_cached.torque_only > 0
+        @test all(isfinite, curve_cached.current_ntv)
+
+        # Cached spline evaluation matches direct uncached torque_at bit-for-bit, including short 3-point linear fallback.
+        spl_res = EF._scan_spline(scanned, :residual)
+        EF._reset_ntv_scan_spline_builds!()
+        for d in (-5.5e4, -2.0e4, 0.0, 1.23e4, 5.9e4, 7.0e4)
+            EF.torque_at(scanned, d; _spl=spl_res)
+        end
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 0
+        for d in (-5.5e4, -2.0e4, 0.0, 1.23e4, 5.9e4, 7.0e4)
+            @test isequal(EF.torque_at(scanned, d; _spl=spl_res), EF.torque_at(scanned, d))
+        end
+        Δ3 = [-4.0e4, 0.0, 4.0e4]
+        short_scan = EF.EFCCoupling("short", 2.0e-5, 40.0, 0.05, 0.02, Δ3, 2.5 .* Tlin.(Δ3), Tlin.(Δ3), ω_ref, ω_off, Float64[], zeros(0, 1), zeros(0, 1))
+        EF._reset_ntv_scan_spline_builds!()
+        Δ3_shift = EF.rotation_shift(short_scan, 3.0; torque_budget=T0)
+        @test EF._NTV_SCAN_SPLINE_BUILDS[] == 1
+        @test isfinite(Δ3_shift) && Δ3_shift < 0
+
+        # Explicit :torque_balance on a scanless coupling still throws ArgumentError (not spline construction error).
+        @test_throws ArgumentError EF.correction_current(2δt, c; delta_threshold=δt, torque_budget=T0, model=:torque_balance)
+        @test_throws ArgumentError EF.max_correctable_overlap(c; delta_threshold=δt, torque_budget=T0, model=:torque_balance)
+    end
+
+    @testset "Δω-invariant _SurfaceBounceCache parity, reuse, and key isolation" begin
+        E = GPEC.Equilibrium
+        KF = GPEC.KineticForces
+
+        eq_cfg = E.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+            grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995, mpsi=16, mtheta=64, flux_surface_rtol=1e-7)
+        equil1 = E.PlasmaEquilibrium(eq_cfg, E.SolovevConfig())
+        equil2 = E.PlasmaEquilibrium(eq_cfg, E.SolovevConfig(; q0=2.1))
+
+        psi_k = collect(range(0.0, 1.0; length=21))
+        kdata = E.KineticProfileData(;
+            psi=psi_k,
+            n_i=@.(5.0e19 * (1.0 - 0.5 * psi_k)),
+            n_e=@.(5.5e19 * (1.0 - 0.5 * psi_k)),
+            T_i=@.(2.0e3 * (1.0 - 0.5 * psi_k)),
+            T_e=@.(2.5e3 * (1.0 - 0.5 * psi_k)),
+            omega_E=@.(2.0e4 * (1.0 - 0.4 * psi_k)))
+        kprof = E.kinetic_profile_splines(kdata; zi=1, zimp=6, mi=2, mimp=12, chi1=2π * equil1.psio)
+        sp_ion = E.ResolvedNTVSpecies(1, 2, false, "D", kprof)
+        sp_ele = E.ResolvedNTVSpecies(-1, 0, true, "e", kprof)
+
+        function _make_pert_intr(eq, scale_re, scale_im)
+            intr = KF.KineticForcesInternal(eq; verbose=false)
+            intr.mlow, intr.mhigh, intr.mpert = -2, 2, 5
+            intr.nlow, intr.nhigh, intr.npert, intr.numpert_total = 1, 1, 1, 5
+            intr.mfac = collect(-2:2)
+            intr.psilow, intr.psilim = 0.1, 0.9
+            intr.sing_psis = Float64[]
+            psi_p = collect(range(0.0, 1.0; length=17))
+            db_mat = [ComplexF64(scale_re * (1 + k) * (0.2 + p), scale_im * k) for p in psi_p, k in 1:5]
+            dv_mat = [ComplexF64(0.5 * scale_re * (0.3 + p), -0.5 * scale_im * k) for p in psi_p, k in 1:5]
+            intr.dbob_m = cubic_interp(psi_p, Series(db_mat); extrap=ExtendExtrap())
+            intr.divx_m = cubic_interp(psi_p, Series(dv_mat); extrap=ExtendExtrap())
+            return intr
+        end
+
+        kf_full = _make_pert_intr(equil1, 0.05, 0.01)
+        kf_res = _make_pert_intr(equil1, 0.02, -0.015)
+        kf_ctrl = KF.KineticForcesControl(; bounce_harmonic_max=2, rtol_psi=1e-1, rtol_pitch=1e-2, axis_validity_suppression=false)
+
+        # Bit-exact (0.0 ULP) parity between cached and uncached ntv_torque_state across Δω shifts,
+        # distinct perturbations (kf_full / kf_res), and multi-species, with positive cache reuse.
+        cache = KF._SurfaceBounceCache(equil1)
+        for Δω in (-4.0e4, 0.0, 4.0e4)
+            u_full = EF.ntv_torque_state(kf_full, kf_ctrl, equil1, kprof, [sp_ion, sp_ele], Δω)
+            u_res = EF.ntv_torque_state(kf_res, kf_ctrl, equil1, kprof, [sp_ion, sp_ele], Δω)
+
+            cache.capture_orbits = true
+            c_full = EF.ntv_torque_state(kf_full, kf_ctrl, equil1, kprof, [sp_ion, sp_ele], Δω; _surface_cache=cache)
+            cache.capture_orbits = false
+            c_res = EF.ntv_torque_state(kf_res, kf_ctrl, equil1, kprof, [sp_ion, sp_ele], Δω; _surface_cache=cache)
+            KF._clear_orbit_cache!(cache)
+            @test isempty(cache.orbit_geoms)
+
+            rf_u = u_full.method_results["fgar"]
+            rf_c = c_full.method_results["fgar"]
+            rr_u = u_res.method_results["fgar"]
+            rr_c = c_res.method_results["fgar"]
+            @test rf_c.total_torque === rf_u.total_torque
+            @test rf_c.total_energy === rf_u.total_energy
+            @test rf_c.dtdpsi == rf_u.dtdpsi
+            @test rr_c.total_torque === rr_u.total_torque
+            @test rr_c.total_energy === rr_u.total_energy
+            @test rr_c.dtdpsi == rr_u.dtdpsi
+            @test rf_c.total_torque != rr_c.total_torque
+        end
+        @test cache.scalar_hits[] > 0
+        @test cache.orbit_hits[] > 0
+
+        # Cache-key validity guards: wrong equilibrium must throw ArgumentError (both batched and direct).
+        @test_throws ArgumentError EF.ntv_torque_state(kf_full, kf_ctrl, equil2, kprof, [sp_ion], 0.0; _surface_cache=cache)
+        @test_throws ArgumentError KF._torque_surface(0.42, 1, 2, false, "fgar", equil2, kf_full, kprof;
+            need_matrices=false, n=1, nl=2, _surface_cache=cache)
+
+        # In-place mutation of intr.dbob_m must invalidate any cached scalar entry for that intr.
+        s_before = KF._torque_surface(0.42, 1, 2, false, "fgar", equil1, kf_full, kprof;
+            need_matrices=false, n=1, nl=2, _surface_cache=cache)
+        kf_mut = _make_pert_intr(equil1, 0.05, 0.01)
+        s_mut1 = KF._torque_surface(0.42, 1, 2, false, "fgar", equil1, kf_mut, kprof;
+            need_matrices=false, n=1, nl=2, _surface_cache=cache)
+        psi_p = collect(range(0.0, 1.0; length=17))
+        kf_mut.dbob_m = cubic_interp(psi_p, Series([ComplexF64(0.15 * k, 0.02) for _ in psi_p, k in 1:5]); extrap=ExtendExtrap())
+        s_mut2 = KF._torque_surface(0.42, 1, 2, false, "fgar", equil1, kf_mut, kprof;
+            need_matrices=false, n=1, nl=2, _surface_cache=cache)
+        s_mut2_ref = KF._torque_surface(0.42, 1, 2, false, "fgar", equil1, kf_mut, kprof;
+            need_matrices=false, n=1, nl=2, _surface_cache=nothing)
+        @test s_mut2.dbob_m_f == s_mut2_ref.dbob_m_f
+        @test s_mut2.dbob_m_f != s_mut1.dbob_m_f
+        @test s_mut2.shared_fbnce.fbnce.y == s_mut2_ref.shared_fbnce.fbnce.y
+        @test s_before.shared_fbnce !== nothing
+
+        # Distinct method / nl / wdfac / divxfac keys must never cross-contaminate.
+        s_fgar = KF._torque_surface(0.42, 1, 2, false, "fgar", equil1, kf_full, kprof;
+            need_matrices=false, n=1, nl=2, wdfac=1.0, divxfac=1.0, _surface_cache=cache)
+        s_tgar = KF._torque_surface(0.42, 1, 2, false, "tgar", equil1, kf_full, kprof;
+            need_matrices=false, n=1, nl=2, wdfac=1.0, divxfac=1.0, _surface_cache=cache)
+        s_wdf = KF._torque_surface(0.42, 1, 2, false, "fgar", equil1, kf_full, kprof;
+            need_matrices=false, n=1, nl=2, wdfac=0.5, divxfac=1.0, _surface_cache=cache)
+        s_tgar_ref = KF._torque_surface(0.42, 1, 2, false, "tgar", equil1, kf_full, kprof;
+            need_matrices=false, n=1, nl=2, wdfac=1.0, divxfac=1.0, _surface_cache=nothing)
+        s_wdf_ref = KF._torque_surface(0.42, 1, 2, false, "fgar", equil1, kf_full, kprof;
+            need_matrices=false, n=1, nl=2, wdfac=0.5, divxfac=1.0, _surface_cache=nothing)
+        @test s_tgar.shared_fbnce.fbnce.y == s_tgar_ref.shared_fbnce.fbnce.y
+        @test s_wdf.shared_fbnce.fbnce.y == s_wdf_ref.shared_fbnce.fbnce.y
+        @test s_fgar.shared_fbnce.fbnce.y != s_tgar.shared_fbnce.fbnce.y
+        @test s_fgar.shared_fbnce.fbnce.y != s_wdf.shared_fbnce.fbnce.y
+    end
+
 end

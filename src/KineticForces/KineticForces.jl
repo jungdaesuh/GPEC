@@ -28,6 +28,11 @@ include("KineticForcesStructs.jl")
 include("Utils.jl")
 include("Output.jl")
 
+# EnergyIntegration precompiles its kernels during inclusion. Define the threshold first
+# so Julia 1.11 can specialize their comparisons without boxing Float64 values.
+# Treat-as-zero threshold for singular denominators and degenerate coefficients.
+const SINGULAR_EPS = 1e-30
+
 # Core library functions
 include("BounceAveraging.jl")
 include("Torque.jl")
@@ -48,9 +53,6 @@ const twopi = 2π
 const μ₀ = 4e-7 * π
 const rad2deg = 180 / π
 const deg2rad = π / 180
-
-# Treat-as-zero threshold for singular denominators and degenerate coefficients.
-const SINGULAR_EPS = 1e-30
 
 export kinetic_torque, KineticForcesResult
 

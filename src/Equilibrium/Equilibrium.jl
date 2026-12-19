@@ -21,15 +21,15 @@ module Equilibrium
 
 # --- Module-level Dependencies ---
 
-using Printf, OrdinaryDiffEq, DiffEqCallbacks, LinearAlgebra, HDF5
+using Printf, OrdinaryDiffEqVerner, OrdinaryDiffEqLowOrderRK, DiffEqCallbacks, LinearAlgebra, HDF5
+using OrdinaryDiffEqVerner: @muladd, @..
 using Statistics: median
 using Roots
 using TOML
 using FastInterpolations
 using AdaptiveArrayPools
-import StaticArrays: @MMatrix, SVector
+import StaticArrays: @MMatrix, SMatrix, SVector
 import ..Utilities
-import IMASdd
 
 # --- Constants ---
 const mu0 = 4π * 1e-7
@@ -63,7 +63,7 @@ include("Derived/GlobalParameters.jl")
 include("Axisymmetric/GradShafranovResidual.jl")
 
 # --- Expose types and functions to the user ---
-export reform, EquilibriumConfig, PlasmaEquilibrium, EquilibriumParameters, AnalyticEquilibriumConfig,
+export reform, EquilibriumConfig, PlasmaEquilibrium, EquilibriumParameters, AnalyticEquilibriumConfig, AutoGridRefinement,
     ProfileSplines, GeometryProfileSplines, compute_geometry_profiles,
     KineticProfileSplines, kinetic_profile_splines, shift_exb_rotation,
     KineticProfileData, IonSpecies, read_kinetic_file, write_kinetic_h5, attach_kinetic_profiles!
@@ -72,5 +72,13 @@ export wants_two_pass, refined_psi_grid, merge_mandatory_nodes, bracket_mandator
 export compute_jac_delpsi, compute_sqrt_jac_delpsi, compute_sqrtamat, rootarea_to_area_weight, area_to_rootarea_weight
 
 include("Output.jl")
+
+function __init__()
+    _VERN9_PAIR2_MODE[] = Int8(-1)
+    _VERN9_STEP_T_FMA[] = Int8(-1)
+    _VERN9_EXTRA_PAIR2_MODE[] = Int8(-1)
+    _VERN9_EXTRA_T_FMA[] = Int8(-1)
+    return nothing
+end
 
 end # module Equilibrium

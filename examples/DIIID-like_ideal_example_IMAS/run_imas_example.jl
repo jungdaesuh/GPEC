@@ -6,8 +6,9 @@ equilibrium from an IMAS data dictionary (IMASdd.dd) as when reading directly
 from the g-file. Both runs use identical ForceFreeStates and Wall settings so
 the only difference is how the equilibrium is loaded.
 
-EFIT.jl is NOT a GPEC dependency. Install it in your own environment before running:
-    using Pkg; Pkg.add("EFIT")
+EFIT.jl and IMASdd.jl are optional (not hard GPEC dependencies). Install them in your
+default environment before running:
+    julia -e 'using Pkg; Pkg.add(["EFIT", "IMASdd"])'
 """
 
 using Pkg

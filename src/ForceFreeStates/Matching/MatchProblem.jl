@@ -107,6 +107,12 @@ end
 
 # Inner-layer Δ per surface, the matching system, then the matched outer and inner profiles.
 function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel)
+    return Utilities.with_blas_threads(1) do
+        _compute_match_impl(prob, model)
+    end
+end
+
+function _compute_match_impl(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel)
     ffs = prob.ffs
     dp = ffs.delta_prime
     sings = ffs.surfaces
@@ -143,8 +149,10 @@ function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel
         inner_beven = Vector{Vector{ComplexF64}}(undef, msing) # b^ψ from Ψ₊, odd
         InnerLayer.check_layer_inputs(model, msing)
         inner_params = [InnerLayer.layer_parameters(model, sings[i], equil; eta=prob.eta[i], rho=prob.rho[i], gamma=prob.gamma, ising=i) for i in 1:msing]
-        profiles = true
-        for i in 1:msing
+        # Each surface's inner-layer solve is independent; keep the "has real profiles" flag per
+        # surface (a shared Bool would race across threads).
+        has_profile = fill(true, msing)
+        function _solve_inner_surface!(i::Int)
             params = inner_params[i]
             γ = 2π * im * nn * prob.rotation[i]    # forced eigenvalue, f in Hz
             rpec_eig[i] = γ
@@ -159,8 +167,8 @@ function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel
             pen[i, 2] = scale * profΨ[1, 2] * resc   # odd parity
             # A backend returning only layer-center values (real-ψ profiles not requested) skips the inner profiles.
             if length(xg) == 1
-                profiles = false
-                continue
+                has_profile[i] = false
+                return nothing
             end
             xvar = xg .* inner.dψdx                  # X → ψ distance
             inner_psi[i] = vcat(reverse(sings[i].psifac .- xvar), sings[i].psifac .+ xvar)
@@ -168,7 +176,18 @@ function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel
             inner_even[i] = resc .* vcat(reverse(profΞ[:, 1]), profΞ[:, 1])
             inner_bodd[i] = (scale * resc) .* vcat(reverse(profΨ[:, 2]), profΨ[:, 2])
             inner_beven[i] = (scale * resc) .* vcat(reverse(.-profΨ[:, 1]), profΨ[:, 1])
+            return nothing
         end
+        if Utilities._use_threads() && msing >= 2
+            Threads.@threads :greedy for i in 1:msing
+                _solve_inner_surface!(i)
+            end
+        else
+            for i in 1:msing
+                _solve_inner_surface!(i)
+            end
+        end
+        profiles = all(has_profile)
 
         cout, cin, residual = _match_system(dp.raw, dp.coil, deltar)
 
@@ -203,16 +222,14 @@ function _compute_match(prob::MatchProblem, model::InnerLayer.ToroidalLayerModel
         sols_deriv = basis.xi_deriv
         mpert = size(sols, 1)
         ngrid = size(sols, 2)
-        xi = zeros(ComplexF64, mpert, ngrid, mcoil)
-        xi_deriv = zeros(ComplexF64, mpert, ngrid, mcoil)
-        for j in 1:mcoil
-            csol = 2msing + j
-            @views xi[:, :, j] .= sols[:, :, csol]
-            @views xi_deriv[:, :, j] .= sols_deriv[:, :, csol]
-            for isol in 1:2msing
-                @views xi[:, :, j] .+= cout[isol, j] .* sols[:, :, isol]
-                @views xi_deriv[:, :, j] .+= cout[isol, j] .* sols_deriv[:, :, isol]
-            end
+        xi = Array{ComplexF64,3}(undef, mpert, ngrid, mcoil)
+        xi_deriv = Array{ComplexF64,3}(undef, mpert, ngrid, mcoil)
+        copyto!(xi, @view(sols[:, :, (2msing+1):(2msing+mcoil)]))
+        copyto!(xi_deriv, @view(sols_deriv[:, :, (2msing+1):(2msing+mcoil)]))
+        if msing > 0 && mpert > 0 && ngrid > 0 && mcoil > 0
+            mn = mpert * ngrid
+            mul!(reshape(xi, mn, mcoil), reshape(@view(sols[:, :, 1:2msing]), mn, 2msing), cout, 1.0, 1.0)
+            mul!(reshape(xi_deriv, mn, mcoil), reshape(@view(sols_deriv[:, :, 1:2msing]), mn, 2msing), cout, 1.0, 1.0)
         end
 
         # Composite inner solution: add back the outer background the cut removed (match.f intotsol).

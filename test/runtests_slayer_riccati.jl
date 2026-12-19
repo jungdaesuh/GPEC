@@ -1,8 +1,13 @@
+const _HAS_ODE_ROSENBROCK_SLAYER = Base.find_package("OrdinaryDiffEqRosenbrock") !== nothing
+if _HAS_ODE_ROSENBROCK_SLAYER
+    import OrdinaryDiffEqRosenbrock
+end
+
 @testset "SLAYER Riccati Δ" begin
     using GeneralizedPerturbedEquilibrium.InnerLayer
     using StaticArrays
     using Statistics: median
-    using OrdinaryDiffEq: Tsit5, Rodas5P
+    using OrdinaryDiffEqTsit5: Tsit5
 
     # Reach into the SLAYER submodule to test the BC selector helper
     # without exporting it (it's an internal of the Riccati port).
@@ -224,20 +229,25 @@
         @test _measure_rodas5p_alloc(_SLAYER_MOD._rodas5p_scalar_solve, _SLAYER_MOD._riccati_f_rhs,
             _SLAYER_MOD._riccati_f_jac, ComplexF64(W_b), Float64(p_st), 1e-6, rc_alloc) == 0
 
-        # Differential parity vs OrdinaryDiffEq.Rodas5P(; autodiff=false).
-        alg_ref = Rodas5P(; autodiff=false)
-        for p_cur in (p_large, p_small)
-            d_got = riccati_del_s(p_cur)
-            d_ref = riccati_del_s(p_cur; solver=alg_ref)
-            @test abs(d_got - d_ref) / max(abs(d_ref), 1e-15) < 1e-11
-            for Q in (-1.0 + 0.2im, 0.0 + 0.1im, 0.5 + 0.2im, 1.2 - 0.15im)
-                r_got = layer_response(m, p_cur, Q).tearing
-                r_ref = layer_response(m, p_cur, Q; solver=alg_ref).tearing
-                @test isfinite(r_got) == isfinite(r_ref)
-                if isfinite(r_ref)
-                    @test abs(r_got - r_ref) / max(abs(r_ref), 1e-15) < 1e-11
+        # Differential parity vs OrdinaryDiffEqRosenbrock.Rodas5P(; autodiff=false) when test extra is available.
+        if _HAS_ODE_ROSENBROCK_SLAYER
+            alg_ref = OrdinaryDiffEqRosenbrock.Rodas5P(; autodiff=false)
+            for p_cur in (p_large, p_small)
+                d_got = riccati_del_s(p_cur)
+                d_ref = riccati_del_s(p_cur; solver=alg_ref)
+                @test abs(d_got - d_ref) / max(abs(d_ref), 1e-15) < 1e-11
+                for Q in (-1.0 + 0.2im, 0.0 + 0.1im, 0.5 + 0.2im, 1.2 - 0.15im)
+                    r_got = layer_response(m, p_cur, Q).tearing
+                    r_ref = layer_response(m, p_cur, Q; solver=alg_ref).tearing
+                    @test isfinite(r_got) == isfinite(r_ref)
+                    if isfinite(r_ref)
+                        @test abs(r_got - r_ref) / max(abs(r_ref), 1e-15) < 1e-11
+                    end
                 end
             end
+        else
+            loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
+            @test !("OrdinaryDiffEqRosenbrock" in loaded)
         end
     end
 end

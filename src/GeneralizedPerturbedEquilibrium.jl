@@ -6,7 +6,6 @@ using TOML
 using Printf
 using HDF5
 using FastInterpolations
-import IMASdd
 
 import CommonSolve: solve
 
@@ -67,6 +66,11 @@ include("Analysis/Analysis.jl")
 import .Analysis as Analysis
 export Analysis
 
+include("BatchRunner.jl")
+import .BatchRunner as BatchRunner
+export BatchRunner
+using .BatchRunner: BatchTask, BatchTaskResult, run_batch
+
 include("Rerun.jl")
 
 # Scripting-API surface: the integrator selectors, the published result, the equilibrium
@@ -88,17 +92,26 @@ for name in names(Analysis)
     @eval export $name
 end
 
-using .ForceFreeStates: ForceBalanceProblem, kinetic_matrices, _prepare_solve, maybe_reform_equilibrium, ForceFreeStatesControl, kinetic_source
+using .ForceFreeStates: ForceBalanceProblem, kinetic_matrices, _prepare_solve, maybe_reform_equilibrium, refine_equilibrium,
+    ForceFreeStatesControl, kinetic_source
 include("Deck.jl")
 include("Display.jl")
 
+# Validate the `dd` keyword passed to `main` and `build_inputs_from_toml`.
+# `GPECIMASddExt` adds the method accepting `IMASdd.dd` once `IMASdd` is loaded.
+_validate_imas_dd(::Nothing) = nothing
+function _validate_imas_dd(dd)
+    throw(ArgumentError("IMAS `dd` support requires `IMASdd`: run `using IMASdd` and pass an `IMASdd.dd` (got $(typeof(dd)))"))
+end
+
 function main(
     args::Vector{String}=String[];
-    dd::Union{IMASdd.dd,Nothing}=nothing,
+    dd=nothing,
     write_output::Bool=true,
     equil::Union{Nothing,Equilibrium.PlasmaEquilibrium}=nothing,
     local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing
 )
+    _validate_imas_dd(dd)
     # Every input source builds a ready `(inputs, eq_config, additional_input)` and hands it to
     # `main_from_inputs`: a gpec.toml working directory, an IMAS `dd`, or a gpec.h5 snapshot.
     if !isempty(args) && endswith(lowercase(args[1]), ".h5")
@@ -136,10 +149,11 @@ end
 Build the pipeline inputs from a working directory containing `gpec.toml`. Returns the
 parsed `inputs` dict, the `EquilibriumConfig`, and the `additional_input` consumed by
 `PlasmaEquilibrium` — the analytic `*Config` a `[Solovev]`, `[LargeAspectRatio]` or
-`[TJAnalytic]` section states, the `dd` data dictionary for IMAS, or `nothing` for file-based
-equilibria (efit, chease) that `PlasmaEquilibrium` reads from disk.
+`[TJAnalytic]` section states, the `dd` data dictionary for IMAS (load `IMASdd` with `using IMASdd` first), or `nothing` for file-based equilibria (efit, chease) that `PlasmaEquilibrium`
+reads from disk.
 """
-function build_inputs_from_toml(path::String; dd::Union{IMASdd.dd,Nothing}=nothing)
+function build_inputs_from_toml(path::String; dd=nothing)
+    _validate_imas_dd(dd)
     inputs = TOML.parsefile(joinpath(path, "gpec.toml"))
 
     _stop_on_deprecated_deck_keys(inputs)
@@ -194,11 +208,26 @@ otherwise it is recomputed on `ffs.equil`. A deck without `[LocalStability]`, or
 `[ForceFreeStates]`, returns `local_stability = nothing` so no stale result leaks into the tuple
 or the output file.
 
+An auto-grid equilibrium records the refinement it was formed for; [`refine_equilibrium`](@ref)
+pre-refines it once for a wider mode range (e.g. `refine_equilibrium(pass1, 1:3)`), after which
+solves over covered modes reuse that same object and a matching supplied `local_stability`.
+
 Returns `(; equil, local_stability, ffs, match, resp, pe, kinetic, error_fields, tearing)`, each
 `nothing` when its section is absent. `equil` is the equilibrium the stages used (the solve's, on
 the two-pass grid), `ffs` the result the later stages read (the matched one when the deck has
 `[Match]`), and `match` its `MatchResult`.
 """
+# True when HDF5 output or any downstream stage requires full `ForceFreeStatesResult` solution
+# profiles, outer basis, or retained matrix splines.
+function _deck_requires_ffs_state(deck, write_output::Bool)::Bool
+    return write_output ||
+           deck.match !== nothing ||
+           deck.perturbed_equilibrium !== nothing ||
+           deck.kinetic_forces !== nothing ||
+           deck.error_fields !== nothing ||
+           deck.tearing !== nothing
+end
+
 function main_from_inputs(
     inputs::Dict{String,Any},
     eq_config::Equilibrium.EquilibriumConfig,
@@ -208,7 +237,9 @@ function main_from_inputs(
     preloaded_coil_sets::Union{Nothing,Vector{ForcingTerms.CoilSet}}=nothing,
     write_output::Bool=true,
     equil::Union{Nothing,Equilibrium.PlasmaEquilibrium}=nothing,
-    local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing
+    local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing,
+    _store_solution::Bool=true,
+    _retain_mats::Bool=true
 )
     total_start = time()
     # Per-stage wall-clock seconds, written to Info/Runtimes at the end of the run.
@@ -239,8 +270,12 @@ function main_from_inputs(
     total_dt = 0.0
     try
         if deck.force_balance !== nothing
+            needs_ffs_state = _deck_requires_ffs_state(deck, write_output)
+            eff_store_solution = _store_solution || needs_ffs_state
+            eff_retain_mats = _retain_mats || needs_ffs_state
             ffs = _timed_stage(runtimes, "force_free_states", "Force-Free States") do
-                solve(ForceBalanceProblem(equil; deck.force_balance.keywords...), deck.force_balance.algorithm; verbose)
+                solve(ForceBalanceProblem(equil; deck.force_balance.keywords...), deck.force_balance.algorithm;
+                    verbose, _store_solution=eff_store_solution, _retain_mats=eff_retain_mats)
             end
             # Every later stage, local stability included, sees the equilibrium the solve formed (re-formed on the two-pass grid).
             # A supplied local stability is only valid if it was solved on this exact equilibrium with this deck's settings.
@@ -428,10 +463,12 @@ export main, write_imas
 export solve, plasma_response, perturbed_equilibrium, kinetic_torque, error_fields
 export KineticProfileData, IonSpecies, attach_kinetic_profiles!
 export PlasmaEquilibrium, ForceBalanceProblem, Forward, Riccati, Galerkin, TestKineticMatrices, KineticMatrices, kinetic_matrices, ForceFreeStatesResult, RMPField, PlasmaResponse
+export refine_equilibrium
 export MatchProblem, TearingProblem, TearingConfig, TearingResult, GGJModel, CCCModel, SLAYERModel
 export LocalStabilityProblem, Ballooning, LocalStabilityResult
 export KineticForcesControl, KineticForcesResult, ErrorFieldsResult
 export available_plots
+export BatchTask, BatchTaskResult, run_batch
 
 include("Precompile.jl")
 
