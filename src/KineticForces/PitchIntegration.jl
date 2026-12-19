@@ -78,29 +78,6 @@ end
     end
 end
 
-@inline function _series_weights(h::Float64, inv_h::Float64, dL::Float64)
-    t = dL * inv_h
-    scale = h * h * (1.0 / 6.0)
-    @static if VERSION < v"1.12" && Base.JLOptions().check_bounds == 1
-        c = scale * fma(-t, t, t)
-        return 1.0 - t, t, fma(c, t, -2.0 * c), fma(-c, t, -c)
-    else
-        c = scale * ((-t) * t + t)
-        return 1.0 - t, t, fma(c, t, -2.0 * c), (-c) * t + (-c)
-    end
-end
-
-@inline function _series_value(weights, yL, yR, zL, zR)
-    wyL, wyR, wzL, wzR = weights
-    @static if Base.JLOptions().check_bounds == 1
-        return fma(wyR, yR, fma(wyL, yL, fma(wzR, zR, wzL * zL)))
-    elseif VERSION < v"1.12"
-        return fma(wyR, yR, wyL * yL + fma(wzL, zL, wzR * zR))
-    else
-        return fma(wyR, yR, wyL * yL + (wzR * zR + wzL * zL))
-    end
-end
-
 @inline function _eval_fbnce_3ch(
     base::FastInterpolations.CubicSeriesInterpolant{Float64,Float64},
     col::Int, bhat::Float64, dhat::Float64,
