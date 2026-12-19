@@ -173,6 +173,7 @@ ls.ballooning_psi, ls.alpha, ls.alpha_critical        # the ballooning boundary,
 
 ```@docs
 GeneralizedPerturbedEquilibrium.ForceBalanceProblem
+GeneralizedPerturbedEquilibrium.refine_equilibrium
 GeneralizedPerturbedEquilibrium.solve
 GeneralizedPerturbedEquilibrium.kinetic_matrices
 GeneralizedPerturbedEquilibrium.perturbed_equilibrium
