@@ -21,8 +21,8 @@ module Equilibrium
 
 # --- Module-level Dependencies ---
 
-using Printf, OrdinaryDiffEq, DiffEqCallbacks, LinearAlgebra, HDF5
-using OrdinaryDiffEq.OrdinaryDiffEqVerner: @muladd, @..
+using Printf, OrdinaryDiffEqVerner, OrdinaryDiffEqLowOrderRK, DiffEqCallbacks, LinearAlgebra, HDF5
+using OrdinaryDiffEqVerner: @muladd, @..
 using Statistics: median
 using Roots
 using TOML
@@ -30,7 +30,6 @@ using FastInterpolations
 using AdaptiveArrayPools
 import StaticArrays: @MMatrix, SMatrix, SVector
 import ..Utilities
-import IMASdd
 
 # --- Constants ---
 const mu0 = 4π * 1e-7

@@ -8,7 +8,7 @@
 # growth rate s = γ − iω (ĝ = s·τ_k) and `layer_response` the dispersion scans' Q = (ω + iγ)·τ_k (ĝ = −i·Q).
 # Only the `tearing` channel of the returned `InnerLayerResponse` is populated; the interchange channel is zero.
 
-using OrdinaryDiffEq: ODEFunction, ODEProblem, solve, ReturnCode
+using OrdinaryDiffEqTsit5: ODEFunction, ODEProblem, solve, ReturnCode
 
 # ---------------------------------------------------------------------
 # Self-contained zero-allocation scalar ComplexF64 adaptive Rodas5P

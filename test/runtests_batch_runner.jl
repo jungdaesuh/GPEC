@@ -692,7 +692,7 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         end
     end
 
-    @testset "_with_inner_threads serial guard" begin
+    @testset "_with_inner_threads serial guard and concurrent Vacuum cache safety" begin
         UT = GeneralizedPerturbedEquilibrium.Utilities
         @test UT._ALLOW_INNER_THREADS[] === true
         @test UT._use_threads() === (Threads.nthreads() > 1)
@@ -713,66 +713,56 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         end
         @test UT._ALLOW_INNER_THREADS[] === true
 
-        # Verify _use_threads()-gated loops stay strictly on the calling task when _with_inner_threads(false) is active.
+        # Verify intra-solve @threads stays strictly on the calling task when _with_inner_threads(false) is active.
+        Disp = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
         caller_task = current_task()
         seen_serial = Set{Task}()
         seen_lock = ReentrantLock()
-        function _gated_loop!(seen)
-            if UT._use_threads()
-                Threads.@threads :greedy for _ in 1:64
-                    @lock seen_lock push!(seen, current_task())
-                    sleep(0.002)
-                end
-            else
-                for _ in 1:64
-                    @lock seen_lock push!(seen, current_task())
-                end
-            end
-        end
         UT._with_inner_threads(false) do
-            _gated_loop!(seen_serial)
+            Disp.brute_force_scan(q -> begin
+                    @lock seen_lock push!(seen_serial, current_task())
+                    q^2 - 1.0
+                end, (-1.0, 1.0), (-1.0, 1.0); nre=6, nim=8, threaded=true)
         end
         @test seen_serial == Set([caller_task])
 
         if Threads.nthreads() > 1
             seen_par = Set{Task}()
-            _gated_loop!(seen_par)
+            Disp.brute_force_scan(q -> begin
+                    @lock seen_lock push!(seen_par, current_task())
+                    sleep(0.002)
+                    q^2 - 1.0
+                end, (-1.0, 1.0), (-1.0, 1.0); nre=4, nim=16, threaded=true)
             @test length(seen_par) > 1
         end
+
+        # Concurrent stress on Vacuum.get_singular_quadrature across > MAX_CACHE_ENTRIES keys (triggers evictions).
+        VAC = GeneralizedPerturbedEquilibrium.Vacuum
+        VAC.reset_caches!()
+        n_keys = 40
+        keys_list = [(3 + (k % 4), 4 + (k ÷ 4), 3 + 2 * (k % 2)) for k in 0:(n_keys-1)]
+        results_ok = fill(false, 4 * n_keys)
+        Threads.@threads :greedy for idx in 1:(4*n_keys)
+            pr, rd, io = keys_list[mod1(idx, n_keys)]
+            qd = VAC.get_singular_quadrature(pr, rd, io)
+            results_ok[idx] = (qd.PATCH_RAD == pr && qd.RAD_DIM == rd && qd.INTERP_ORDER == io)
+        end
+        @test all(results_ok)
+        @test VAC._singular_quad_cache() !== nothing
     end
 
-    @testset "static check: zero :static scheduling or executable threadid() in PR 12b ancestor src/" begin
+    @testset "static check: zero :static scheduling or executable threadid() in src/" begin
         src_root = abspath(joinpath(@__DIR__, "..", "src"))
-        checked_paths = [
-            joinpath(src_root, "BatchRunner.jl"),
-            joinpath(src_root, "Display.jl"),
-            joinpath(src_root, "GeneralizedPerturbedEquilibrium.jl"),
-            joinpath(src_root, "Utilities"),
-            joinpath(src_root, "Equilibrium"),
-            joinpath(src_root, "ForceFreeStates", "Fourfit.jl"),
-            joinpath(src_root, "ForceFreeStates", "ForceBalance.jl"),
-            joinpath(src_root, "ForceFreeStates", "Run.jl"),
-            joinpath(src_root, "ForceFreeStates", "Result.jl"),
-            joinpath(src_root, "ForceFreeStates", "Utils.jl"),
-            joinpath(src_root, "ForceFreeStates", "Matching"),
-            joinpath(src_root, "ForceFreeStates", "Surfaces")
-        ]
         static_hits = String[]
         threadid_hits = String[]
-        function _scan_file!(fpath)
-            endswith(fpath, ".jl") || return
-            for (lineno, line) in enumerate(eachline(fpath))
-                occursin(":static", line) && push!(static_hits, "$(relpath(fpath, src_root)):$(lineno)")
-                code = first(split(line, '#'; limit=2))
-                occursin("threadid(", code) && push!(threadid_hits, "$(relpath(fpath, src_root)):$(lineno)")
-            end
-        end
-        for target in checked_paths
-            if isfile(target)
-                _scan_file!(target)
-            elseif isdir(target)
-                for (root, _, files) in walkdir(target), fname in files
-                    _scan_file!(joinpath(root, fname))
+        for (root, _, files) in walkdir(src_root)
+            for fname in files
+                endswith(fname, ".jl") || continue
+                fpath = joinpath(root, fname)
+                for (lineno, line) in enumerate(eachline(fpath))
+                    occursin(":static", line) && push!(static_hits, "$(relpath(fpath, src_root)):$(lineno)")
+                    code = first(split(line, '#'; limit=2))
+                    occursin("threadid(", code) && push!(threadid_hits, "$(relpath(fpath, src_root)):$(lineno)")
                 end
             end
         end

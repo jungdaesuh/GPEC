@@ -1,8 +1,14 @@
+const _HAS_DELAUNAY_TRI_AMR = Base.find_package("DelaunayTriangulation") !== nothing
+if _HAS_DELAUNAY_TRI_AMR
+    import DelaunayTriangulation
+end
+
 @testset "Dispersion AMR scan + triangulation extraction" begin
     using GeneralizedPerturbedEquilibrium.InnerLayer
     using GeneralizedPerturbedEquilibrium.InnerLayer: InnerLayerModel, solve_inner
     using GeneralizedPerturbedEquilibrium.Tearing.Dispersion
     using StaticArrays
+    using Random: Xoshiro, randperm
 
     @testset "shared contour edges have identical keys in both directions" begin
         cross = Dispersion._cross_edge
@@ -317,6 +323,303 @@
         @test box_evals[] == res0.prescreen_evals
     end
 
+    @testset "Delaunay2D exact-predicate Bowyer-Watson geometric properties and oracle parity" begin
+        D = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
+
+        function _verify_delaunay_mesh(pts::Vector{Tuple{Float64,Float64}}, tris::Vector{NTuple{3,Int}})
+            uniq = unique([(iszero(x) ? 0.0 : x, iszero(y) ? 0.0 : y) for (x, y) in pts])
+            @test !isempty(tris)
+            edges = Dict{Tuple{Int,Int},Int}()
+            verts = Set{Int}()
+            for (a, b, c) in tris
+                @test 1 <= a <= length(pts) && 1 <= b <= length(pts) && 1 <= c <= length(pts)
+                @test D._orient2d_exact(pts[a], pts[b], pts[c]) > 0
+                push!(verts, a, b, c)
+                for (u, v) in ((a, b), (b, c), (c, a))
+                    key = u < v ? (u, v) : (v, u)
+                    edges[key] = get(edges, key, 0) + 1
+                end
+            end
+            @test length(verts) == length(uniq)
+            @test all(c -> c == 1 || c == 2, values(edges))
+            # Planar triangulation Euler characteristic: V - E + F == 1.
+            @test length(verts) - length(edges) + length(tris) == 1
+            # Strict empty-circumcircle invariant checked with exact arithmetic.
+            for (a, b, c) in tris
+                pa, pb, pc = pts[a], pts[b], pts[c]
+                for j in verts
+                    (j == a || j == b || j == c) && continue
+                    @test D._incircle_exact(pa, pb, pc, pts[j]) <= 0
+                end
+            end
+            return (V=length(verts), E=length(edges), F=length(tris))
+        end
+
+        # Exact predicate stress checks: near-collinear/cocircular 1-ULP, cancellation, subnormals, overflow/underflow.
+        e64 = eps(Float64)
+        @test D._orient2d((0.0, 0.0), (1.0, 1.0), (2.0, 2.0)) == 0
+        @test D._orient2d((0.0, 0.0), (1.0, 1.0), (2.0, 2.0 + 2 * e64)) == 1
+        @test D._orient2d((0.0, 0.0), (1.0, 1.0), (2.0, 2.0 - e64)) == -1
+        @test D._orient2d((1e-160, 0.0), (2e-160, 1e-160), (3e-160, 2e-160)) == 0
+        @test D._orient2d((1e160, 0.0), (2e160, 1e160), (3e160, 2e160)) == 1
+        @test D._orient2d((ldexp(1.0, 530), 0.0), (ldexp(2.0, 530), ldexp(1.0, 530)), (ldexp(3.0, 530), ldexp(2.0, 530))) == 0
+        @test D._orient2d((5e-324, 0.0), (1e-323, 5e-324), (1.5e-323, 1.5e-323)) == 1
+
+        @test D._incircle((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)) == 0
+        @test D._incircle((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0 - e64)) == 1
+        @test D._incircle((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0 + e64)) == -1
+        @test D._incircle((1e6, 1e6), (1e6 + 1.0, 1e6), (1e6 + 1.0, 1e6 + 1.0), (1e6, 1e6 + 1.0)) == 0
+        @test D._incircle((1e-100, 0.0), (2e-100, 0.0), (2e-100, 1e-100), (1e-100, 1e-100)) == 0
+        @test D._incircle((1e100, 0.0), (2e100, 0.0), (2e100, 1e100), (1e100, 1e100)) == 0
+
+        # Subnormal-underflow amplification guard: Float64 fast filter must defer to exact predicate.
+        let a = (-ldexp(1.0, 495), -ldexp(1.0, 453)),
+            b = (-ldexp(1.0, -537), 0.0),
+            c = (-sqrt(1.2), -1.4 * ldexp(1.0, -537)),
+            d = (0.0, 0.0)
+
+            @test D._incircle_exact(a, b, c, d) == 1
+            @test D._incircle(a, b, c, d) == 1
+            pts_sub = [a, b, c, d]
+            _verify_delaunay_mesh(pts_sub, D._delaunay_triangulate_2d(pts_sub))
+        end
+
+        # Tiny-scale finite point sets where 2147483647.0 / dx overflows Float64 must triangulate cleanly.
+        let pts_tiny = [(0.0, 0.0), (1e-300, 0.0), (0.0, 1e-300)]
+            @test _verify_delaunay_mesh(pts_tiny, D._delaunay_triangulate_2d(pts_tiny)).F == 1
+        end
+
+        # Degenerate and boundary inputs: empty, < 3 points, collinear, non-finite.
+        @test isempty(D._delaunay_triangulate_2d(Tuple{Float64,Float64}[]))
+        @test isempty(D._delaunay_triangulate_2d([(0.0, 0.0)]))
+        @test isempty(D._delaunay_triangulate_2d([(0.0, 0.0), (1.0, 1.0)]))
+        @test isempty(D._delaunay_triangulate_2d([(Float64(k), 2.0 * k) for k in 0:8]))
+        @test_throws ArgumentError D._delaunay_triangulate_2d([(0.0, 0.0), (1.0, NaN), (0.0, 1.0)])
+        @test_throws ArgumentError D._delaunay_triangulate_2d([(0.0, 0.0), (Inf, 0.0), (0.0, 1.0)])
+
+        # Minimal 3-point triangle (both CW and CCW input order yield positive orientation).
+        @test _verify_delaunay_mesh([(0.0, 0.0), (0.0, 1.0), (1.0, 0.0)],
+            D._delaunay_triangulate_2d([(0.0, 0.0), (0.0, 1.0), (1.0, 0.0)])).F == 1
+
+        # Random point clouds across sizes.
+        rng = Xoshiro(2026)
+        for n in (4, 8, 25, 80)
+            pts = [(randn(rng), randn(rng)) for _ in 1:n]
+            _verify_delaunay_mesh(pts, D._delaunay_triangulate_2d(pts))
+        end
+
+        # AMR cocircular quadtree grid with 3 levels of collinear hanging midpoints.
+        amr_set = Set{Tuple{Float64,Float64}}()
+        for i in 0:6, j in 0:6
+            push!(amr_set, (i / 6.0, j / 6.0))
+        end
+        for lvl in 1:3
+            h = 1.0 / (6 * 2^lvl)
+            for x in range(1.0 / 3.0, 2.0 / 3.0; step=h), y in range(1.0 / 3.0, 2.0 / 3.0; step=h)
+                push!(amr_set, (x, y))
+            end
+        end
+        amr_pts = collect(amr_set)
+        tris_amr = D._delaunay_triangulate_2d(amr_pts)
+        _verify_delaunay_mesh(amr_pts, tris_amr)
+        # Strict determinism across repeated runs.
+        @test D._delaunay_triangulate_2d(amr_pts) == tris_amr
+
+        # Exact 36-point Pythagorean circle (x^2 + y^2 = 65^2) + duplicates (including -0.0) across permutations.
+        pyth = [(Float64(x), Float64(y)) for x in -65:65 for y in -65:65 if x * x + y * y == 4225]
+        append!(pyth, [(65.0, 0.0), (65.0, -0.0), (0.0, 0.0), (-0.0, 0.0)])
+        for _ in 1:5
+            shuf = pyth[randperm(rng, length(pyth))]
+            _verify_delaunay_mesh(shuf, D._delaunay_triangulate_2d(shuf))
+        end
+
+        # Differential parity vs DelaunayTriangulation on real AMR quadtree snapshots when test extra is available.
+        if _HAS_DELAUNAY_TRI_AMR
+            re_lo, re_hi = -1.2, 1.2
+            im_lo, im_hi = -0.5, 1.2
+            nre0, nim0, passes = 8, 6, 3
+            finest_cell_diag = hypot((re_hi - re_lo) / (nre0 * 2^passes), (im_hi - im_lo) / (nim0 * 2^passes))
+            for (f_test, expected_roots) in (
+                (Q -> ComplexF64(Q) - (0.42 + 0.27im), ComplexF64[0.42+0.27im]),
+                (Q -> (ComplexF64(Q) - (0.3 + 0.5im)) * (ComplexF64(Q) - (-0.4 + 0.1im)), ComplexF64[0.3+0.5im, -0.4+0.1im]),
+                (Q -> (ComplexF64(Q) - (0.4 + 0.2im)) / (ComplexF64(Q) - (-0.5 + 0.6im)), ComplexF64[0.4+0.2im])
+            )
+                amr_snap = amr_scan(f_test, (re_lo, re_hi), (im_lo, im_hi); nre0=nre0, nim0=nim0, passes=passes)
+                pts_snap = [(real(q), imag(q)) for q in amr_snap.Q]
+                tris_own = D._delaunay_triangulate_2d(pts_snap)
+                tri_ref = DelaunayTriangulation.triangulate(pts_snap; rng=Xoshiro(0))
+                tris_ref = collect(DelaunayTriangulation.each_solid_triangle(tri_ref))
+                @test length(tris_own) == length(tris_ref)
+                area(ts) = sum(
+                    0.5 * abs((pts_snap[b][1] - pts_snap[a][1]) * (pts_snap[c][2] - pts_snap[a][2]) -
+                              (pts_snap[b][2] - pts_snap[a][2]) * (pts_snap[c][1] - pts_snap[a][1]))
+                    for (a, b, c) in ts
+                )
+                @test area(tris_own) ≈ area(tris_ref) rtol = 1e-12
+                # Verify empty-circumcircle and Euler invariant on the real AMR snapshot.
+                if length(pts_snap) <= 300
+                    _verify_delaunay_mesh(pts_snap, tris_own)
+                end
+
+                # Root-level differential parity: run the exact same marching-triangles +
+                # chaining + analysis pipeline on both triangulations (own Bowyer-Watson vs
+                # DelaunayTriangulation oracle), verifying both unpolished (within finest cell
+                # diagonal) and polished (<= 1e-10) root agreement.
+                function _extract_from_tris(tris, Q, Δ; residual=nothing, polish=false)
+                    re_segs = NamedTuple{(:p1, :p2, :a1, :a2),Tuple{ComplexF64,ComplexF64,Float64,Float64}}[]
+                    im_segs = NamedTuple{(:p1, :p2, :a1, :a2),Tuple{ComplexF64,ComplexF64,Float64,Float64}}[]
+                    for (i1, i2, i3) in tris
+                        re_seg, im_seg = D._march_triangle(Q[i1], Q[i2], Q[i3], Δ[i1], Δ[i2], Δ[i3], 0.0, 0.0)
+                        re_seg !== nothing && push!(re_segs, re_seg)
+                        im_seg !== nothing && push!(im_segs, im_seg)
+                    end
+                    re_paths, _ = D._chain_segments(re_segs)
+                    im_paths, im_re_vals = D._chain_segments(im_segs)
+                    return D._run_analysis(
+                        re_paths,
+                        im_paths,
+                        im_re_vals,
+                        1.0;
+                        pole_threshold=10.0,
+                        filter_above_poles=true,
+                        filter_outside_re=true,
+                        residual=residual,
+                        validity_scale=D._residual_scale(Δ),
+                        polish=polish
+                    )
+                end
+                res_own_unpol = _extract_from_tris(tris_own, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=false)
+                res_ref_unpol = _extract_from_tris(tris_ref, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=false)
+                res_own_pol = _extract_from_tris(tris_own, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=true)
+                res_ref_pol = _extract_from_tris(tris_ref, amr_snap.Q, amr_snap.Δ; residual=f_test, polish=true)
+                @test length(res_own_unpol.valid_roots) == length(expected_roots)
+                @test length(res_ref_unpol.valid_roots) == length(expected_roots)
+                for z0 in expected_roots
+                    own_u = res_own_unpol.valid_roots[argmin(abs.(res_own_unpol.valid_roots .- z0))]
+                    ref_u = res_ref_unpol.valid_roots[argmin(abs.(res_ref_unpol.valid_roots .- z0))]
+                    own_p = res_own_pol.valid_roots[argmin(abs.(res_own_pol.valid_roots .- z0))]
+                    ref_p = res_ref_pol.valid_roots[argmin(abs.(res_ref_pol.valid_roots .- z0))]
+                    @test abs(own_u - ref_u) <= finest_cell_diag
+                    @test abs(own_u - z0) <= finest_cell_diag
+                    @test abs(own_p - ref_p) <= 1e-10
+                    @test abs(own_p - z0) <= 1e-10
+                end
+                gr_unpol = find_growth_rates(amr_snap, 1.0; residual=f_test, polish=false)
+                gr_pol = find_growth_rates(amr_snap, 1.0; residual=f_test, polish=true)
+                top_expected = expected_roots[argmax(imag.(expected_roots))]
+                @test abs(gr_unpol.Q_root - res_ref_unpol.Q_root) <= finest_cell_diag
+                @test abs(gr_pol.Q_root - res_ref_pol.Q_root) <= 1e-10
+                @test abs(gr_pol.Q_root - top_expected) <= 1e-10
+            end
+        else
+            loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
+            @test !("DelaunayTriangulation" in loaded)
+        end
+    end
+
+    @testset "Delaunay2D: exact empty-circle, CCW, manifold, and exact area invariance on AMR permutations" begin
+        D = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
+
+        function _exact_twice_area(pts::Vector{Tuple{Float64,Float64}}, tris::Vector{NTuple{3,Int}})::Rational{BigInt}
+            tot = Rational{BigInt}(0)
+            for (a, b, c) in tris
+                ax, ay = Rational{BigInt}(pts[a][1]), Rational{BigInt}(pts[a][2])
+                bx, by = Rational{BigInt}(pts[b][1]), Rational{BigInt}(pts[b][2])
+                cx, cy = Rational{BigInt}(pts[c][1]), Rational{BigInt}(pts[c][2])
+                area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+                @test area2 > 0
+                tot += area2
+            end
+            return tot
+        end
+
+        function _verify_full_delaunay_invariants(pts::Vector{Tuple{Float64,Float64}}, tris::Vector{NTuple{3,Int}})
+            uniq = unique([(iszero(x) ? 0.0 : x, iszero(y) ? 0.0 : y) for (x, y) in pts])
+            @test !isempty(tris)
+            edges = Dict{Tuple{Int,Int},Int}()
+            dir_edges = Dict{Tuple{Int,Int},Int}()
+            verts = Set{Int}()
+            for (a, b, c) in tris
+                @test 1 <= a <= length(pts) && 1 <= b <= length(pts) && 1 <= c <= length(pts)
+                @test D._orient2d_exact(pts[a], pts[b], pts[c]) > 0
+                push!(verts, a, b, c)
+                for (u, v) in ((a, b), (b, c), (c, a))
+                    key = u < v ? (u, v) : (v, u)
+                    edges[key] = get(edges, key, 0) + 1
+                    dir_edges[(u, v)] = get(dir_edges, (u, v), 0) + 1
+                end
+            end
+            @test length(verts) == length(uniq)
+            @test all(c -> c == 1 || c == 2, values(edges))
+            @test all(c -> c == 1, values(dir_edges))
+            @test length(verts) - length(edges) + length(tris) == 1
+
+            # Boundary edges must form a single CCW convex hull loop containing all vertices.
+            bnd = Tuple{Int,Int}[(u, v) for ((u, v), _) in dir_edges if !haskey(dir_edges, (v, u))]
+            nxt = Dict{Int,Int}()
+            for (u, v) in bnd
+                @test !haskey(nxt, u)
+                nxt[u] = v
+            end
+            cur = bnd[1][1]
+            visited = 0
+            for _ in 1:length(bnd)
+                v = nxt[cur]
+                for j in verts
+                    @test D._orient2d_exact(pts[cur], pts[v], pts[j]) >= 0
+                end
+                cur = v
+                visited += 1
+            end
+            @test cur == bnd[1][1] && visited == length(bnd)
+
+            # Strict empty-circumcircle invariant via exact arithmetic.
+            for (a, b, c) in tris
+                pa, pb, pc = pts[a], pts[b], pts[c]
+                for j in verts
+                    (j == a || j == b || j == c) && continue
+                    @test D._incircle_exact(pa, pb, pc, pts[j]) <= 0
+                end
+            end
+            return _exact_twice_area(pts, tris)
+        end
+
+        # Multi-level cocircular AMR mesh with both boundary and interior T-junction hanging midpoints.
+        amr_pts = unique(
+            vcat(
+                [(i / 4.0, j / 4.0) for i in 0:4 for j in 0:4],
+                [(i / 8.0, j / 8.0) for i in 0:4 for j in 0:8],
+                [(i / 16.0, j / 16.0) for i in 2:6 for j in 2:6],
+                [(i / 32.0, j / 32.0) for i in 5:9 for j in 5:9]
+            )
+        )
+        expected_twice_area = Rational{BigInt}(2)   # 2 * (1.0 * 1.0)
+        base_tris = D._delaunay_triangulate_2d(amr_pts)
+        @test _verify_full_delaunay_invariants(amr_pts, base_tris) == expected_twice_area
+        rng = Xoshiro(1337)
+        for _ in 1:8
+            shuf = amr_pts[randperm(rng, length(amr_pts))]
+            ts = D._delaunay_triangulate_2d(shuf)
+            @test length(ts) == length(base_tris)
+            @test _verify_full_delaunay_invariants(shuf, ts) == expected_twice_area
+        end
+
+        # Extreme-scale coordinates: floatmax square + mixed subnormal/floatmax + collinear hull chains.
+        fm = floatmax(Float64)
+        sn = nextfloat(0.0)
+        pts_fm = [(-fm, -fm), (fm, -fm), (fm, fm), (-fm, fm), (0.0, 0.0), (fm, 0.0), (-fm, 0.0)]
+        @test _verify_full_delaunay_invariants(pts_fm, D._delaunay_triangulate_2d(pts_fm)) ==
+              Rational{BigInt}(8) * Rational{BigInt}(fm)^2
+        pts_mix = [(0.0, 0.0), (sn, 0.0), (0.0, sn), (sn, sn), (fm, 0.0), (0.0, fm), (-fm, -fm)]
+        @test _verify_full_delaunay_invariants(pts_mix, D._delaunay_triangulate_2d(pts_mix)) ==
+              _exact_twice_area([(fm, 0.0), (0.0, fm), (-fm, -fm)], [(1, 2, 3)])
+        pts_col = vcat([(Float64(i), 0.0) for i in 0:10], [(3.5, 1.0)])
+        shuf_col = pts_col[randperm(rng, length(pts_col))]
+        tris_col = D._delaunay_triangulate_2d(shuf_col)
+        @test length(tris_col) == 10
+        @test _verify_full_delaunay_invariants(shuf_col, tris_col) == Rational{BigInt}(10)
+    end
+
     @testset "find_growth_rates: opt-in pole polishing (polish_poles) and triangulation invariance" begin
         D = GeneralizedPerturbedEquilibrium.Tearing.Dispersion
 
@@ -344,51 +647,20 @@
         Q_p = -0.523 + 0.619im
         f(Q) = (ComplexF64(Q) - Q_r) / (ComplexF64(Q) - Q_p)
 
-        function _enclosing_triangle(Q::Vector{ComplexF64}, perm::Vector{Int}, tri, target::ComplexF64)
-            tx, ty = real(target), imag(target)
-            for t in D.each_solid_triangle(tri)
-                p1, p2, p3 = Q[perm[t[1]]], Q[perm[t[2]]], Q[perm[t[3]]]
-                x1, y1 = real(p1), imag(p1)
-                x2, y2 = real(p2), imag(p2)
-                x3, y3 = real(p3), imag(p3)
-                c1 = (x2 - x1) * (ty - y1) - (y2 - y1) * (tx - x1)
-                c2 = (x3 - x2) * (ty - y2) - (y3 - y2) * (tx - x2)
-                c3 = (x1 - x3) * (ty - y3) - (y1 - y3) * (tx - x3)
-                if (c1 >= 0 && c2 >= 0 && c3 >= 0) || (c1 <= 0 && c2 <= 0 && c3 <= 0)
-                    return Tuple(sort([perm[t[1]], perm[t[2]], perm[t[3]]]))
-                end
-            end
-            return nothing
-        end
-
         # Two AMR refinement depths where the cell enclosing Q_p is a cocircular square,
-        # flipping the enclosing square diagonal via deterministic point-order permutations.
+        # flipping square diagonals via deterministic (+re, +im) vs (+re, -im) point ordering.
         for passes in (2, 4)
             amr = amr_scan(f, (-1.5, 1.5), (-0.5, 1.5); nre0=10, nim0=8, passes=passes)
             perm_a = sortperm(amr.Q; by=q -> (real(q), imag(q)))
+            perm_b = sortperm(amr.Q; by=q -> (real(q), -imag(q)))
             amr_a = AMRResult(amr.cells, amr.Q[perm_a], amr.Δ[perm_a], amr.truncated)
-            tri_a = D.triangulate([(real(q), imag(q)) for q in amr_a.Q]; rng=D.Xoshiro(0))
-            enc_a = _enclosing_triangle(amr.Q, perm_a, tri_a, Q_p)
-            @test enc_a !== nothing
-
-            # Select the first deterministic cyclic permutation that flips the cocircular cell enclosing Q_p.
-            perm_b = nothing
-            tri_b = nothing
-            for k in 1:min(32, length(perm_a) - 1)
-                cand = circshift(perm_a, k)
-                tri_cand = D.triangulate([(real(q), imag(q)) for q in amr.Q[cand]]; rng=D.Xoshiro(0))
-                if _enclosing_triangle(amr.Q, cand, tri_cand, Q_p) != enc_a
-                    perm_b = cand
-                    tri_b = tri_cand
-                    break
-                end
-            end
-            @test perm_b !== nothing
             amr_b = AMRResult(amr.cells, amr.Q[perm_b], amr.Δ[perm_b], amr.truncated)
 
             # Confirm the two cocircular point orderings genuinely produce flipped diagonals.
-            set_a = Set(Tuple(sort([perm_a[t[1]], perm_a[t[2]], perm_a[t[3]]])) for t in D.each_solid_triangle(tri_a))
-            set_b = Set(Tuple(sort([perm_b[t[1]], perm_b[t[2]], perm_b[t[3]]])) for t in D.each_solid_triangle(tri_b))
+            tris_a = D._delaunay_triangulate_2d([(real(q), imag(q)) for q in amr_a.Q])
+            tris_b = D._delaunay_triangulate_2d([(real(q), imag(q)) for q in amr_b.Q])
+            set_a = Set(Tuple(sort([perm_a[t[1]], perm_a[t[2]], perm_a[t[3]]])) for t in tris_a)
+            set_b = Set(Tuple(sort([perm_b[t[1]], perm_b[t[2]], perm_b[t[3]]])) for t in tris_b)
             @test length(set_a) == length(set_b)
             @test !isempty(symdiff(set_a, set_b))
 

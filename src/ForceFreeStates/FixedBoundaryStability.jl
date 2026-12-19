@@ -150,26 +150,6 @@ function _StabilityScratch(N::Int, npert::Int)
     )
 end
 
-# Return true iff square matrix `A` of size `(mpert*npert, mpert*npert)` has exact zero off-blocks
-# across its `npert` toroidal diagonal blocks. Local copy until EulerLagrange `_is_block_diagonal` lands.
-function _fbs_is_block_diagonal(A::AbstractMatrix{ComplexF64}, mpert::Int, npert::Int)::Bool
-    N = size(A, 1)
-    (npert > 1 && N == size(A, 2) && N == mpert * npert) || return false
-    @inbounds for jb in 1:npert
-        j1 = (jb - 1) * mpert + 1
-        j2 = jb * mpert
-        for j in j1:j2
-            for i in 1:(j1-1)
-                iszero(A[i, j]) || return false
-            end
-            for i in (j2+1):N
-                iszero(A[i, j]) || return false
-            end
-        end
-    end
-    return true
-end
-
 # Core stability eigenvalue from an already-formed `wp_inverse` (e.g. reduced Riccati S = U₁U₂⁻¹).
 # Mutates `wp_inverse` in place on the dense path; uses per-n M×M `zheevr` when `npert > 1`
 # and all off-block entries are strictly zero.
@@ -179,7 +159,7 @@ function _compute_smallest_eigenvalue_from_wp_inv!(
 )::Tuple{Float64,Bool}
     npert = scr.npert
     mpert = scr.mpert
-    if npert > 1 && _fbs_is_block_diagonal(wp_inverse, mpert, npert)
+    if npert > 1 && _is_block_diagonal(wp_inverse, mpert, npert)
         ws_blk = scr.ws_blk::_SyevrWorkspace
         blk_buf = scr.blk_buf
         skew_tot = 0.0
@@ -222,7 +202,7 @@ function _compute_smallest_eigenvalue_with_scratch!(
     end
     u1 = @view u[:, :, 1]
     u2 = @view u[:, :, 2]
-    if npert > 1 && _fbs_is_block_diagonal(u1, mpert, npert) && _fbs_is_block_diagonal(u2, mpert, npert)
+    if npert > 1 && _is_block_diagonal(u1, mpert, npert) && _is_block_diagonal(u2, mpert, npert)
         ws_blk = scr.ws_blk::_SyevrWorkspace
         blk_buf = scr.blk_buf
         u2_blk = scr.u2_blk

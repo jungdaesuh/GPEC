@@ -1,7 +1,11 @@
+const _HAS_ODE_ROSENBROCK_RUNNER = Base.find_package("OrdinaryDiffEqRosenbrock") !== nothing
+if _HAS_ODE_ROSENBROCK_RUNNER
+    import OrdinaryDiffEqRosenbrock
+end
+
 @testset "Tearing: TearingProblem + TearingConfig + HDF5 output" begin
     using GeneralizedPerturbedEquilibrium
     using GeneralizedPerturbedEquilibrium.InnerLayer
-    using OrdinaryDiffEq: Rodas5P
     using GeneralizedPerturbedEquilibrium: GGJModel, CCCModel, SLAYERModel, TearingProblem, TearingConfig, solve
     using GeneralizedPerturbedEquilibrium.Tearing
     using GeneralizedPerturbedEquilibrium.Tearing.Dispersion
@@ -296,16 +300,18 @@
         ex_own = res_own.per_surface_extraction[1]
         @test length(ex_own.valid_roots) >= 1
         @test abs(ex_own.Q_root - Q_pin) < 1e-3
-        alg_ref = Rodas5P(; autodiff=false)
-        f_own(Q) = Δ_pin - p1.lu^(1 / 3) * InnerLayer.layer_response(model, p1, Q).tearing
-        f_ref(Q) = Δ_pin - p1.lu^(1 / 3) * InnerLayer.layer_response(model, p1, Q; solver=alg_ref).tearing
-        amr_own = amr_scan(f_own, (-0.8, 0.8), (-0.2, 0.6); nre0=8, nim0=8, passes=2)
-        amr_ref = amr_scan(f_ref, (-0.8, 0.8), (-0.2, 0.6); nre0=8, nim0=8, passes=2)
-        ex_a = find_growth_rates(amr_own, p1.tauk; pole_threshold=1e5, residual=f_own)
-        ex_b = find_growth_rates(amr_ref, p1.tauk; pole_threshold=1e5, residual=f_ref)
-        @test length(ex_a.valid_roots) == length(ex_b.valid_roots)
-        @test length(ex_a.poles) == length(ex_b.poles)
-        @test abs(ex_a.Q_root - ex_b.Q_root) < 1e-11
+        if _HAS_ODE_ROSENBROCK_RUNNER
+            alg_ref = OrdinaryDiffEqRosenbrock.Rodas5P(; autodiff=false)
+            f_own(Q) = Δ_pin - p1.lu^(1 / 3) * InnerLayer.layer_response(model, p1, Q).tearing
+            f_ref(Q) = Δ_pin - p1.lu^(1 / 3) * InnerLayer.layer_response(model, p1, Q; solver=alg_ref).tearing
+            amr_own = amr_scan(f_own, (-0.8, 0.8), (-0.2, 0.6); nre0=8, nim0=8, passes=2)
+            amr_ref = amr_scan(f_ref, (-0.8, 0.8), (-0.2, 0.6); nre0=8, nim0=8, passes=2)
+            ex_a = find_growth_rates(amr_own, p1.tauk; pole_threshold=1e5, residual=f_own)
+            ex_b = find_growth_rates(amr_ref, p1.tauk; pole_threshold=1e5, residual=f_ref)
+            @test length(ex_a.valid_roots) == length(ex_b.valid_roots)
+            @test length(ex_a.poles) == length(ex_b.poles)
+            @test abs(ex_a.Q_root - ex_b.Q_root) < 1e-11
+        end
     end
 
     @testset "run_slayer_from_inputs: validation catches size mismatch" begin

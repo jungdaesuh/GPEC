@@ -742,7 +742,7 @@ end
             Vern9();
             adaptive=true, reltol=1e-7, abstol=1e-10, dt=h, dense=true
         )
-        OrdinaryDiffEq.step!(integ)
+        OrdinaryDiffEqVerner.step!(integ)
         step_t_fma = ts_seen[3] === fma(c2, h, t0)
         n_step = length(ts_seen)
         _ = integ(t0 + 0.37 * h)

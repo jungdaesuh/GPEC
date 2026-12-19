@@ -95,7 +95,7 @@ function chunk_propagator(chunk::IntegrationChunk, u0::Array{ComplexF64,3}, rtol
     tspan = chunk.direction == 1 ? (chunk.psi_start, chunk.psi_end) : (chunk.psi_end, chunk.psi_start)
     if pool === nothing
         params = (equil, mats, modes, Ref(1), Ref(1))
-        prob = ODEProblem{true,OrdinaryDiffEq.SciMLBase.FullSpecialize}(
+        prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
             _riccati_chunk_der!, copy(u0), tspan, params)
         sol = solve_el(prob, rtol; save_everystep=true)
         return ChunkPropagator(sol.u[end], sol.t, sol.u)
@@ -106,7 +106,7 @@ function chunk_propagator(chunk::IntegrationChunk, u0::Array{ComplexF64,3}, rtol
     try
         if integ === nothing
             params = (equil, mats, modes, Ref(1), Ref(1))
-            prob = ODEProblem{true,OrdinaryDiffEq.SciMLBase.FullSpecialize}(
+            prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
                 _riccati_chunk_der!, copy(u0), tspan, params)
             integ = init(prob, Vern9(); reltol=rtol, abstol=column_abstol(prob.u0, rtol),
                 callback=COLUMN_ABSTOL_CALLBACK, save_everystep=true, dense=false, save_end=true)

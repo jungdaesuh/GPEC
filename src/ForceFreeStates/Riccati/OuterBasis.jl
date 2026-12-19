@@ -43,12 +43,13 @@ function outer_solution_basis(coefficients::Matrix{ComplexF64}, propagators::Vec
     q = Vector{Float64}(undef, ngrid)
     xi = Array{ComplexF64}(undef, N, ngrid, nsol)
     xi_deriv = Array{ComplexF64}(undef, N, ngrid, nsol)
-    # ξ and ξ′ of the state `u` at ψ, into `node`.
-    function store!(node, psi_node, u, du, hints)
+    # ξ and ξ′ of the state `u` at ψ, into `node`, computing du1 only (skipping G_spline and du2).
+    function store!(node, psi_node, u, du1, hints, singfac_vec, fmat_lower, kmat)
         psi[node] = psi_node
-        q[node] = el_derivatives!(du, u, false, equil, mats, modes, psi_node, hints...)
+        q[node] = _el_du1_ideal_scratch!(du1, @view(u[:, :, 1]), @view(u[:, :, 2]),
+            equil, mats, modes, psi_node, hints[1], hints[2], singfac_vec, fmat_lower, kmat)
         @views xi[:, node, :] .= u[:, :, 1]
-        @views xi_deriv[:, node, :] .= du[:, :, 1]
+        @views xi_deriv[:, node, :] .= du1
     end
     Utilities.with_blas_threads(1) do
         use_threads = Utilities._use_threads() && length(chunks) >= 2
@@ -56,44 +57,58 @@ function outer_solution_basis(coefficients::Matrix{ComplexF64}, propagators::Vec
         first_chunk = findfirst(i -> !isempty(stored[i]), eachindex(chunks))
         if use_threads && first_chunk !== nothing
             u0 = Array{ComplexF64,3}(undef, N, nsol, 2)
-            du0 = Array{ComplexF64,3}(undef, N, nsol, 2)
+            du1_0 = Matrix{ComplexF64}(undef, N, nsol)
+            sf0 = Vector{Float64}(undef, N)
+            fm0 = Matrix{ComplexF64}(undef, N, N)
+            km0 = Matrix{ComplexF64}(undef, N, N)
             hints0 = (Ref(1), Ref(1))
             k0 = stored[first_chunk][1]
             store!(place[slots[first_chunk]+1], propagators[first_chunk].psi[k0],
-                state_from_basis!(u0, propagators[first_chunk].steps[k0], chunk_coefficients[first_chunk]), du0, hints0)
+                state_from_basis!(u0, propagators[first_chunk].steps[k0], chunk_coefficients[first_chunk]),
+                du1_0, hints0, sf0, fm0, km0)
         end
         if use_threads
             Threads.@threads :greedy for i in eachindex(chunks)
                 isempty(stored[i]) && continue
-                # `local`: each task owns its work arrays.
                 local u = Array{ComplexF64,3}(undef, N, nsol, 2)
-                local du = Array{ComplexF64,3}(undef, N, nsol, 2)
+                local du1 = Matrix{ComplexF64}(undef, N, nsol)
+                local sf_vec = Vector{Float64}(undef, N)
+                local fmat_l = Matrix{ComplexF64}(undef, N, N)
+                local kmat_l = Matrix{ComplexF64}(undef, N, N)
                 local hints = (Ref(1), Ref(1))
                 for (j, k) in enumerate(stored[i])
                     store!(place[slots[i]+j], propagators[i].psi[k],
-                        state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]), du, hints)
+                        state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]),
+                        du1, hints, sf_vec, fmat_l, kmat_l)
                 end
             end
         else
             let u = Array{ComplexF64,3}(undef, N, nsol, 2),
-                du = Array{ComplexF64,3}(undef, N, nsol, 2),
+                du1 = Matrix{ComplexF64}(undef, N, nsol),
+                sf_vec = Vector{Float64}(undef, N),
+                fmat_l = Matrix{ComplexF64}(undef, N, N),
+                kmat_l = Matrix{ComplexF64}(undef, N, N),
                 hints = (Ref(1), Ref(1))
 
                 for i in eachindex(chunks)
                     isempty(stored[i]) && continue
                     for (j, k) in enumerate(stored[i])
                         store!(place[slots[i]+j], propagators[i].psi[k],
-                            state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]), du, hints)
+                            state_from_basis!(u, propagators[i].steps[k], chunk_coefficients[i]),
+                            du1, hints, sf_vec, fmat_l, kmat_l)
                     end
                 end
             end
         end
     end
 
-    series_du = Array{ComplexF64,3}(undef, N, nsol, 2)
+    series_du1 = Matrix{ComplexF64}(undef, N, nsol)
+    series_sf = Vector{Float64}(undef, N)
+    series_fm = Matrix{ComplexF64}(undef, N, N)
+    series_km = Matrix{ComplexF64}(undef, N, N)
     series_hints = (Ref(1), Ref(1))
     for (k, (psi_node, u)) in enumerate(fills)
-        store!(place[slots[end]+k], psi_node, u, series_du, series_hints)
+        store!(place[slots[end]+k], psi_node, u, series_du1, series_hints, series_sf, series_fm, series_km)
     end
 
     xi_cut = copy(xi)

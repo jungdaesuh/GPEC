@@ -1,6 +1,6 @@
 using HDF5
 using TOML
-import OrdinaryDiffEq
+import OrdinaryDiffEqLowOrderRK
 
 # The LocalStability stage on the coarse Solovev fixture deck (mpsi=16): the named profiles of
 # solve(LocalStabilityProblem, Ballooning()) against their kernels.
@@ -231,7 +231,7 @@ import OrdinaryDiffEq
         ok_cnt, _ = LS._dp5_integrate_ballooning(counting_itp, 0.0, 1.0, LS.SVector(0.0, 1.0), -0.8, -1e-3, 1e-8, zeros(7), Ref(1))
         @test ok_cnt && dup_evals[] == 0
 
-        # Stage-2 `t + a` CSE parity check: `OrdinaryDiffEq.DP5` computes `a = dt * a21`
+        # Stage-2 `t + a` CSE parity check: `OrdinaryDiffEqLowOrderRK.DP5` computes `a = dt * a21`
         # before `@muladd t + c1 * dt` (`a21 === c1 === 0.2`), so LLVM CSEs `c1 * dt` with `a`
         # and evaluates stage-2 time as `t + a` (unfused) across LLVM 16/20, native, and mixed runs.
         let t_s2 = 1.0e-5, h_s2 = 1.0e-5 + 8 * 1.0e-7
@@ -290,7 +290,7 @@ import OrdinaryDiffEq
         @test isapprox(LS._ballooning_fastpower(0.5, 0.17), 0.5^0.17; rtol=1e-3)
         @test isinf(LS._ballooning_fastpower(Inf, 0.17))
 
-        # Direct parity against OrdinaryDiffEq.DP5() via compute_ballooning_ode.
+        # Direct parity against OrdinaryDiffEqLowOrderRK.DP5() via compute_ballooning_ode.
         cd = LS.prepare_ballooning_coefficients(8, equil; theta_k=0.0)
         ode_spec = cd.ode_coefficient_spline
         got_dp = LS.integrate_ballooning_ode(ode_spec; theta_k=0.0, tol=1e-8).value
@@ -299,18 +299,18 @@ import OrdinaryDiffEq
             theta_min=first(ode_spec.xs), theta_period=last(ode_spec.xs) - first(ode_spec.xs),
             hint=Ref(1)
         )
-        prob_l = OrdinaryDiffEq.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
-        prob_r = OrdinaryDiffEq.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
-        sol_l = OrdinaryDiffEq.solve(
-            prob_l, OrdinaryDiffEq.DP5();
+        prob_l = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, 1.0), (-ode_spec.theta_max, -LS.MATCHING_POINT), params_ref)
+        prob_r = OrdinaryDiffEqLowOrderRK.ODEProblem(LS.compute_ballooning_ode, LS.SVector(0.0, -1.0), (ode_spec.theta_max, LS.MATCHING_POINT), params_ref)
+        sol_l = OrdinaryDiffEqLowOrderRK.solve(
+            prob_l, OrdinaryDiffEqLowOrderRK.DP5();
             reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
-        sol_r = OrdinaryDiffEq.solve(
-            prob_r, OrdinaryDiffEq.DP5();
+        sol_r = OrdinaryDiffEqLowOrderRK.solve(
+            prob_r, OrdinaryDiffEqLowOrderRK.DP5();
             reltol=1e-8, abstol=1e-8, dtmin=1e-10, adaptive=true, save_everystep=false, dense=false, verbose=false)
         ref_dp = (sol_r.u[end][2] / sol_r.u[end][1]) - (sol_l.u[end][2] / sol_l.u[end][1])
         @test isapprox(got_dp, ref_dp; atol=1e-12, rtol=1e-12)
         # Cross-LLVM & non-FMA DP5 contraction parity: with the same `itp` evaluator,
-        # `_dp5_integrate_ballooning_core` must match `OrdinaryDiffEq.DP5()` bit-for-bit
+        # `_dp5_integrate_ballooning_core` must match `OrdinaryDiffEqLowOrderRK.DP5()` bit-for-bit
         # across FMA targets (LLVM 16/20) and non-FMA (`-Cgeneric`) targets, and allocate zero
         # bytes on the direct 6-channel fast path (including explicit mode-0 unfused execution).
         gen_ctx = LS._GenericBallooningEval(
@@ -676,6 +676,13 @@ import OrdinaryDiffEq
         @test LS._BALLOONING_SPLINE_HITS[] == 0
         @test LS._BALLOONING_PPRIME_BASIS_HITS[] == 0
         @test LS._BALLOONING_DIRECT_CUBIC_HITS[] == 0
+        @test G.Equilibrium._DIRECT_REINIT_HITS[] == 0
+        @test G.ForceFreeStates._RICCATI_REINIT_HITS[] == 0
+        @test G.ForceFreeStates._FORWARD_REINIT_HITS[] == 0
+        @test G.ForceFreeStates._AUTO_EQUIL_REUSE_HITS[] == 0
+        @test G.KineticForces._BOUNCE_SCRATCH_HITS[] == 0
+        @test G.KineticForces._TSPL_4CH_HITS[] == 0
+        @test G.KineticForces._PITCH_SCRATCH_HITS[] == 0
         @test LS._BALLOONING_FAST_EVAL_HITS[] == 0
         eq = G.Equilibrium.PlasmaEquilibrium(
             G.Equilibrium.EquilibriumConfig(; eq_type="sol", jac_type="pest",

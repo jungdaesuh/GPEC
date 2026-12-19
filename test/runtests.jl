@@ -44,6 +44,14 @@ if isempty(ARGS) && isempty(group) && Base.find_package("CairoMakie") === nothin
     @warn "Skipping the plots test group: CairoMakie is not installed. Add it to the default environment to run these files." plot_files
     setdiff!(selected, plot_files)
 end
+# IMASdd is an optional extension (provided automatically under Pkg.test()).
+# Direct `julia --project=. test/runtests.jl` runs skip only IMAS tests when absent from LOAD_PATH,
+# while `runtests_extensions.jl` always runs to verify unloaded-package behavior.
+if isempty(ARGS) && isempty(group) && Base.find_package("IMASdd") === nothing
+    imas_files = ["runtests_imas.jl"]
+    @warn "Skipping IMAS extension tests: IMASdd is not installed. Run via Pkg.test() or add IMASdd to your default environment." imas_files
+    setdiff!(selected, imas_files)
+end
 for testfile in selected
     run_test_file(testfile)
 end

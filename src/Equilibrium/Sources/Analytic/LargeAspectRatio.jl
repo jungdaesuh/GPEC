@@ -106,8 +106,6 @@ at a given radius `r`, using the current state vector `y` and equilibrium parame
 - 0; the derivatives are written to `dy` in place.
 """
 
-import StaticArrays: SMatrix
-
 @inline function _lar_rhs(u::SVector{5,Float64}, lar_input::LargeAspectRatioConfig, r::Float64)::SVector{5,Float64}
     lar_a = lar_input.a
     lar_r0 = lar_input.r0

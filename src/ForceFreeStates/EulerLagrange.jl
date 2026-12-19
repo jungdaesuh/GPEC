@@ -313,7 +313,7 @@ function forward_eulerlagrange_integration(ctrl::ForceFreeStatesControl, equil::
         if verbose
             @info "Evaluating fixed-boundary stability criterion"
         end
-        odet.nzero = evaluate_stability_criterion!(odet, equil.profiles)
+        odet.nzero = evaluate_stability_criterion!(odet, equil.profiles; npert=intr.npert)
 
         # Undo Gaussian reduction to get true solution vectors
         transform_u!(odet, intr; decouple=ctrl.algorithm.decouple_toroidal_modes && ctrl.kinetic === nothing)
@@ -1480,7 +1480,7 @@ function integrate_el_region!(
         block_mats = (ctrl.algorithm.decouple_toroidal_modes && ctrl.kinetic === nothing && intr.npert > 1) ?
                      _try_build_blockdiag_ideal_mats(mats, intr) : nothing
         params = _ForwardOdeParams(ctrl, equil, mats, intr, odet, block_mats, q_start, q_end, q_range, 0)
-        prob = ODEProblem{true,SciMLBase.FullSpecialize}(
+        prob = ODEProblem{true,OrdinaryDiffEqVerner.SciMLBase.FullSpecialize}(
             _forward_el_der!, copy(odet.u), tspan, params)
         integ = _init_forward_integrator(prob, ctrl.algorithm.ode_solver, rtol)
         integrator_ref === nothing || (integrator_ref[] = integ)

@@ -1,6 +1,11 @@
 using Statistics
 using TOML
 
+const _HAS_ODE_ROSENBROCK_EQUIL = Base.find_package("OrdinaryDiffEqRosenbrock") !== nothing
+if _HAS_ODE_ROSENBROCK_EQUIL
+    import OrdinaryDiffEqRosenbrock
+end
+
 @testset "Equilibrium Unit Tests" begin
 
     # --- Directory Configuration ---
@@ -197,7 +202,7 @@ using TOML
     end
 
     @testset "an equilibrium ODE solve that stops early is an error" begin
-        using OrdinaryDiffEq
+        using OrdinaryDiffEqVerner
         check = GeneralizedPerturbedEquilibrium.Equilibrium.check_equil_solve
         prob = ODEProblem((u, p, t) -> u, 1.0, (0.0, 10.0))
         sol = solve(prob, Vern9())
@@ -207,7 +212,7 @@ using TOML
         terminated = solve(prob, Vern9(); callback=ContinuousCallback((u, t, integrator) -> t - 0.5, terminate!))
         @test check(terminated, "test") === terminated
         # Only Success and Terminated count as finished; other "successful" codes are nonlinear-solver exits.
-        stalled = OrdinaryDiffEq.SciMLBase.solution_new_retcode(sol, ReturnCode.StalledSuccess)
+        stalled = OrdinaryDiffEqVerner.SciMLBase.solution_new_retcode(sol, ReturnCode.StalledSuccess)
         @test_throws r"retcode StalledSuccess" check(stalled, "test")
 
         # A trial shaping solve that stops early must come out of the ν root-find, not become its ν = qa/qc fallback.
@@ -634,24 +639,29 @@ using TOML
             exact_lin = SV5(cos(1.0), exp(-1.0), exp(0.5), 0.25 * (1.0 + exp(-2.0)), 1.0)
             @test maximum(abs.(sol_lin.u[end] .- exact_lin)) < 1e-6
 
-            # Differential parity vs OrdinaryDiffEq.Rosenbrock23(; autodiff=false).
-            for (rtol, lcfg) in (
-                (1e-7, lar_input),
-                (1e-10, Eq.LargeAspectRatioConfig(; r0=10.0, a=1.0, q0=1.5, beta0=1e-3, p_pres=1.001, p_sig=1.5, sigma_type="default", mtheta=64, ma=64)),
-                (1e-10, Eq.LargeAspectRatioConfig(; r0=5.0, a=1.0, q0=1.2, beta0=5e-3, p_pres=2.5, p_sig=2.0, sigma_type="wesson", mtheta=64, ma=64)),
-                (1e-10, hollow_input),
-                (1e-12, Eq.LargeAspectRatioConfig())
-            )
-                r0_t, y0_t = Eq.lar_init_conditions(1e-4, lcfg)
-                atol_t = Eq.equil_abstol(rtol)
-                prob_ref = Eq.ODEProblem((du, u, p, r) -> Eq.lar_der(du, r, u, p), y0_t, (r0_t, lcfg.a), lcfg)
-                sol_ref = Eq.solve(prob_ref, Eq.Rosenbrock23(; autodiff=false);
-                    reltol=rtol, abstol=atol_t, dense=false)
-                sol_own = Eq._lar_rosenbrock23_solve(Eq._lar_rhs, SV5(y0_t...), (r0_t, lcfg.a), lcfg;
-                    reltol=rtol, abstol=atol_t)
-                @test sol_own.retcode == Eq.ReturnCode.Success
-                @test length(sol_own.t) == length(sol_ref.t)
-                @test maximum(abs.(sol_own.u[end] .- sol_ref.u[end])) < 1e-11
+            # Differential parity vs OrdinaryDiffEqRosenbrock.Rosenbrock23(; autodiff=false) when test extra is available.
+            if _HAS_ODE_ROSENBROCK_EQUIL
+                for (rtol, lcfg) in (
+                    (1e-7, lar_input),
+                    (1e-10, Eq.LargeAspectRatioConfig(; r0=10.0, a=1.0, q0=1.5, beta0=1e-3, p_pres=1.001, p_sig=1.5, sigma_type="default", mtheta=64, ma=64)),
+                    (1e-10, Eq.LargeAspectRatioConfig(; r0=5.0, a=1.0, q0=1.2, beta0=5e-3, p_pres=2.5, p_sig=2.0, sigma_type="wesson", mtheta=64, ma=64)),
+                    (1e-10, hollow_input),
+                    (1e-12, Eq.LargeAspectRatioConfig())
+                )
+                    r0_t, y0_t = Eq.lar_init_conditions(1e-4, lcfg)
+                    atol_t = Eq.equil_abstol(rtol)
+                    prob_ref = Eq.ODEProblem((du, u, p, r) -> Eq.lar_der(du, r, u, p), y0_t, (r0_t, lcfg.a), lcfg)
+                    sol_ref = Eq.solve(prob_ref, OrdinaryDiffEqRosenbrock.Rosenbrock23(; autodiff=false);
+                        reltol=rtol, abstol=atol_t, dense=false)
+                    sol_own = Eq._lar_rosenbrock23_solve(Eq._lar_rhs, SV5(y0_t...), (r0_t, lcfg.a), lcfg;
+                        reltol=rtol, abstol=atol_t)
+                    @test sol_own.retcode == Eq.ReturnCode.Success
+                    @test length(sol_own.t) == length(sol_ref.t)
+                    @test maximum(abs.(sol_own.u[end] .- sol_ref.u[end])) < 1e-11
+                end
+            else
+                loaded = Set(pkg.name for pkg in keys(Base.loaded_modules))
+                @test !("OrdinaryDiffEqRosenbrock" in loaded)
             end
         end
     end

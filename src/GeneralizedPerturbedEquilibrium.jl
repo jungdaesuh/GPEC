@@ -6,7 +6,6 @@ using TOML
 using Printf
 using HDF5
 using FastInterpolations
-import IMASdd
 
 import CommonSolve: solve
 
@@ -98,13 +97,21 @@ using .ForceFreeStates: ForceBalanceProblem, kinetic_matrices, _prepare_solve, m
 include("Deck.jl")
 include("Display.jl")
 
+# Validate the `dd` keyword passed to `main` and `build_inputs_from_toml`.
+# `GPECIMASddExt` adds the method accepting `IMASdd.dd` once `IMASdd` is loaded.
+_validate_imas_dd(::Nothing) = nothing
+function _validate_imas_dd(dd)
+    throw(ArgumentError("IMAS `dd` support requires `IMASdd`: run `using IMASdd` and pass an `IMASdd.dd` (got $(typeof(dd)))"))
+end
+
 function main(
     args::Vector{String}=String[];
-    dd::Union{IMASdd.dd,Nothing}=nothing,
+    dd=nothing,
     write_output::Bool=true,
     equil::Union{Nothing,Equilibrium.PlasmaEquilibrium}=nothing,
     local_stability::Union{Nothing,LocalStability.LocalStabilityResult}=nothing
 )
+    _validate_imas_dd(dd)
     # Every input source builds a ready `(inputs, eq_config, additional_input)` and hands it to
     # `main_from_inputs`: a gpec.toml working directory, an IMAS `dd`, or a gpec.h5 snapshot.
     if !isempty(args) && endswith(lowercase(args[1]), ".h5")
@@ -142,10 +149,11 @@ end
 Build the pipeline inputs from a working directory containing `gpec.toml`. Returns the
 parsed `inputs` dict, the `EquilibriumConfig`, and the `additional_input` consumed by
 `PlasmaEquilibrium` — the analytic `*Config` a `[Solovev]`, `[LargeAspectRatio]` or
-`[TJAnalytic]` section states, the `dd` data dictionary for IMAS, or `nothing` for file-based
-equilibria (efit, chease) that `PlasmaEquilibrium` reads from disk.
+`[TJAnalytic]` section states, the `dd` data dictionary for IMAS (load `IMASdd` with `using IMASdd` first), or `nothing` for file-based equilibria (efit, chease) that `PlasmaEquilibrium`
+reads from disk.
 """
-function build_inputs_from_toml(path::String; dd::Union{IMASdd.dd,Nothing}=nothing)
+function build_inputs_from_toml(path::String; dd=nothing)
+    _validate_imas_dd(dd)
     inputs = TOML.parsefile(joinpath(path, "gpec.toml"))
 
     _stop_on_deprecated_deck_keys(inputs)

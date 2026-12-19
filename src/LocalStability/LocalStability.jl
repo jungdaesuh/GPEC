@@ -4,7 +4,6 @@ module LocalStability
 # scans. Depends only on Equilibrium (plus math libraries) — no stability-solver state.
 using LinearAlgebra
 using FFTW
-using OrdinaryDiffEq
 using FastInterpolations
 using StaticArrays: SVector
 import CommonSolve
