@@ -305,7 +305,7 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         end
     end
 
-    @testset "heap_size_hint defaults, overrides, opt-out, inherited flags, and allocator env hygiene" begin
+    @testset "heap_size_hint defaults, overrides, opt-out and allocator env hygiene" begin
         BR = GeneralizedPerturbedEquilibrium.BatchRunner
         @test BR._resolve_heap_size_hint(nothing) == "1.5G"
         @test BR._resolve_heap_size_hint("4G") == "4G"
@@ -327,7 +327,6 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         opts.opt_level != 2 && @test "--optimize=$(Int(opts.opt_level))" in cmd_default
         cpu_target = opts.cpu_target == C_NULL ? "native" : unsafe_string(opts.cpu_target)
         (cpu_target != "native" && !isempty(cpu_target)) && @test "-C$(cpu_target)" in cmd_default
-
         cmd_override = BR._worker_cmd(1, "julia", ".", 1, 1, nothing, nothing, String[],
             BR._resolve_heap_size_hint("3G"), "worker.jl", "TOK")
         @test "--heap-size-hint=3G" in cmd_override
@@ -368,13 +367,44 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         @test BR._malloc_trim(ptr) in (Cint(0), Cint(1))
     end
 
-    @testset "JSONL codec and BatchTaskResult display" begin
+    @testset "hybrid slots_per_worker, gcthreads, heap scaling, and JSONL codec" begin
         BR = GeneralizedPerturbedEquilibrium.BatchRunner
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_slots")]; slots_per_worker=0)
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_gc")]; gcthreads="0,1")
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_gc2")]; gcthreads="2;rm")
+        @test_throws ArgumentError run_batch([BatchTask(_BATCH_SOLOVEV; id="bad_gc_sym")]; gcthreads=:auto)
+
+        @test BR._resolve_heap_size_hint(nothing, 1) == "1.5G"
+        @test BR._resolve_heap_size_hint(nothing, 2) == "3G"
+        @test BR._resolve_heap_size_hint(nothing, 3) == "4.5G"
+        @test BR._resolve_heap_size_hint(nothing, 4) == "6G"
+        @test BR._resolve_heap_size_hint("5G", 4) == "5G"
+        @test BR._resolve_heap_size_hint("", 4) === nothing
+        @test BR._resolve_heap_size_hint("none", 4) === nothing
+        @test BR._resolve_heap_size_hint(:none, 4) === nothing
+
+        @test BR._resolve_gcthreads(nothing, 1) === nothing
+        @test BR._resolve_gcthreads(nothing, 2) == "2,1"
+        @test BR._resolve_gcthreads(nothing, 4) == "2,1"
+        @test BR._resolve_gcthreads("3,1", 1) == "3,1"
+        @test BR._resolve_gcthreads("", 4) === nothing
+        @test BR._resolve_gcthreads("none", 4) === nothing
+        @test BR._resolve_gcthreads(:none, 4) === nothing
+
+        cmd_4 = BR._worker_cmd(1, "julia", ".", 4, 1, nothing, nothing, String[],
+            BR._resolve_heap_size_hint(nothing, 4), "worker.jl", "TOK", 4,
+            BR._resolve_gcthreads(nothing, 4))
+        @test "--heap-size-hint=6G" in cmd_4
+        @test "--gcthreads=2,1" in cmd_4
+        @test cmd_4[end] == "4"
+
+        # JSONL flat-object round-trip including quotes, backslashes, control chars, and \uXXXX escapes.
         encoded = BR._json_encode_obj(
             "token" => "T\"\\1",
             "type" => "done",
             "worker_id" => 2,
             "task_id" => 7,
+            "attempt" => 3,
             "path" => "/tmp/a b/c\td",
             "ok" => true
         )
@@ -384,6 +414,7 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         @test parsed["type"] == "done"
         @test parsed["worker_id"] == 2
         @test parsed["task_id"] == 7
+        @test parsed["attempt"] == 3
         @test parsed["path"] == "/tmp/a b/c\td"
         @test parsed["ok"] === true
         parsed_u = BR._json_parse_flat_obj("{\"type\":\"\\u0064one\",\"worker_id\":1}")
@@ -391,9 +422,415 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         @test BR._json_parse_flat_obj("not json") === nothing
         @test BR._json_parse_flat_obj("{\"a\":1} trailing") === nothing
         @test BR._json_parse_flat_obj("{\"a\":") === nothing
-        bad_utf8 = String(UInt8[0x61, 0xff, 0x62])
-        @test BR._json_escape(bad_utf8) == "a\\ufffdb"
 
+        # Strict (worker_id, task_id, attempt, run_id) ABA reply matching rejects stale attempts.
+        entry = BR._InFlightEntry("w1_g2_t3_a2_s5", 3, 2, "req.toml", "resp.toml", 0.0, 10.0)
+        in_flight = Dict{String,BR._InFlightEntry}(entry.run_id => entry)
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 3, "attempt" => 2, "run_id" => entry.run_id), 1, in_flight) === entry
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 3, "attempt" => 1, "run_id" => entry.run_id), 1, in_flight) === nothing
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 2, "task_id" => 3, "attempt" => 2, "run_id" => entry.run_id), 1, in_flight) === nothing
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 4, "attempt" => 2, "run_id" => entry.run_id), 1, in_flight) === nothing
+        @test BR._match_reply(Dict{String,Any}("type" => "done", "worker_id" => 1, "task_id" => 3, "attempt" => 2, "run_id" => "w1_g1_t3_a1_s1"), 1, in_flight) === nothing
+    end
+
+    @testset "hybrid slots_per_worker=2 and 4 match slots_per_worker=1 bit-for-bit" begin
+        ref_tasks = [BatchTask(_BATCH_SOLOVEV; id="ref_1")]
+        ref_res = only(run_batch(ref_tasks; nworkers=1, slots_per_worker=1,
+            task_timeout_s=900.0, worker_startup_timeout_s=300.0))
+        @test ref_res.ok
+
+        for nslots in (2, 4)
+            mktempdir() do out_root
+                tasks = [
+                    BatchTask(_BATCH_SOLOVEV; id="s$(nslots)_mem_$(i)", write_output=false)
+                    for i in 1:nslots
+                ]
+                push!(tasks, BatchTask(_BATCH_SOLOVEV; id="s$(nslots)_h5", write_output=true,
+                    output_dir=joinpath(out_root, "case_h5")))
+                results = run_batch(tasks; nworkers=1, slots_per_worker=nslots,
+                    task_timeout_s=900.0, worker_startup_timeout_s=300.0)
+                @test length(results) == length(tasks)
+                @test [r.id for r in results] == [t.id for t in tasks]
+                @test all(r -> r.ok && r.error === nothing, results)
+                # All tasks ran inside one single persistent worker process with `nslots` concurrent slots.
+                pids = unique(r.worker_pid for r in results)
+                @test length(pids) == 1 && pids[1] > 0
+                @test isfile(joinpath(out_root, "case_h5", "gpec.h5"))
+                for r in results
+                    for key in ("q0", "q95", "qmin", "et1", "et1_im")
+                        @test Float64(r.metrics[key]) === Float64(ref_res.metrics[key])
+                    end
+                end
+                if Sys.islinux()
+                    @test !isdir("/proc/$(pids[1])")
+                end
+            end
+        end
+    end
+
+    @testset "multi-slot SIGKILL timeout re-queues innocent sibling, rejects ABA, and leaves zero orphans" begin
+        if Sys.isunix()
+            BR = GeneralizedPerturbedEquilibrium.BatchRunner
+            mktempdir() do dir
+                # Real OS child-process shim driven by BatchRunner's actual coordinator, pipe, and SIGKILL logic.
+                # Replays the exact TLA+ fault scenario:
+                #   1. Task 1 ("hang") occupies slot 1 and blocks past task_timeout_s (1.2 s).
+                #   2. Task 2 ("warmup") completes in slot 2 at 0.3 s, freeing slot 2.
+                #   3. Task 3 ("innocent") starts in slot 2 at ~0.35 s (deadline ~1.55 s) and sleeps 0.95 s,
+                #      so at t = 1.2 s it is mid-flight and strictly innocent when PID 1 is SIGKILLed.
+                #   4. Coordinator marks ONLY Task 1 timed out, re-queues Task 3, respawns PID 2,
+                #      PID 2 emits a hostile stale ABA reply for (task 3, attempt 1) before attempt 2 finishes,
+                #      coordinator drops the stale reply and accepts attempt 2 cleanly.
+                marker = "GPEC_BATCH_FAKE_WORKER_$(getpid())_$(time_ns())"
+                shim_jl = joinpath(dir, "fake_worker.jl")
+                shim_exe = joinpath(dir, "fake_julia.sh")
+                attempts_log = joinpath(dir, "attempts.log")
+                write(
+                    shim_jl,
+                    """
+     const _PROTO = let
+         proto_fd = ccall(:dup, Cint, (Cint,), Cint(1))
+         ccall(:fcntl, Cint, (Cint, Cint, Cint...), proto_fd, Cint(2), Cint(1))
+         flush(stdout)
+         ccall(:dup2, Cint, (Cint, Cint), Cint(2), Cint(1))
+         redirect_stdout(stderr)
+         fdio(proto_fd, true)
+     end
+     const _PROTO_LOCK = ReentrantLock()
+     using TOML
+     include($(repr(joinpath(@__DIR__, "..", "src", "BatchRunner.jl"))))
+     const BR = Main.BatchRunner
+     const _WID = parse(Int, ARGS[1])
+     const _TOKEN = ARGS[5]
+     const _SLOTS = length(ARGS) >= 7 ? parse(Int, ARGS[7]) : 1
+     const _ATTEMPTS_LOG = $(repr(attempts_log))
+     function emit(s::String)
+         lock(_PROTO_LOCK) do
+             println(_PROTO, s)
+             flush(_PROTO)
+         end
+     end
+     # Pre-warm TOML parsing/printing before emitting ready so JIT never steals task_timeout_s.
+     let warm_io = IOBuffer()
+         TOML.print(warm_io, Dict{String,Any}("id" => "w", "metrics" => Dict{String,Any}("et1" => 1.0)))
+         TOML.parse(String(take!(warm_io)))
+     end
+     # Exercise stdout noise right after boot redirect (must never reach _PROTO).
+     println("NOISE_ON_STDOUT_FROM_WORKER_", getpid())
+     emit(BR._json_encode_obj("token" => _TOKEN, "type" => "ready", "worker_id" => _WID, "pid" => Int(getpid()), "slots" => _SLOTS))
+     slot_tokens = Channel{Int}(_SLOTS)
+     for s in 1:_SLOTS; put!(slot_tokens, s); end
+     tasks = Task[]
+     while !eof(stdin)
+         line = readline(stdin)
+         isempty(strip(line)) && continue
+         msg = BR._json_parse_flat_obj(line)
+         msg === nothing && continue
+         run_id = String(msg["run_id"])
+         task_id = Int(msg["task_id"])
+         attempt = Int(msg["attempt"])
+         req_path = String(msg["req_path"])
+         resp_path = String(msg["resp_path"])
+         tok = take!(slot_tokens)
+         push!(tasks, Threads.@spawn begin
+             try
+                 req = TOML.parsefile(req_path)
+                 id = String(req["id"])
+                 open(_ATTEMPTS_LOG, "a") do io
+                     println(io, id, "\\t", attempt, "\\t", getpid())
+                 end
+                 println("TASK_STDOUT_NOISE ", id, " att=", attempt)
+                 if id == "hang_slot1"
+                     sleep(30.0)
+                 elseif id == "warmup_slot2"
+                     sleep(0.25)
+                 elseif id == "innocent_sibling"
+                     if attempt == 1
+                         sleep(3.5)
+                     else
+                         # Inject a hostile stale ABA reply for attempt 1 while attempt 2 is running.
+                         emit(BR._json_encode_obj("token" => _TOKEN, "type" => "done",
+                             "worker_id" => _WID, "task_id" => task_id, "attempt" => 1, "run_id" => run_id))
+                         emit(BR._json_encode_obj("token" => _TOKEN, "type" => "done",
+                             "worker_id" => _WID, "task_id" => task_id, "attempt" => 1, "run_id" => "stale_run_id"))
+                         sleep(0.15)
+                     end
+                 elseif id == "crash_ambiguous"
+                     exit(137)
+                 elseif id == "good_crash_sibling"
+                     sleep(0.25)
+                 end
+                 out = Dict{String,Any}(
+                     "id" => id, "deck_dir" => String(req["deck_dir"]), "ok" => true,
+                     "wall_s" => 0.1,
+                     "worker_id" => (id == "malformed_worker_id" ? "not_an_int" : _WID),
+                     "worker_pid" => Int(getpid()),
+                     "task_id" => task_id, "attempt" => attempt, "run_id" => run_id,
+                     "rss_mib" => 42.0, "metrics" => Dict{String,Any}("et1" => Float64(attempt)),
+                     "error" => "",
+                 )
+                 tmp = resp_path * ".tmp"
+                 open(io -> TOML.print(io, out), tmp, "w")
+                 mv(tmp, resp_path; force=true)
+                 emit(BR._json_encode_obj("token" => _TOKEN, "type" => "done",
+                     "worker_id" => _WID, "task_id" => task_id, "attempt" => attempt, "run_id" => run_id))
+             finally
+                 put!(slot_tokens, tok)
+             end
+         end)
+     end
+     for t in tasks; try wait(t) catch end; end
+     """
+                )
+                real_julia = joinpath(Sys.BINDIR, "julia")
+                # Wrapper forwards worker CLI args to shim_jl while carrying unique `marker` in argv for pgrep.
+                write(
+                    shim_exe,
+                    """
+    #!/usr/bin/env bash
+    shift_args=()
+    saw_script=0
+    for a in "\$@"; do
+        if [[ "\$saw_script" -eq 0 && "\$a" == *.jl ]]; then
+            saw_script=1
+            shift_args+=($(repr(shim_jl)))
+        else
+            shift_args+=("\$a")
+        fi
+    done
+    exec $(repr(real_julia)) "\${shift_args[@]}" $(repr(marker))
+    """
+                )
+                chmod(shim_exe, 0o755)
+
+                # Weight deck costs so LPT places hang_slot1 (cost 27) and warmup_slot2 (cost 4) first,
+                # then innocent_sibling (cost 1) immediately enters slot 2 once warmup_slot2 finishes at 0.25 s.
+                d_hang = joinpath(dir, "d_hang")
+                mkpath(d_hang)
+                write(joinpath(d_hang, "gpec.toml"), "[ForceFreeStates]\nnn = [1, 2, 3]\n")
+                d_warm = joinpath(dir, "d_warm")
+                mkpath(d_warm)
+                write(joinpath(d_warm, "gpec.toml"), "[ForceFreeStates]\nnn = 2\n")
+                d_sib = joinpath(dir, "d_sib")
+                mkpath(d_sib)
+                write(joinpath(d_sib, "gpec.toml"), "[ForceFreeStates]\nnn = 1\n")
+
+                tasks = [
+                    BatchTask(d_hang; id="hang_slot1"),
+                    BatchTask(d_warm; id="warmup_slot2"),
+                    BatchTask(d_sib; id="innocent_sibling")
+                ]
+                results = run_batch(tasks; nworkers=1, slots_per_worker=2, task_timeout_s=2.0,
+                    worker_startup_timeout_s=60.0, julia_exe=shim_exe)
+
+                @test length(results) == 3
+                @test !results[1].ok && occursin("timed out", results[1].error)
+                @test results[2].ok && results[2].worker_pid == results[1].worker_pid
+                # Innocent sibling was killed in PID 1's blast radius (attempt 1), re-queued, and succeeded on PID 2 (attempt 2).
+                @test results[3].ok && results[3].error === nothing
+                @test results[3].worker_pid != results[1].worker_pid
+                @test results[3].metrics["et1"] == 2.0
+                log_lines = readlines(attempts_log)
+                @test any(l -> startswith(l, "innocent_sibling\t1\t$(results[1].worker_pid)"), log_lines)
+                @test any(l -> startswith(l, "innocent_sibling\t2\t$(results[3].worker_pid)"), log_lines)
+
+                # Ambiguous multi-slot worker crash isolates both tasks into solo retries: good sibling succeeds, crasher fails.
+                crash_tasks = [
+                    BatchTask(d_warm; id="good_crash_sibling"),
+                    BatchTask(d_sib; id="crash_ambiguous")
+                ]
+                crash_res = run_batch(crash_tasks; nworkers=1, slots_per_worker=2, task_timeout_s=5.0,
+                    worker_startup_timeout_s=60.0, julia_exe=shim_exe)
+                @test crash_res[1].ok && crash_res[1].error === nothing
+                @test !crash_res[2].ok && occursin("worker exited", crash_res[2].error)
+
+                # Malformed response field types (e.g. non-integer worker_id) must become clean task failures
+                # without crashing worker_loop, deadlocking sibling workers, or leaking processes.
+                malformed_tasks = [
+                    BatchTask(d_warm; id="malformed_worker_id"),
+                    BatchTask(d_sib; id="good_after_malformed")
+                ]
+                malformed_res = run_batch(malformed_tasks; nworkers=2, slots_per_worker=1, task_timeout_s=5.0,
+                    worker_startup_timeout_s=60.0, julia_exe=shim_exe)
+                @test length(malformed_res) == 2
+                @test !malformed_res[1].ok && occursin("failed to parse worker response", malformed_res[1].error)
+                @test malformed_res[2].ok && malformed_res[2].error === nothing
+
+                # Verify zero orphan worker processes via both /proc and pgrep.
+                if Sys.islinux()
+                    for r in vcat(results, crash_res)
+                        r.worker_pid > 0 && @test !isdir("/proc/$(r.worker_pid)")
+                    end
+                    pgrep_bin = Sys.which("pgrep")
+                    if pgrep_bin !== nothing
+                        @test !success(`$pgrep_bin -f $marker`)
+                    end
+                end
+            end
+        end
+
+        # Real GPEC worker multi-slot timeout test: 1 slow DIII-D multi-n task + fast Solov'ev tasks on 1 worker (2 slots).
+        # Use 6 unshared modes on DIII-D (>30 s even on fast CPUs) with a 15 s timeout so cold Solov'ev
+        # siblings reliably complete well inside the budget on slower CI runners (--check-bounds=yes).
+        slow_deck = joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example")
+        real_tasks = [
+            BatchTask(slow_deck; id="real_timeout_diiid", nn_modes=[1, 2, 3, 4, 5, 6],
+                shared_auto_grid=false),
+            BatchTask(_BATCH_SOLOVEV; id="real_sib_1"),
+            BatchTask(_BATCH_SOLOVEV; id="real_sib_2")
+        ]
+        real_res = run_batch(real_tasks; nworkers=1, slots_per_worker=2, task_timeout_s=15.0,
+            worker_startup_timeout_s=300.0)
+        @test !real_res[1].ok && occursin("timed out", real_res[1].error)
+        @test real_res[2].ok && isfinite(Float64(real_res[2].metrics["et1"]))
+        @test real_res[3].ok && isfinite(Float64(real_res[3].metrics["et1"]))
+        @test Float64(real_res[2].metrics["et1"]) === Float64(real_res[3].metrics["et1"])
+        if Sys.islinux()
+            for r in real_res
+                r.worker_pid > 0 && @test !isdir("/proc/$(r.worker_pid)")
+            end
+        end
+    end
+
+    @testset "_with_inner_threads serial guard" begin
+        UT = GeneralizedPerturbedEquilibrium.Utilities
+        @test UT._ALLOW_INNER_THREADS[] === true
+        @test UT._use_threads() === (Threads.nthreads() > 1)
+        @test UT._with_inner_threads(false) do
+            @test UT._ALLOW_INNER_THREADS[] === false
+            @test UT._use_threads() === false
+            # Nested override restores properly on exit and exception.
+            @test UT._with_inner_threads(true) do
+                UT._ALLOW_INNER_THREADS[] === true
+            end
+            @test UT._ALLOW_INNER_THREADS[] === false
+            true
+        end
+        @test UT._ALLOW_INNER_THREADS[] === true
+        @test_throws ErrorException UT._with_inner_threads(false) do
+            @test UT._use_threads() === false
+            error("intentional rollback check")
+        end
+        @test UT._ALLOW_INNER_THREADS[] === true
+
+        # Verify _use_threads()-gated loops stay strictly on the calling task when _with_inner_threads(false) is active.
+        caller_task = current_task()
+        seen_serial = Set{Task}()
+        seen_lock = ReentrantLock()
+        function _gated_loop!(seen)
+            if UT._use_threads()
+                Threads.@threads :greedy for _ in 1:64
+                    @lock seen_lock push!(seen, current_task())
+                    sleep(0.002)
+                end
+            else
+                for _ in 1:64
+                    @lock seen_lock push!(seen, current_task())
+                end
+            end
+        end
+        UT._with_inner_threads(false) do
+            _gated_loop!(seen_serial)
+        end
+        @test seen_serial == Set([caller_task])
+
+        if Threads.nthreads() > 1
+            seen_par = Set{Task}()
+            _gated_loop!(seen_par)
+            @test length(seen_par) > 1
+        end
+    end
+
+    @testset "static check: zero :static scheduling or executable threadid() in PR 12b ancestor src/" begin
+        src_root = abspath(joinpath(@__DIR__, "..", "src"))
+        checked_paths = [
+            joinpath(src_root, "BatchRunner.jl"),
+            joinpath(src_root, "Display.jl"),
+            joinpath(src_root, "GeneralizedPerturbedEquilibrium.jl"),
+            joinpath(src_root, "Utilities"),
+            joinpath(src_root, "Equilibrium"),
+            joinpath(src_root, "ForceFreeStates", "Fourfit.jl"),
+            joinpath(src_root, "ForceFreeStates", "ForceBalance.jl"),
+            joinpath(src_root, "ForceFreeStates", "Run.jl"),
+            joinpath(src_root, "ForceFreeStates", "Result.jl"),
+            joinpath(src_root, "ForceFreeStates", "Utils.jl"),
+            joinpath(src_root, "ForceFreeStates", "Matching"),
+            joinpath(src_root, "ForceFreeStates", "Surfaces")
+        ]
+        static_hits = String[]
+        threadid_hits = String[]
+        function _scan_file!(fpath)
+            endswith(fpath, ".jl") || return
+            for (lineno, line) in enumerate(eachline(fpath))
+                occursin(":static", line) && push!(static_hits, "$(relpath(fpath, src_root)):$(lineno)")
+                code = first(split(line, '#'; limit=2))
+                occursin("threadid(", code) && push!(threadid_hits, "$(relpath(fpath, src_root)):$(lineno)")
+            end
+        end
+        for target in checked_paths
+            if isfile(target)
+                _scan_file!(target)
+            elseif isdir(target)
+                for (root, _, files) in walkdir(target), fname in files
+                    _scan_file!(joinpath(root, fname))
+                end
+            end
+        end
+        @test isempty(static_hits)
+        @test isempty(threadid_hits)
+    end
+
+    @testset "--sysimage validation, worker command placement, and live forwarding" begin
+        BR = GeneralizedPerturbedEquilibrium.BatchRunner
+        mktempdir() do dir
+            dummy_so = joinpath(dir, "custom.so")
+            write(dummy_so, "placeholder")
+            @test BR._resolve_sysimage(nothing) === nothing
+            @test BR._resolve_sysimage(dummy_so) == realpath(dummy_so)
+            @test_throws ArgumentError BR._resolve_sysimage("")
+            @test_throws ArgumentError BR._resolve_sysimage("   ")
+            @test_throws ArgumentError BR._resolve_sysimage(joinpath(dir, "missing.so"))
+            @test_throws ArgumentError BR._resolve_sysimage(dir)
+
+            task = BatchTask(_BATCH_SOLOVEV; id="sysimg_val")
+            @test_throws ArgumentError run_batch([task]; sysimage="")
+            @test_throws ArgumentError run_batch([task]; sysimage=joinpath(dir, "missing.so"))
+            @test_throws ArgumentError run_batch([task]; sysimage=dir)
+
+            if Sys.isunix()
+                link_so = joinpath(dir, "link_custom.so")
+                symlink(dummy_so, link_so)
+                @test BR._resolve_sysimage(link_so) == realpath(dummy_so)
+            end
+
+            cmd_no_sys = BR._worker_cmd(1, "julia", ".", 2, 1, nothing, nothing, String[],
+                "1.5G", "worker.jl", "TOK", 1, nothing)
+            @test !any(arg -> startswith(arg, "--sysimage"), cmd_no_sys)
+
+            cmd_with_sys = BR._worker_cmd(1, "julia", ".", 2, 1, nothing, nothing, String[],
+                "1.5G", "worker.jl", "TOK", 1, nothing, "/opt/gpec.so")
+            idx_startup = findfirst(==("--startup-file=no"), cmd_with_sys)
+            idx_sys = findfirst(==("--sysimage=/opt/gpec.so"), cmd_with_sys)
+            idx_proj = findfirst(==("--project=."), cmd_with_sys)
+            @test idx_startup !== nothing && idx_sys !== nothing && idx_proj !== nothing
+            @test idx_startup < idx_sys < idx_proj
+        end
+
+        # Live forwarding of the active Julia sysimage matches no-sysimage bit-for-bit.
+        base_sysimg = unsafe_string(Base.JLOptions().image_file)
+        @test isfile(base_sysimg)
+        ref_res = only(run_batch([BatchTask(_BATCH_SOLOVEV; id="no_sysimg")];
+            nworkers=1, task_timeout_s=900.0, worker_startup_timeout_s=300.0))
+        sys_res = only(run_batch([BatchTask(_BATCH_SOLOVEV; id="with_sysimg")];
+            nworkers=1, sysimage=base_sysimg, task_timeout_s=900.0,
+            worker_startup_timeout_s=300.0))
+        @test ref_res.ok && sys_res.ok
+        for key in ("q0", "q95", "qmin", "et1", "et1_im")
+            @test Float64(sys_res.metrics[key]) === Float64(ref_res.metrics[key])
+        end
+    end
+
+    @testset "BatchTaskResult display and invalid UTF-8 JSON escaping" begin
         r_ok = BatchTaskResult("case_001", "/tmp/decks/case_001", true, 1.234, 2, 43210, 412.5,
             Dict{String,Any}("q0" => 1.5, "et1" => -0.12), nothing)
         r_err = BatchTaskResult("case_002", "/tmp/decks/case_002", false, 0.5, 1, 43211, NaN,
@@ -407,5 +844,242 @@ const _BATCH_SOLOVEV_MULTI_N = joinpath(_BATCH_FIXTURES, "regression_solovev_ide
         @test occursin("case_001", repr(r_ok))
         @test occursin("Metrics", repr(MIME"text/plain"(), r_ok))
         @test occursin("Error", repr(MIME"text/plain"(), r_err))
+        bad_utf8 = String(UInt8[0x61, 0xff, 0x62])
+        @test BatchRunner._json_escape(bad_utf8) == "a\\ufffdb"
+    end
+
+    if Sys.islinux()
+        @testset "forking julia_exe wrapper reports clear parent PID diagnostic" begin
+            project = abspath(joinpath(@__DIR__, ".."))
+            julia_exe = joinpath(Sys.BINDIR, "julia")
+            mktempdir() do dir
+                wrapper = joinpath(dir, "fork_julia.sh")
+                write(wrapper, "#!/bin/sh\n\"$julia_exe\" \"\$@\" &\nwait \$!\n")
+                chmod(wrapper, 0o755)
+                res = run_batch([BatchTask(_BATCH_SOLOVEV; id="fork_check")];
+                    nworkers=1, threads_per_worker=1, blas_threads=1,
+                    julia_exe=wrapper, project=project, log_dir=dir,
+                    task_timeout_s=60.0, worker_startup_timeout_s=30.0)
+                @test length(res) == 1
+                @test !res[1].ok
+                @test res[1].error !== nothing
+                @test occursin("parent PID mismatch", res[1].error)
+            end
+        end
+
+        @testset "coordinator death (SIGKILL and SIGTERM) leaves zero orphan workers" begin
+            project = abspath(joinpath(@__DIR__, ".."))
+            julia_exe = joinpath(Sys.BINDIR, "julia")
+            slow_deck = abspath(joinpath(@__DIR__, "..", "examples", "DIIID-like_ideal_example"))
+            for (label, sig) in (("SIGKILL", Base.SIGKILL), ("SIGTERM", Base.SIGTERM))
+                mktempdir() do dir
+                    out1 = joinpath(dir, "out1")
+                    out2 = joinpath(dir, "out2")
+                    ipc_parent = joinpath(dir, "ipc_tmp")
+                    mkdir(ipc_parent)
+                    driver = joinpath(dir, "coord.jl")
+                    # Run a fast Solovev task first (writing out1/gpec.h5 as a deterministic barrier
+                    # proving the worker booted, installed PR_SET_PDEATHSIG, and loaded GPEC), then
+                    # enter a long multi-n DIII-D solve so the worker is actively mid-solve on kill.
+                    write(
+                        driver,
+                        """
+          include($(repr(abspath(joinpath(@__DIR__, "..", "src", "BatchRunner.jl")))))
+          using .BatchRunner
+          run_batch([
+              BatchTask($(repr(_BATCH_SOLOVEV)); id="warmup_barrier", write_output=true, output_dir=$(repr(out1))),
+              BatchTask($(repr(slow_deck)); id="slow_orphan_check", nn_modes=[1, 2, 3, 4], write_output=true, output_dir=$(repr(out2))),
+          ];
+              nworkers=1, threads_per_worker=1, blas_threads=1,
+              project=$(repr(project)), log_dir=$(repr(dir)),
+              task_timeout_s=300.0, worker_startup_timeout_s=180.0)
+          """
+                    )
+                    BR = GeneralizedPerturbedEquilibrium.BatchRunner
+                    coord_args = vcat([julia_exe, "--startup-file=no"], BR._inherited_julia_flags(), ["--project=$project", driver])
+                    coord_cmd = addenv(Cmd(coord_args), "TMPDIR" => ipc_parent)
+                    coord = open(pipeline(coord_cmd; stdout=devnull, stderr=devnull), "r")
+                    coord_pid = Int(getpid(coord))
+                    worker_pid = 0
+                    ipc_dir_path = ""
+                    try
+                        barrier = joinpath(out1, "gpec.h5")
+                        deadline = time() + 90.0
+                        while time() < deadline
+                            if isfile(barrier)
+                                for entry in readdir("/proc")
+                                    all(isdigit, entry) || continue
+                                    p = parse(Int, entry)
+                                    st_path = "/proc/$p/status"
+                                    isfile(st_path) || continue
+                                    st = try
+                                        read(st_path, String)
+                                    catch
+                                        continue
+                                    end
+                                    m = match(r"(?m)^PPid:\s+(\d+)", st)
+                                    if m !== nothing && parse(Int, m.captures[1]) == coord_pid
+                                        worker_pid = p
+                                        break
+                                    end
+                                end
+                                worker_pid > 0 && break
+                            end
+                            sleep(0.1)
+                        end
+                        @test worker_pid > 0
+                        ipc_dirs = filter(d -> isfile(joinpath(ipc_parent, d, "worker.jl")), readdir(ipc_parent))
+                        @test length(ipc_dirs) == 1
+                        ipc_dir_path = length(ipc_dirs) == 1 ? joinpath(ipc_parent, only(ipc_dirs)) : ""
+                        # Give the worker a brief moment to begin the slow DIII-D solve.
+                        sleep(0.3)
+                        # Kill coordinator abruptly while worker is mid-solve.
+                        ccall(:kill, Cint, (Cint, Cint), Cint(coord_pid), Cint(sig))
+                        Base.timedwait(() -> !Base.process_running(coord), 15.0; pollint=0.05)
+                        if Base.process_running(coord)
+                            # Guard against rare upstream Julia SIGTERM signal-exit stalls after atexit runs.
+                            ccall(:kill, Cint, (Cint, Cint), Cint(coord_pid), Cint(Base.SIGKILL))
+                        end
+                        try
+                            wait(coord)
+                        catch
+                        end
+                        # Worker must terminate promptly via PR_SET_PDEATHSIG / atexit reaper.
+                        alive = true
+                        if worker_pid > 0
+                            wait_end = time() + 10.0
+                            while time() < wait_end
+                                if ccall(:kill, Cint, (Cint, Cint), Cint(worker_pid), Cint(0)) != 0
+                                    alive = false
+                                    break
+                                end
+                                sleep(0.1)
+                            end
+                        end
+                        @test !alive
+                        @test !isfile(joinpath(out2, "gpec_n4.h5"))
+                        if sig == Base.SIGTERM && !isempty(ipc_dir_path)
+                            # Proves the coordinator's atexit reaper executed (distinct from Linux PR_SET_PDEATHSIG).
+                            @test !isdir(ipc_dir_path)
+                        end
+                    finally
+                        if worker_pid > 0
+                            ccall(:kill, Cint, (Cint, Cint), Cint(-worker_pid), Cint(Base.SIGKILL))
+                        end
+                        try
+                            Base.process_running(coord) && kill(coord, Base.SIGKILL)
+                        catch
+                        end
+                        try
+                            wait(coord)
+                        catch
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+@testset "BatchRunner dispatch ownership and loop failure" begin
+    if Sys.isunix()
+        source = abspath(joinpath(@__DIR__, "..", "src", "BatchRunner.jl"))
+        mktempdir() do dir
+            worker_script = joinpath(dir, "dispatch_worker.jl")
+            worker_code = """
+            using TOML
+            include($(repr(source)))
+            const BR = BatchRunner
+            script_idx = findfirst(x -> endswith(x, "worker.jl"), ARGS)
+            args = ARGS[script_idx+1:end]
+            wid = parse(Int, args[1])
+            token = args[5]
+            write(joinpath(@__DIR__, "pid_\$(getpid())"), string(getpid()))
+            println(BR._json_encode_obj("token" => token, "type" => "ready", "worker_id" => wid))
+            flush(stdout)
+            for line in eachline(stdin)
+                msg = BR._json_parse_flat_obj(line)
+                response = Dict{String,Any}("ok" => true, "worker_id" => wid,
+                    "task_id" => msg["task_id"], "attempt" => msg["attempt"], "run_id" => msg["run_id"],
+                    "wall_s" => 0.01, "metrics" => Dict("et1" => 2.0), "error" => "")
+                open(io -> TOML.print(io, response), msg["resp_path"], "w")
+                println(BR._json_encode_obj("token" => token, "type" => "done", "worker_id" => wid,
+                    "task_id" => msg["task_id"], "attempt" => msg["attempt"], "run_id" => msg["run_id"]))
+                flush(stdout)
+            end
+            """
+            write(worker_script, worker_code)
+            wrapper = joinpath(dir, "julia-worker")
+            write(wrapper, "#!/bin/sh\nexec $(repr(joinpath(Sys.BINDIR, "julia"))) --startup-file=no $(repr(worker_script)) \"\$@\"\n")
+            chmod(wrapper, 0o700)
+            for mode in (:control, :request_failure, :io_failure, :loop_failure)
+                previous = Set(readdir(dir))
+                sandbox = @eval module $(gensym(:DispatchOwnership)) end
+                Base.include(sandbox, source)
+                br = Base.invokelatest(getproperty, sandbox, :BatchRunner)
+                if mode in (:request_failure, :io_failure)
+                    @eval br begin
+                        const dispatch_injections = Threads.Atomic{Int}(0)
+                        function _write_request(path::String, task::BatchTask, out::Union{Nothing,String})
+                            if task.id in ("io_fault", "serialization_fault")
+                                Threads.atomic_add!(dispatch_injections, 1)
+                                # Let the peer finish and wait before settling the failed claim.
+                                sleep(0.5)
+                                task.id == "io_fault" && throw(SystemError("injected request ENOSPC", 28))
+                                throw(ArgumentError("injected request serialization failure"))
+                            end
+                            return invoke(_write_request, Tuple{AbstractString,BatchTask,Union{Nothing,String}}, path, task, out)
+                        end
+                    end
+                elseif mode == :loop_failure
+                    @eval br begin
+                        const loop_injections = Threads.Atomic{Int}(0)
+                        function _match_reply(msg::Dict{String,Any}, wid::Int, in_flight::Dict{String,_InFlightEntry})
+                            Threads.atomic_add!(loop_injections, 1)
+                            error("injected unexpected coordinator loop failure")
+                        end
+                    end
+                end
+                task_type = Base.invokelatest(getproperty, br, :BatchTask)
+                ids = mode == :io_failure ? ("io_fault", "good") : ("io_fault", "good", "serialization_fault", "last")
+                tasks = [Base.invokelatest(task_type, dir; id=id) for id in ids]
+                operation = Threads.@spawn Base.invokelatest(Base.invokelatest(getproperty, br, :run_batch), tasks; nworkers=2, slots_per_worker=(mode == :io_failure ? 1 : 2),
+                    julia_exe=wrapper, project=dirname(@__DIR__), log_dir=dir,
+                    task_timeout_s=10.0, worker_startup_timeout_s=30.0)
+                status = Base.timedwait(() -> istaskdone(operation), 40.0; pollint=0.02)
+                @test status == :ok
+                if status != :ok
+                    Base.invokelatest(Base.invokelatest(getproperty, br, :_reap_live_workers_atexit))
+                elseif mode == :loop_failure
+                    failure = try
+                        fetch(operation)
+                    catch err
+                        err
+                    end
+                    @test failure isa TaskFailedException
+                    @test occursin("injected unexpected coordinator loop failure", Base.invokelatest(sprint, showerror, failure))
+                    @test Base.invokelatest(getproperty, br, :loop_injections)[] >= 1
+                else
+                    results = fetch(operation)
+                    @test [r.id for r in results] == [t.id for t in tasks]
+                    expected_ok = mode == :control ? fill(true, 4) : mode == :io_failure ? [false, true] : [false, true, false, true]
+                    @test [r.ok for r in results] == expected_ok
+                    if mode == :io_failure
+                        @test Base.invokelatest(getproperty, br, :dispatch_injections)[] == 1
+                        @test occursin("ENOSPC", results[1].error)
+                    elseif mode == :request_failure
+                        @test Base.invokelatest(getproperty, br, :dispatch_injections)[] == 2
+                        @test occursin("ENOSPC", results[1].error)
+                        @test occursin("serialization failure", results[3].error)
+                    end
+                end
+                @test isempty(Base.invokelatest(getproperty, br, :_LIVE_PGIDS))
+                @test isempty(Base.invokelatest(getproperty, br, :_LIVE_IPC_DIRS))
+                pids = [parse(Int, read(joinpath(dir, name), String)) for name in setdiff(readdir(dir), previous) if startswith(name, "pid_")]
+                @test !isempty(pids)
+                mode == :io_failure && @test length(pids) == 2
+                @test all(pid -> ccall(:kill, Cint, (Cint, Cint), Cint(pid), Cint(0)) != 0, pids)
+            end
+        end
     end
 end
