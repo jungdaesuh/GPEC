@@ -1346,6 +1346,9 @@ end
     # K4b: Fused co+counter passing GK15 single-heap energy integral
     # =========================================================================
     @testset "K4b fused co+counter passing GK15 energy integration" begin
+        # Default KineticForcesControl leaves fuse_passing_energy=false.
+        @test KF.KineticForcesControl().fuse_passing_energy == false
+
         segbuf = KF._alloc_energy_segbuf()
         ptsbuf = Vector{Float64}(undef, KF.MAX_ENERGY_BREAKS)
 
@@ -1407,6 +1410,69 @@ end
                    KF._integrate_energy_fast(pk_extreme_ctr, 0.0, 1e-12, segbuf, ptsbuf)
         @test hits_ex[] == 0
         @test isapprox(v_ex_fus, v_ex_sep; rtol=1e-10)
+
+        # End-to-end torque computation with fuse_passing_energy=false vs true.
+        E = GeneralizedPerturbedEquilibrium.Equilibrium
+        eq_config = E.EquilibriumConfig(; eq_type="sol", jac_type="pest",
+            grid_type="core_edge_packed", psilow=1e-4, psihigh=0.9995, mpsi=16, mtheta=64, flux_surface_rtol=1e-7)
+        equil = E.PlasmaEquilibrium(eq_config, E.SolovevConfig())
+        psi_k = collect(range(0.0, 1.0; length=21))
+        kdata = E.KineticProfileData(;
+            psi=psi_k,
+            n_i=@.(5.0e19 * (1.0 - 0.5 * psi_k)),
+            n_e=@.(5.5e19 * (1.0 - 0.5 * psi_k)),
+            T_i=@.(2.0e3 * (1.0 - 0.5 * psi_k)),
+            T_e=@.(2.5e3 * (1.0 - 0.5 * psi_k)),
+            omega_E=@.(2.0e4 * (1.0 - 0.4 * psi_k)))
+        kprof = E.kinetic_profile_splines(kdata; zi=1, zimp=6, mi=2, mimp=12, chi1=2π * equil.psio)
+        kf_intr = KF.KineticForcesInternal(equil; verbose=false)
+        kf_intr.mlow, kf_intr.mhigh, kf_intr.mpert = -2, 2, 5
+        kf_intr.nlow, kf_intr.nhigh, kf_intr.npert, kf_intr.numpert_total = 1, 1, 1, 5
+        kf_intr.mfac = collect(-2:2)
+        kf_intr.psilow, kf_intr.psilim = 0.05, 0.95
+        kf_intr.sing_psis = Float64[]
+        psi_p = collect(range(0.0, 1.0; length=17))
+        db_mat = [ComplexF64(0.05 * (1 + k) * (0.2 + p), 0.01 * k) for p in psi_p, k in 1:5]
+        dv_mat = [ComplexF64(0.02 * (0.3 + p), -0.01 * k) for p in psi_p, k in 1:5]
+        kf_intr.dbob_m = cubic_interp(psi_p, Series(db_mat); extrap=ExtendExtrap())
+        kf_intr.divx_m = cubic_interp(psi_p, Series(dv_mat); extrap=ExtendExtrap())
+        st_def = KF.KineticForcesState()
+        st_fus = KF.KineticForcesState()
+        c_def = KF.KineticForcesControl(; fgar_flag=true, pgar_flag=true, bounce_harmonic_max=2,
+            rtol_psi=1e-2, rtol_pitch=1e-3, axis_validity_suppression=false, fuse_passing_energy=false)
+        c_fus = KF.KineticForcesControl(; fgar_flag=true, pgar_flag=true, bounce_harmonic_max=2,
+            rtol_psi=1e-2, rtol_pitch=1e-3, axis_validity_suppression=false, fuse_passing_energy=true)
+        KF.compute_torque_all_methods!(st_def, kf_intr, c_def, equil, kprof; z=1, m=2)
+        KF.compute_torque_all_methods!(st_fus, kf_intr, c_fus, equil, kprof; z=1, m=2)
+        for mname in ("fgar", "pgar")
+            r0 = st_def.method_results[mname]
+            r1 = st_fus.method_results[mname]
+            @test isapprox(r1.total_torque, r0.total_torque; rtol=1e-6)
+            @test isapprox(r1.total_energy, r0.total_energy; rtol=1e-6)
+        end
+
+        # CalculatedKineticMatrices forwarding: fuse_passing_energy=true must exercise the fused
+        # passing energy path inside compute_calculated_kinetic_matrices and match default parity.
+        let FFS = GeneralizedPerturbedEquilibrium.ForceFreeStates
+            sp_ion = E.ResolvedNTVSpecies(1, 2, false, "D", kprof)
+            ctrl_ffs = FFS.ForceFreeStatesControl(; nn_low=1, nn_high=1, qlow=1.02, qhigh=1e3,
+                singfac_min=1e-4, truncate_at_rational_offset=false)
+            intr_ckm = FFS.ForceFreeStatesInternal()
+            intr_ckm.nlow, intr_ckm.nhigh, intr_ckm.npert = 1, 1, 1
+            FFS.sing_lim!(intr_ckm, ctrl_ffs, equil)
+            intr_ckm.mlow, intr_ckm.mhigh, intr_ckm.mpert = -2, 2, 5
+            intr_ckm.numpert_total = 5
+            metric_ckm = FFS.make_metric(equil, intr_ckm.mpert)
+            kw_def, kt_def = KF.compute_calculated_kinetic_matrices(
+                ctrl_ffs, equil, intr_ckm, metric_ckm, nothing;
+                kf_ctrl=c_def, kinetic_profiles=kprof, species=[sp_ion], psis=[0.35, 0.65])
+            kw_fus, kt_fus = KF.compute_calculated_kinetic_matrices(
+                ctrl_ffs, equil, intr_ckm, metric_ckm, nothing;
+                kf_ctrl=c_fus, kinetic_profiles=kprof, species=[sp_ion], psis=[0.35, 0.65])
+            @test isapprox(kw_fus, kw_def; rtol=1e-6)
+            @test isapprox(kt_fus, kt_def; rtol=1e-6)
+            @test kw_fus != kw_def || kt_fus != kt_def
+        end
     end
 
     # =========================================================================
@@ -2003,8 +2069,8 @@ end
         @test res_b_orbit.wbbar == res_b_direct.wbbar
         @test res_b_orbit.wdbar == res_b_direct.wdbar
 
-        # Shared [wbbar, wdbar, dJdJ(-nl:nl)] spline matches _SharedHarmonicFbnce (_build_shared_scalar_fbnce lands in PR 9c).
-        fb_shared = cubic_interp(res_a.lambda, Series(hcat(res_a.wbbar, res_a.wdbar, res_a.dJdJ_mat)); bc=CubicFit())
+        # Shared [wbbar, wdbar, dJdJ(-nl:nl)] spline matches per-harmonic cubic_interp + pitch quadrature.
+        fb_shared, norm_shared = KF._build_shared_scalar_fbnce(res_a.lambda, res_a.wbbar, res_a.wdbar, res_a.dJdJ_mat, 4)
         bhat = sqrt(2 * T_s / mass) / ro
         dhat = (T_s / chrg) / (bo * ro^2)
         fb_l0 = KF._SharedHarmonicFbnce(fb_shared, 7, bhat, dhat)
