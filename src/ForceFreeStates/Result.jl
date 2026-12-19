@@ -146,8 +146,8 @@ function require_solution(result::ForceFreeStatesResult, calc::AbstractString)
 end
 
 # Fill a contiguous radial index range of `SolutionProfiles` directly from `m.xi`/`m.xi_deriv`
-# with per-task spline hint. Caller owns `Utilities.with_blas_threads(1)`.
-function _fill_matched_profiles_range!(
+# with per-task spline hint and pooled scratch. Caller owns `Utilities.with_blas_threads(1)`.
+@with_pool pool function _fill_matched_profiles_range!(
     u_store::Array{ComplexF64,4},
     du_store::Array{ComplexF64,3},
     xi_s_store::Array{ComplexF64,3},
@@ -158,6 +158,10 @@ function _fill_matched_profiles_range!(
     mats::MatrixSplines,
     ip_range::UnitRange{Int}
 )
+    npert = size(u_store, 1)
+    amat = acquire!(pool, ComplexF64, npert, npert)
+    bmat = similar!(pool, amat)
+    cmat = similar!(pool, amat)
     hint = Ref(1)
     @views for ip in ip_range
         k = keep_idx[ip]
@@ -165,7 +169,7 @@ function _fill_matched_profiles_range!(
         du1 = du_store[:, :, ip]
         u1 .= xi_src[:, k, :]
         du1 .= dxi_src[:, k, :]
-        compute_node_xi_s!(xi_s_store[:, :, ip], du1, u1, mats, psi_f[ip]; hint=hint)
+        _compute_node_xi_s_singlethread!(xi_s_store[:, :, ip], du1, u1, mats, psi_f[ip], amat, bmat, cmat; hint=hint)
     end
     return nothing
 end

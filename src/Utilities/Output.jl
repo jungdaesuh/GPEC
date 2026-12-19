@@ -50,7 +50,9 @@ end
 # Feature modules register `(section, key, default)` entries here.
 const _OPT_IN_INPUT_OPTIONS = (
     ("Ballooning", "fast_alpha_scan", false),
-    ("Ballooning", "fast_eval", false)
+    ("Ballooning", "fast_eval", false),
+    ("Forward", "decouple_toroidal_modes", false),
+    ("Forward", "ode_solver", "vern9")
 )
 
 """

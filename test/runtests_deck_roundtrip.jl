@@ -47,12 +47,25 @@ using HDF5
             @test read(file["Input/gpec_toml_raw"]) == raw
         end
 
-        # Registered opt-in Ballooning control defaults are stripped only when implicit and at default.
+        # Registered opt-in Ballooning and Forward control defaults are stripped only when implicit and at default.
         for explicit in (false, true), nondefault in (false, true)
             inputs = Dict{String,Any}()
-            written = Dict{String,Any}("Ballooning" => Dict{String,Any}("unrelated" => 0.125, "fast_alpha_scan" => nondefault, "fast_eval" => nondefault))
-            explicit && (inputs["Ballooning"] = Dict{String,Any}("fast_alpha_scan" => nondefault, "fast_eval" => nondefault))
-            h5open(joinpath(dir, "bal_$(explicit)_$(nondefault).h5"), "w") do file
+            written = Dict{String,Any}(
+                "Ballooning" => Dict{String,Any}("unrelated" => 0.125, "fast_alpha_scan" => nondefault, "fast_eval" => nondefault),
+                "Forward" => Dict{String,Any}(
+                    "unrelated" => 0.125,
+                    "decouple_toroidal_modes" => nondefault,
+                    "ode_solver" => nondefault ? "vern8" : "vern9"
+                )
+            )
+            if explicit
+                inputs["Ballooning"] = Dict{String,Any}("fast_alpha_scan" => nondefault, "fast_eval" => nondefault)
+                inputs["Forward"] = Dict{String,Any}(
+                    "decouple_toroidal_modes" => nondefault,
+                    "ode_solver" => nondefault ? "vern8" : "vern9"
+                )
+            end
+            h5open(joinpath(dir, "opt_$(explicit)_$(nondefault).h5"), "w") do file
                 file["Input/gpec_toml_raw"] = sprint(TOML.print, written)
                 GPEC.Utilities.preserve_input_option_presence!(file, inputs)
                 actual = TOML.parse(read(file["Input/gpec_toml_raw"]))
@@ -60,6 +73,8 @@ using HDF5
                 if !explicit && !nondefault
                     delete!(expected["Ballooning"], "fast_alpha_scan")
                     delete!(expected["Ballooning"], "fast_eval")
+                    delete!(expected["Forward"], "decouple_toroidal_modes")
+                    delete!(expected["Forward"], "ode_solver")
                 end
                 @test actual == expected
             end
@@ -67,6 +82,8 @@ using HDF5
     end
     @test !GPEC.Ballooning().fast_alpha_scan
     @test !GPEC.Ballooning().fast_eval
+    @test GPEC.Forward().ode_solver == :vern9
+    @test !GPEC.Forward().decouple_toroidal_modes
 end
 
 # Structural equality, NaN-aware, through dictionaries, arrays and the fields of structs.
@@ -129,8 +146,10 @@ end
         open(io -> TOML.print(io, inputs), joinpath(dir, "gpec.toml"), "w")
         deck_run = GPEC.main([dir])
         deck_h5 = joinpath(dir, "gpec.h5")
-        @test !haskey(recorded(deck_h5)["Ballooning"], "fast_alpha_scan")
+        @test !haskey(recorded(deck_h5)["Forward"], "ode_solver")
+        @test !haskey(recorded(deck_h5)["Forward"], "decouple_toroidal_modes")
         @test !haskey(recorded(deck_h5)["Ballooning"], "fast_eval")
+        @test !haskey(recorded(deck_h5)["Ballooning"], "fast_alpha_scan")
         # Replaying the recorded defaults reproduces the run.
         rerun = GPEC.main([deck_h5, "--output-dir", joinpath(dir, "rerun")])
         @test rerun.ffs.free_boundary.et == deck_run.ffs.free_boundary.et

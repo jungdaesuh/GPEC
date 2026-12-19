@@ -87,9 +87,9 @@ function store_ode_data!(odet::OdeState, psi::Float64, u)
     odet.step += 1
 end
 
-# Compute du_store (du1 only) and xi_s_store across a contiguous step range using per-task
-# scratch and spline hints. Caller owns `Utilities.with_blas_threads(1)`.
-function _materialize_deriv_range!(
+# Compute du_store (du1 only) and xi_s_store across a contiguous step range using per-task scratch
+# and spline hints. Caller owns `Utilities.with_blas_threads(1)`.
+@with_pool pool function _materialize_deriv_range!(
     du_store::Array{ComplexF64,3},
     xi_s_store::Array{ComplexF64,3},
     u_store::Array{ComplexF64,4},
@@ -101,18 +101,37 @@ function _materialize_deriv_range!(
     step_range::UnitRange{Int}
 )
     N = intr.numpert_total
-    du = Array{ComplexF64,3}(undef, N, N, 2)
-    u = Array{ComplexF64,3}(undef, N, N, 2)
+    npert = intr.npert
+    amat = acquire!(pool, ComplexF64, N, N)
+    bmat = similar!(pool, amat)
+    cmat = similar!(pool, amat)
     spline_hint = Ref(1)
     mats_hint = Ref(1)
-    @views for istep in step_range
-        psi = psi_store[istep]
-        u .= u_store[:, :, :, istep]
-        el_derivatives!(du, u, kinetic, equil, mats, intr, psi, spline_hint, mats_hint)
-        du1 = du[:, :, 1]
-        du_store[:, :, istep] .= du1
-        compute_node_xi_s!(xi_s_store[:, :, istep], du1, u[:, :, 1], mats, psi;
-            kinetic=kinetic, hint=mats_hint)
+
+    if !kinetic
+        singfac_vec = acquire!(pool, Float64, N)
+        fmat_lower = similar!(pool, amat)
+        kmat = similar!(pool, amat)
+        @views for istep in step_range
+            psi = psi_store[istep]
+            u1 = u_store[:, :, 1, istep]
+            u2 = u_store[:, :, 2, istep]
+            du1 = du_store[:, :, istep]
+            _el_du1_ideal_scratch!(du1, u1, u2, equil, mats, intr, psi, spline_hint, mats_hint,
+                singfac_vec, fmat_lower, kmat)
+            _compute_node_xi_s_singlethread!(xi_s_store[:, :, istep], du1, u1, mats, psi,
+                amat, bmat, cmat; kinetic=false, hint=mats_hint, npert=npert)
+        end
+    else
+        @views for istep in step_range
+            psi = psi_store[istep]
+            u1 = u_store[:, :, 1, istep]
+            u2 = u_store[:, :, 2, istep]
+            du1 = du_store[:, :, istep]
+            _el_du1!(du1, u1, u2, true, equil, mats, intr, psi, spline_hint, mats_hint)
+            _compute_node_xi_s_singlethread!(xi_s_store[:, :, istep], du1, u1, mats, psi,
+                amat, bmat, cmat; kinetic=true, hint=mats_hint, npert=npert)
+        end
     end
     return nothing
 end
