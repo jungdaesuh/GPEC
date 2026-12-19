@@ -310,50 +310,48 @@ function equilibrium_solver(input::InverseRunInput; override_psi_nodes::Union{No
     rzphi_nu = cubic_interp(rzphi_grid2d, rzphi_fs[:, :, 3]; itp_opts2d...)
     rzphi_jac = cubic_interp(rzphi_grid2d, rzphi_fs[:, :, 4]; itp_opts2d...)
 
-    v = zeros(Float64, 3, 3)
-    for ipsi in 0:mpsi
-        f_sq_vec = @view sq.y[ipsi+1, :]
+    p_r2 = rzphi_rsquared.nodal_derivs.partials
+    p_off = rzphi_offset.nodal_derivs.partials
+    p_nu = rzphi_nu.nodal_derivs.partials
+    p_jac = rzphi_jac.nodal_derivs.partials
+    sq_y = sq.y
+    @inbounds for ipsi in 0:mpsi
+        ip1 = ipsi + 1
+        f_sq_1 = sq_y[ip1, 1]
+        f_sq_4 = sq_y[ip1, 4]
         for itheta in 0:mtheta
+            it1 = itheta + 1
             # Evaluate rzphi interpolants at grid points using nodal_derivs
-            f_rzphi = (
-                rzphi_rsquared.nodal_derivs.partials[1, ipsi+1, itheta+1],
-                rzphi_offset.nodal_derivs.partials[1, ipsi+1, itheta+1],
-                rzphi_nu.nodal_derivs.partials[1, ipsi+1, itheta+1],
-                rzphi_jac.nodal_derivs.partials[1, ipsi+1, itheta+1]
-            )
-            fx_rzphi = (
-                rzphi_rsquared.nodal_derivs.partials[2, ipsi+1, itheta+1],
-                rzphi_offset.nodal_derivs.partials[2, ipsi+1, itheta+1],
-                rzphi_nu.nodal_derivs.partials[2, ipsi+1, itheta+1],
-                rzphi_jac.nodal_derivs.partials[2, ipsi+1, itheta+1]
-            )
-            fy_rzphi = (
-                rzphi_rsquared.nodal_derivs.partials[3, ipsi+1, itheta+1],
-                rzphi_offset.nodal_derivs.partials[3, ipsi+1, itheta+1],
-                rzphi_nu.nodal_derivs.partials[3, ipsi+1, itheta+1],
-                rzphi_jac.nodal_derivs.partials[3, ipsi+1, itheta+1]
-            )
-            rfac = sqrt(f_rzphi[1])
-            eta = twopi * (itheta / mtheta + f_rzphi[2])
+            f1 = p_r2[1, ip1, it1]
+            f2 = p_off[1, ip1, it1]
+            jacfac = p_jac[1, ip1, it1]
+            fx1 = p_r2[2, ip1, it1]
+            fx2 = p_off[2, ip1, it1]
+            fx3 = p_nu[2, ip1, it1]
+            fy1 = p_r2[3, ip1, it1]
+            fy2 = p_off[3, ip1, it1]
+            fy3 = p_nu[3, ip1, it1]
+
+            rfac = sqrt(f1)
+            eta = twopi * (itheta / mtheta + f2)
             r = ro + rfac * cos(eta)
-            jacfac = f_rzphi[4]
 
-            fill!(v, 0.0)
-            v[1, 1] = fx_rzphi[1] / (2 * rfac)
-            v[1, 2] = fx_rzphi[2] * twopi * rfac
-            v[1, 3] = fx_rzphi[3] * r
-            v[2, 1] = fy_rzphi[1] / (2 * rfac)
-            v[2, 2] = (1 + fy_rzphi[2]) * twopi * rfac
-            v[2, 3] = fy_rzphi[3] * r
-            v[3, 3] = twopi * r
+            v11 = fx1 / (2 * rfac)
+            v12 = fx2 * twopi * rfac
+            v13 = fx3 * r
+            v21 = fy1 / (2 * rfac)
+            v22 = (1 + fy2) * twopi * rfac
+            v23 = fy3 * r
+            v33 = twopi * r
 
-            w11 = (1 + fy_rzphi[2]) * twopi^2 * rfac * r / jacfac
-            w12 = -fy_rzphi[1] * pi * r / (rfac * jacfac)
+            w11 = (1 + fy2) * twopi^2 * rfac * r / jacfac
+            w12 = -fy1 * pi * r / (rfac * jacfac)
 
             delpsi = sqrt(w11^2 + w12^2)
-            eqfun_fs[ipsi+1, itheta+1, 1] = sqrt(((twopi * psio * delpsi)^2 + f_sq_vec[1]^2) / (twopi * r)^2)
-            eqfun_fs[ipsi+1, itheta+1, 2] = (sum(v[1, :] .* v[2, :]) + f_sq_vec[4] * v[3, 3] * v[1, 3]) / (jacfac * eqfun_fs[ipsi+1, itheta+1, 1]^2)
-            eqfun_fs[ipsi+1, itheta+1, 3] = (v[2, 3] * v[3, 3] + f_sq_vec[4] * v[3, 3]^2) / (jacfac * eqfun_fs[ipsi+1, itheta+1, 1]^2)
+            modB = sqrt(((twopi * psio * delpsi)^2 + f_sq_1^2) / (twopi * r)^2)
+            eqfun_fs[ip1, it1, 1] = modB
+            eqfun_fs[ip1, it1, 2] = ((v11 * v21 + v12 * v22 + v13 * v23) + f_sq_4 * v33 * v13) / (jacfac * modB^2)
+            eqfun_fs[ip1, it1, 3] = (v23 * v33 + f_sq_4 * v33^2) / (jacfac * modB^2)
         end
     end
     # Create 2D interpolants for physics quantities (eqfun)
