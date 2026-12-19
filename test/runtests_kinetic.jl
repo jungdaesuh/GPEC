@@ -1606,6 +1606,141 @@ end
     end
 
     # =========================================================================
+    # G-4.2: Passing-orbit invariant cache (0 ULP) & batched bounce_harmonics
+    # =========================================================================
+    @testset "G-4.2 passing-orbit cache and batched bounce_harmonics" begin
+        xs = collect(range(0.0, 1.0; length=65))
+        B = @. 1.0 + 0.3 * cos(2pi * xs) + 0.05 * sin(4pi * xs)
+        B[end] = B[1]
+        dBdth = @. -0.3 * 2pi * sin(2pi * xs) + 0.05 * 4pi * cos(4pi * xs)
+        dBdth[end] = dBdth[1]
+        tspl = cubic_interp(xs, Series(hcat(B, 0.1 .* B, dBdth, 1.0 .+ 0.15 .* B, 0.05 .* B)); bc=PeriodicBC())
+        B_vpar = cubic_interp(xs, B; bc=PeriodicBC())
+        bo = 1.0
+        bmax, bmin, theta_bmax = maximum(B), minimum(B), xs[argmax(B)]
+        n_mode, q_val, chi1, ro = 1, 2.37, 1.2, 1.7
+        mass, chrg, T_s = 3.3e-27, 1.6e-19, 1.6e-16
+
+        @testset "parallel velocity uses the same spline as the bounce points" begin
+            # Wrapping the scalar spline prevents shortcuts based on matching knots.
+            field = KF._surface_b_field(B_vpar)
+            for matrices in (false, true)
+                orbit(bv) = KF.compute_bounce_geometry(
+                    0.5, n_mode, q_val, bo, bmax, bmin, theta_bmax,
+                    tspl, bv, [-1, 0, 1], chi1, ro, ones(ComplexF64, 3), zeros(ComplexF64, 3),
+                    1.0, 1.0, mass, chrg, T_s, "fgar";
+                    nlmda=32, ntheta=48, do_matrices=matrices, surface_field=field)
+                geom = orbit(B_vpar)
+                ref = orbit(θ -> B_vpar(θ))
+                @test geom.total_wb == ref.total_wb
+                @test geom.wd == ref.wd
+                @test geom.fsi_wb == ref.fsi_wb
+            end
+        end
+
+        # (a) Passing-orbit cache matches direct _bounce_samples! bit-for-bit (0.0 ULP)
+        # across both scalar/matrix paths, contiguous & non-contiguous mfac, and distinct B_vpar.
+        B_alt = @. 1.0 + 0.28 * cos(2pi * xs)
+        B_alt[end] = B_alt[1]
+        B_vpar_alt = cubic_interp(xs, B_alt; bc=PeriodicBC())
+        for (mfac, use_alt_bvpar) in ((collect(-4:4), false), ([-5, -2, 0, 1, 4], false), (collect(-2:2), true))
+            mp = length(mfac)
+            dbob = ComplexF64[0.1 * k + 0.05im * (-1)^k for k in 1:mp]
+            divx = ComplexF64[0.03 * (-1)^k - 0.04im * k for k in 1:mp]
+            bv = use_alt_bvpar ? B_vpar_alt : B_vpar
+            bmax_c = use_alt_bvpar ? maximum(B_alt) : bmax
+            bmin_c = use_alt_bvpar ? minimum(B_alt) : bmin
+            for do_mat in (false, true)
+                geom = KF.compute_bounce_geometry(
+                    0.5, n_mode, q_val, bo, bmax_c, bmin_c, theta_bmax,
+                    tspl, bv, mfac, chi1, ro, dbob, divx, 1.3, 0.9,
+                    mass, chrg, T_s, "fgar"; nlmda=32, ntheta=48, do_matrices=do_mat)
+                scr_ref = KF.BounceScratch(48, mp; do_matrices=do_mat)
+                pts_ref = Vector{Float64}(undef, 48)
+                wts_ref = Vector{Float64}(undef, 48)
+                KF._fill_powspace!(pts_ref, wts_ref, theta_bmax, theta_bmax + 1.0, 2, "both")
+                bhat = sqrt(2 * T_s / mass) / ro
+                dhat = (T_s / chrg) / (bo * ro^2)
+                n_passing = 0
+                for ilmda in 1:geom.nlmda
+                    geom.sigma[ilmda] == 1 || continue
+                    n_passing += 1
+                    fsi_ref = zeros(Float64, 48)
+                    jv_ref = zeros(ComplexF64, 48)
+                    wmu_ref = do_mat ? zeros(ComplexF64, mp, 48) : nothing
+                    wen_ref = do_mat ? zeros(ComplexF64, mp, 48) : nothing
+                    twb, twd = KF._bounce_samples!(fsi_ref, jv_ref, wmu_ref, wen_ref,
+                        pts_ref, wts_ref, geom.lambda[ilmda], n_mode, q_val, bo,
+                        tspl, bv, chi1, mfac, dbob, divx, 1.3, do_mat, mp, scr_ref)
+                    @test geom.fsi_wb[:, ilmda] == fsi_ref
+                    @test geom.jvtheta[:, ilmda] == jv_ref
+                    @test geom.total_wb[ilmda] == twb
+                    wbbar_ref = ro * KF.twopi / twb
+                    wdbar_ref = ro * bo * 0.9 * wbbar_ref * 2 * twd
+                    @test geom.wbbar[ilmda] == wbbar_ref
+                    @test geom.wdbar[ilmda] == wdbar_ref
+                    @test geom.wb[ilmda] == wbbar_ref * bhat
+                    @test geom.wd[ilmda] == wdbar_ref * dhat
+                    if do_mat
+                        @test geom.wmu_mt[:, :, ilmda] == wmu_ref
+                        @test geom.wen_mt[:, :, ilmda] == wen_ref
+                    end
+                end
+                @test n_passing == 16
+            end
+        end
+
+        # (b) Batched bounce_harmonics matches single-harmonic bounce_harmonic to < 1e-13
+        # up to nl = 16 (including stride-12 re-anchoring), with exact trapped ±ℓ symmetry.
+        mfac = collect(-2:2)
+        dbob = ComplexF64[0.1, 0.2im, 0.5, -0.3im, 0.05]
+        divx = ComplexF64[0.02, -0.1, 0.3im, 0.1, 0.04]
+        geom_s = KF.compute_bounce_geometry(
+            0.5, n_mode, q_val, bo, bmax, bmin, theta_bmax,
+            tspl, B_vpar, mfac, chi1, ro, dbob, divx, 1.0, 1.0,
+            mass, chrg, T_s, "fgar"; nlmda=32, ntheta=48, do_matrices=false)
+        @test_throws ArgumentError KF.bounce_harmonics(geom_s, -1, n_mode, q_val, ro, 5)
+        trapped_idx = findall(==(0), geom_s.sigma)
+        @test !isempty(trapped_idx)
+        for nl in (0, 1, 6, 12, 16)
+            batched = KF.bounce_harmonics(geom_s, nl, n_mode, q_val, ro, 5)
+            @test length(batched) == 2 * nl + 1
+            for l in -nl:nl
+                ref = KF.bounce_harmonic(geom_s, l, n_mode, q_val, ro, 5)
+                got = batched[l+nl+1]
+                @test got.wb === geom_s.wb && got.wd === geom_s.wd
+                @test KF.norm(got.dJdJ - ref.dJdJ) / max(KF.norm(ref.dJdJ), 1e-30) < 1e-13
+            end
+            for k in 1:nl
+                @test batched[nl+1+k].dJdJ[trapped_idx] == batched[nl+1-k].dJdJ[trapped_idx]
+            end
+        end
+
+        # Matrix path batched bounce_harmonics parity & trapped ±ℓ symmetry
+        I5 = ComplexF64[i == j ? 1.0 + 0.05im * (i - j) : 0.02 * (i + j) + 0.01im * (i - j) for i in 1:5, j in 1:5]
+        geom_m = KF.compute_bounce_geometry(
+            0.5, n_mode, q_val, bo, bmax, bmin, theta_bmax,
+            tspl, B_vpar, mfac, chi1, ro, dbob, divx, 1.0, 1.0,
+            mass, chrg, T_s, "fwmm"; nlmda=16, ntheta=48, do_matrices=true)
+        trapped_m = findall(==(0), geom_m.sigma)
+        for nl in (0, 2, 12)
+            batched_m = KF.bounce_harmonics(geom_m, nl, n_mode, q_val, ro, 5;
+                smat=I5, tmat=0.5 * I5, xmat=1.1 * I5, ymat=0.2 * I5, zmat=0.1 * I5)
+            for l in -nl:nl
+                ref = KF.bounce_harmonic(geom_m, l, n_mode, q_val, ro, 5;
+                    smat=I5, tmat=0.5 * I5, xmat=1.1 * I5, ymat=0.2 * I5, zmat=0.1 * I5)
+                got = batched_m[l+nl+1]
+                @test KF.norm(got.dJdJ - ref.dJdJ) / max(KF.norm(ref.dJdJ), 1e-30) < 1e-13
+                @test KF.norm(got.wmats_vs_lambda - ref.wmats_vs_lambda) / max(KF.norm(ref.wmats_vs_lambda), 1e-30) < 1e-13
+            end
+            for k in 1:nl
+                @test batched_m[nl+1+k].wmats_vs_lambda[trapped_m, :] ==
+                      batched_m[nl+1-k].wmats_vs_lambda[trapped_m, :]
+            end
+        end
+    end
+
+    # =========================================================================
     # G-4.4: Species-invariant CalculatedKineticMatrices & hoisted _jbb_deweight!
     # =========================================================================
     @testset "G-4.4 species-invariant CKM and _jbb_deweight! parity" begin
@@ -1732,9 +1867,9 @@ end
     end
 
     # =========================================================================
-    # Direct 4-ch tspl cache, 0 B cell lookup, and pooled BounceScratch
+    # Clenshaw Fourier, direct 4-ch tspl, shared fbnce, and pooled scratch
     # =========================================================================
-    @testset "Direct 4-ch tspl cache and pooled BounceScratch" begin
+    @testset "Clenshaw Fourier, direct 4-ch tspl, shared fbnce, and pooled scratch" begin
         E = GeneralizedPerturbedEquilibrium.Equilibrium
 
         # Direct 4-ch uniform periodic tspl (Vector and Range) matches FastInterpolations bit-for-bit,
@@ -1796,9 +1931,97 @@ end
         @test KF._prepare_tspl_4ch!(scr, custom_tspl) === nothing
         @test KF._eval_tspl_4ch_or_fallback(nothing, custom_tspl, zeros(5), 0.3, Ref(1)) == (1.0, 0.2, 1.1, 0.05)
 
-        # Docstring bindings intact on BounceScratch & reset_caches!
+        # Docstring bindings intact on BounceScratch, reset_caches!, and _bounce_samples_passing!
         @test haskey(Docs.meta(KF), Base.Docs.Binding(KF, :BounceScratch))
         @test haskey(Docs.meta(KF), Base.Docs.Binding(KF, :reset_caches!))
+        @test haskey(Docs.meta(KF), Base.Docs.Binding(KF, :_bounce_samples_passing!))
+
+        # Real-split Clenshaw Fourier (Standard mpert <= 48, Reinsch mpert > 48, single-mode,
+        # empty, and non-contiguous mfac) matches direct cispi oracle to < 1e-13 including near θ = 0, 0.5, 1.
+        ths = vcat(
+            Float64[0.0, 1e-12, 1e-7, 1e-4, 0.25, 0.5-1e-7, 0.5, 0.5+1e-7, 0.75, 1.0-1e-7, 1.0-1e-12, 1.0],
+            collect(range(0.0, 1.0; length=52))
+        )
+        nt = length(ths)
+        for mp in (0, 1, 2, 35, 48, 49, 65, 129)
+            mfac = mp == 0 ? Int[] : collect(-div(mp, 2):(mp-div(mp, 2)-1))
+            db = ComplexF64[cos(0.7 * k) + im * sin(1.3 * k) for k in 1:mp]
+            dv = ComplexF64[sin(0.9 * k) - im * cos(0.4 * k) for k in 1:mp]
+            scr_c = KF.BounceScratch(nt, max(mp, 1); do_matrices=false)
+            out_db = zeros(ComplexF64, nt)
+            out_dv = zeros(ComplexF64, nt)
+            KF._eval_fourier_batch!(out_db, out_dv, ths, 1, nt, mfac, db, dv, 1.25, true, mp, scr_c)
+            if mp == 0
+                @test all(iszero, out_db) && all(iszero, out_dv)
+            else
+                ref_db = [sum(db[k] * cispi(2.0 * mfac[k] * ths[i]) for k in 1:mp) for i in 1:nt]
+                ref_dv = [sum(dv[k] * cispi(2.0 * mfac[k] * ths[i]) for k in 1:mp) * 1.25 for i in 1:nt]
+                @test maximum(abs.(out_db .- ref_db)) / maximum(abs, ref_db) < 1e-13
+                @test maximum(abs.(out_dv .- ref_dv)) / maximum(abs, ref_dv) < 1e-13
+            end
+        end
+        mfac_nc = [-7, -2, 0, 3, 9]
+        db_nc = ComplexF64[0.3+0.1im, -0.2+0.4im, 0.5, 0.1-0.3im, -0.4-0.2im]
+        dv_nc = ComplexF64[-0.1+0.2im, 0.3, -0.2im, 0.4+0.1im, 0.05]
+        out_db_nc = zeros(ComplexF64, nt)
+        out_dv_nc = zeros(ComplexF64, nt)
+        KF._eval_fourier_batch!(out_db_nc, out_dv_nc, ths, 1, nt, mfac_nc, db_nc, dv_nc, 0.8, false, length(mfac_nc), scr)
+        ref_db_nc = [sum(db_nc[k] * cispi(2.0 * mfac_nc[k] * ths[i]) for k in eachindex(mfac_nc)) for i in 1:nt]
+        ref_dv_nc = [sum(dv_nc[k] * cispi(2.0 * mfac_nc[k] * ths[i]) for k in eachindex(mfac_nc)) * 0.8 for i in 1:nt]
+        @test maximum(abs.(out_db_nc .- ref_db_nc)) / maximum(abs, ref_db_nc) < 1e-14
+        @test maximum(abs.(out_dv_nc .- ref_dv_nc)) / maximum(abs, ref_dv_nc) < 1e-14
+
+        # Fused compute_bounce_harmonics_scalar, _EquilOrbitGeometry reuse, and _SharedHarmonicFbnce parity.
+        B_vpar = cubic_interp(xs_vec, B; bc=PeriodicBC())
+        mfac5 = collect(-2:2)
+        db_a = ComplexF64[0.1, 0.2im, 0.5, -0.3im, 0.05]
+        dv_a = ComplexF64[0.02, -0.1, 0.3im, 0.1, 0.04]
+        db_b = ComplexF64[-0.2+0.1im, 0.15, -0.3+0.2im, 0.08im, 0.12]
+        dv_b = ComplexF64[0.05, 0.07im, -0.04, 0.09-0.02im, -0.03]
+        bo = 1.0
+        mass = 3.3e-27
+        chrg = 1.6e-19
+        T_s = 1.6e-16
+        ro = 1.7
+        geom_ref = KF.compute_bounce_geometry(0.5, 1, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_a, dv_a, 1.0, 1.0, mass, chrg, T_s, "fgar"; nlmda=32, ntheta=48)
+        harms_ref = KF.bounce_harmonics(geom_ref, 4, 1, 2.0, ro, 5)
+        res_a = KF.compute_bounce_harmonics_scalar(0.5, 1, 4, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_a, dv_a, 1.0, 1.0, mass, chrg, T_s, "fgar";
+            nlmda=32, ntheta=48, capture_orbit=true)
+        @test res_a.captured_orbit isa KF._EquilOrbitGeometry
+        for l in -4:4
+            col = l + 5
+            @test KF.norm(res_a.dJdJ_mat[:, col] - harms_ref[col].dJdJ) / max(KF.norm(harms_ref[col].dJdJ), 1e-30) < 1e-14
+        end
+        res_b_direct = KF.compute_bounce_harmonics_scalar(0.5, 1, 4, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_b, dv_b, 1.0, 1.0, mass, chrg, T_s, "fgar"; nlmda=32, ntheta=48)
+        res_b_orbit = KF.compute_bounce_harmonics_scalar(0.5, 1, 4, 2.0, bo, maximum(B), minimum(B), xs_vec[argmax(B)],
+            tspl_vec, B_vpar, mfac5, 1.0, ro, db_b, dv_b, 1.0, 1.0, mass, chrg, T_s, "fgar";
+            nlmda=32, ntheta=48, orbit_geom=res_a.captured_orbit)
+        @test res_b_orbit.dJdJ_mat == res_b_direct.dJdJ_mat
+        @test res_b_orbit.wbbar == res_b_direct.wbbar
+        @test res_b_orbit.wdbar == res_b_direct.wdbar
+
+        # Shared [wbbar, wdbar, dJdJ(-nl:nl)] spline matches _SharedHarmonicFbnce (_build_shared_scalar_fbnce lands in PR 9c).
+        fb_shared = cubic_interp(res_a.lambda, Series(hcat(res_a.wbbar, res_a.wdbar, res_a.dJdJ_mat)); bc=CubicFit())
+        bhat = sqrt(2 * T_s / mass) / ro
+        dhat = (T_s / chrg) / (bo * ro^2)
+        fb_l0 = KF._SharedHarmonicFbnce(fb_shared, 7, bhat, dhat)
+        lmin, lmax = KF._fbnce_lambda_bounds(fb_l0)
+        @test lmin == first(res_a.lambda) && lmax == last(res_a.lambda)
+        hint_s = Ref(1)
+        hint_r = Ref(1)
+        for lam in range(lmin, lmax; length=25)
+            wb_s, wd_s, fl_s = KF._eval_fbnce_scalar(fb_l0, Vector{ComplexF64}(undef, 3), lam, hint_s)
+            vref = fb_shared(lam; hint=hint_r)
+            @test isapprox(wb_s, bhat * vref[1]; rtol=1e-15, atol=1e-15)
+            @test isapprox(wd_s, dhat * vref[2]; rtol=1e-15, atol=1e-15)
+            @test isapprox(fl_s, ComplexF64(vref[7], 0.0); rtol=1e-15, atol=1e-15)
+        end
+        # Custom callable fbnce fallback in _eval_fbnce_scalar.
+        custom_fb = (out, lam; hint=nothing) -> (out[1] = 10.0; out[2] = -2.0; out[3] = 3.0 + 0.5im; out)
+        @test KF._eval_fbnce_scalar(custom_fb, Vector{ComplexF64}(undef, 3), 0.5, Ref(1)) == (10.0, -2.0, 3.0 + 0.5im)
 
         # Pooled scratch activation, oversized-buffer rejection, reset_caches!, and 10-iteration zero-leak check.
         eq_config = E.EquilibriumConfig(; eq_type="sol", jac_type="pest",
@@ -1855,11 +2078,15 @@ end
                            s[3] <= max(8, 2 * Threads.nthreads()) && s[4] == 0, pool_snap)
         @test pool_snap[end][1] == pool_snap[2][1] && pool_snap[end][4] == 0
 
-        # Oversized bounce scratch buffer must be rejected on checkin.
+        # Oversized bounce scratch buffers (tspl_y4 and fsi_wb_mat) must be rejected on checkin.
         KF.reset_caches!()
         big_b = KF.BounceScratch(16, 2; do_matrices=false)
         big_b.tspl_y4 = Matrix{Float64}(undef, 4, KF._BOUNCE_SCRATCH_MAX_TSPL_PTS + 1)
         KF._checkin_bounce_scratch!(16, 2, false, big_b)
+        @test isempty(KF._BOUNCE_SCRATCH_POOL)
+        big_m = KF.BounceScratch(16, 2; do_matrices=false)
+        big_m.fsi_wb_mat = Matrix{Float64}(undef, 16, KF._BOUNCE_SCRATCH_MAX_NLMDA + 1)
+        KF._checkin_bounce_scratch!(16, 2, false, big_m)
         @test isempty(KF._BOUNCE_SCRATCH_POOL)
 
         KF.reset_caches!()
