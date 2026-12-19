@@ -48,7 +48,7 @@ end
 
 # Opt-in backward-compatible controls omitted from recorded decks when implicit and at default.
 # Feature modules register `(section, key, default)` entries here.
-const _OPT_IN_INPUT_OPTIONS = ()
+const _OPT_IN_INPUT_OPTIONS = (("KineticForces", "fuse_passing_energy", false),)
 
 """
     preserve_input_option_presence!(target, inputs; options=_OPT_IN_INPUT_OPTIONS)

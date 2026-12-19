@@ -813,6 +813,31 @@ include("display_check.jl")
                 @test raised.pe.psi_grid[1] > ntv_deck["Equilibrium"]["psilow"]
                 @test minimum(raised.kinetic.total.method_results["fgar"].psi_grid) >= raised.pe.psi_grid[1]
             end
+
+            # [KineticForces] fuse_passing_energy deck vs API parity on TJ_kinetic_NTV_example.
+            mktempdir() do dir
+                for name in readdir(ntv_dir)
+                    cp(joinpath(ntv_dir, name), joinpath(dir, name))
+                end
+                ntv_deck = TOML.parsefile(joinpath(dir, "gpec.toml"))
+                delete!(ntv_deck, "LocalStability")
+                delete!(ntv_deck, "Ballooning")
+                ntv_deck["Run"]["verbose"] = false
+                ntv_deck["KineticForces"]["fuse_passing_energy"] = true
+                open(io -> TOML.print(io, ntv_deck), joinpath(dir, "gpec.toml"), "w")
+                kf_ctrl_deck = GPEC.kinetic_forces_control(ntv_deck)
+                @test kf_ctrl_deck.fuse_passing_energy == true
+                reference = GPEC.main([dir])
+                api_kf = kinetic_torque(
+                    reference.pe,
+                    KineticForcesControl(;
+                        GPEC.section_keywords(ntv_deck["KineticForces"], "KineticForces",
+                            GPEC._struct_fields(KineticForcesControl))...)
+                )
+                for (method, r) in api_kf.total.method_results
+                    @test r.total_torque == reference.kinetic.total.method_results[method].total_torque
+                end
+            end
         end
     end
 end
